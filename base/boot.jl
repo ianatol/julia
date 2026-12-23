@@ -255,9 +255,7 @@ export
     # constants
     nothing, Main,
     # backwards compatibility
-    arrayref, arrayset, arraysize, const_arrayref,
-    # ownership signatures, see doc/src/devdocs/borrowck.md
-    @own
+    arrayref, arrayset, arraysize, const_arrayref
 
 const getproperty = getfield # TODO: use `getglobal` for modules instead
 const setproperty! = setfield!
@@ -413,55 +411,6 @@ macro noinline()    Expr(:meta, :noinline)    end
 macro nospecializeinfer() Expr(:meta, :nospecializeinfer) end
 
 macro _boundscheck() Expr(:boundscheck) end
-
-# `@own arg=:mode ... ret=:mode function f(arg, ...) ... end` states the ownership signature of a method;
-# see doc/src/devdocs/borrowck.md. It only records `Expr(:meta, :own, name, mode, ...)` in the body, for
-# the compiler to check. It must work before anything but builtins exists, so there cannot be closures.
-_own_arg(ex::Expr, i::Int) =
-    memoryrefget(memoryrefnew(getfield(getfield(ex, :args), :ref), i, true), :not_atomic, true)
-_own_push(ex::Expr, x::Symbol) =
-    ccall(:jl_array_ptr_1d_push, Nothing, (Any, Any), getfield(ex, :args), x)
-macro own(args...)
-    n = nfields(args)
-    own = _expr(:meta, :own)
-    if n === 0
-        throw(ErrorException("@own: expected a method definition"))
-    end
-    i = 1
-    while Intrinsics.slt_int(i, n)
-        kv = getfield(args, i)
-        if isa(kv, Expr) && getfield(kv, :head) === :(=)
-            name = _own_arg(kv, 1)
-            mode = _own_arg(kv, 2)
-            if isa(mode, QuoteNode)
-                mode = getfield(mode, :value)
-            end
-            if isa(name, Symbol) && isa(mode, Symbol)
-                _own_push(own, name)
-                _own_push(own, mode)
-            else
-                throw(ErrorException("@own: expected `argument=:mode`"))
-            end
-        else
-            throw(ErrorException("@own: expected `argument=:mode`"))
-        end
-        i = Intrinsics.add_int(i, 1)
-    end
-    def = getfield(args, n)
-    if isa(def, Expr)
-        head = getfield(def, :head)
-        if (head === :function || head === :(=)) &&
-                getfield(getfield(getfield(def, :args), :size), 1) === 2
-            sig = _own_arg(def, 1)
-            sighead = isa(sig, Expr) ? getfield(sig, :head) : :none
-            if sighead === :call || sighead === :where || sighead === :(::)
-                body = _expr(:block, __source__, own, _own_arg(def, 2))
-                return _expr(:escape, _expr(head, sig, body))
-            end
-        end
-    end
-    throw(ErrorException("@own: expected a method definition; apply other macros outside of `@own`"))
-end
 
 # n.b. the effects and model of these is refined in inference abstractinterpretation.jl
 TypeVar(@nospecialize(n)) = _typevar(n::Symbol, Union{}, Any)

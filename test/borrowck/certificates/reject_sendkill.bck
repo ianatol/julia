@@ -1,0 +1,35 @@
+# verdict: reject
+# why: use after giving an object to another task
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 0
+var 2 2
+var 3 1
+var 4 2
+params
+ret none
+block 1
+in
+alloc 1
+spawn 2 rc 1
+alloc 3
+send 1 3
+write 3
+write 3
+ret
+end
+fn rc checked
+var 1 0
+var 2 1
+params 1
+ret none
+block 1
+in 1
+recv 2 1
+write 2
+write 2
+ret
+end
+end

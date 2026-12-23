@@ -1,115 +1,106 @@
-# A verified checker for the borrow checker's drops
+# A verified checker for the borrow checker
 
-A Lean 4 (4.15.0, no dependencies) model of the rules in `doc/src/devdocs/borrowck.md`, with an executable
-checker and a proof that programs it accepts never use freed memory.
+A Lean 4 (4.15.0, no dependencies) model of the programs of `Compiler/src/ssair/borrowck_format.md`, an executable
+checker for them, and a proof that the programs that it accepts are memory safe. The contract is
+`doc/src/devdocs/borrowck.md`.
 
 ```
-lake build                               # checks all proofs, prints the axioms used, builds the tool
-.lake/build/bin/borrowck-verify [-v] FILE...   # check files in the format of Compiler/src/ssair/borrowck_format.md
-test/run.sh                              # examples for the tool
+lake build                                   # checks all proofs and builds the tool
+.lake/build/bin/borrowck-verify [-q] FILE... # check certificates
+test/run.sh                                  # examples for the tool
 ```
 
-## What is proven
+## The theorem
 
 ```lean
-theorem check_sound {P : Program} {cs : Certificate} (ck : check P cs = true) : Safe P
+theorem check_sound (P : Program) (ok : check P = true) : Safe P
+def Safe (P : Program) : Prop := ∀ s, Init P s → ∀ e, ¬ Steps P (.ok s) (.err e)
 ```
 
-`Safe P`: from any initial state, no sequence of steps reaches the error state. The error state is entered when an
-operation accesses a freed object, when something is freed twice, or when the rest of the program ("the world")
-can reach a freed object. (`Semantics.lean`)
+`Safe P` (`Safety.lean`): starting with a call of the entry point with arguments that satisfy its signature, no
+sequence of steps ends in an error. The steps (`Semantics.lean`) are
 
-* A program is a set of functions. The world calls them in any order. Each body is checked **against its own
-  signature, assuming only the signatures of the others**. The theorem is about the whole program with real
-  calls, so mutual recursion is included, and there is no assumption that callees behave.
-* Unknown code may **call back**: while a function is in an unknown call (`extern`), the world can call any function of
-  the program, to any depth. It can also catch exceptions of what it called, and then return to the suspended
-  function. (`Examples.callback_frees` is such an execution.)
-* Branches are nondeterministic. Between any two steps the world can allocate, and overwrite anything it can reach
-  with anything it can reach. Any operation can throw, which ends the frames down to one that called the world. The
-  operands are then in the hands of the world.
-* What happens on paths that never return is not part of a signature (`FCert.doom`).
+* operations, calls, returns, branches (any successor) and exceptions (at any operation) of **any task**, in any
+  order, where tasks create more tasks, and give objects to each other through handles and queues;
+* **the collector**, between any two steps. It chooses any set that contains the roots (live variables of all frames,
+  open preserve regions, globals) and is closed under references, and may mark any other object as collected, or start
+  its finalizers in a new task. Raw pointers are not roots. Collected objects are never reused, so each access through
+  a dangling pointer counts;
+* **hints**: `release` marks any subset of the objects that its operands own as released, also none, and their
+  finalizers may start.
 
-Further theorems:
+Any of these is an error: access to a collected object; access to a released one, unless by its own finalizer, and
+also to release it again; two tasks about to access one object that is neither immutable nor synchronized, one of them
+to write; access outside of the valid bytes; write to an immutable object.
 
-* `freed_only_by_drop`: an object is freed only by a `drop` in the running function.
-* `frames_live`: everything reachable from live variables of all suspended frames that can still resume is live. So
-  neither callees nor callbacks free anything that a frame below them still uses.
-* `Examples.*_ok`, `good_frees`, `callback_frees`: accepted programs, including one with mutual recursion and one with
-  callbacks; objects really are freed.
-* `Examples.*_rejected`: use after drop, double drop, drops of escaped, aliased and contained objects, a callee
-  dropping its argument, a recursive function with a false signature, and the counterexamples to earlier versions of
-  the contract (`ce1` to `ce4d`, `ce6`, `ce9` to `ce11`). For each, an execution reaches the error state, and so
-  *every* certificate is rejected.
+The initial heap is arbitrary: cyclic, with values in queues, registered finalizers, and garbage.
 
-There is no `sorry` and no `native_decide`. `Axioms.lean` prints the axioms of each theorem during the build: at most
-`propext`, `Classical.choice` and `Quot.sound`.
+`Axioms.lean` makes the build fail if the theorem depends on more than `propext`, `Classical.choice` and `Quot.sound`.
+There is no `sorry` and no `native_decide`.
+
+**It is not vacuous** (`Examples.lean`). `Works`: accepted programs that run to their end, with a pointer, a task, a
+channel, an exception, a finalizer, a hint, and collection. `Fails`: for each kind of error, a program that the
+checker rejects, with an execution that reaches the error. These are the files in `test`, read when Lean compiles the
+examples. The executions are checked by the kernel, with the interpreter in `Run.lean`, which is proven to do only
+steps of the semantics.
 
 ## What is not proven
 
-**That Julia is memory safe.** The theorem is about the abstract programs of `Syntax.lean`. Nothing here shows that
+**That Julia is memory safe.** The theorem is about the abstract programs. It is assumed that
 
-* `borrowck.jl` extracts an abstract program that covers everything the Julia IR does, including its judgement of
-  which types hold no references or may hold a buffer;
-* code generation, LLVM, or the C runtime implement the operations as modelled, or that later passes keep the drops
-  in the right place;
-* `ccall`, `unsafe_*`, pointers, `gc_preserve`, or finalizers follow the rules. The signatures of C functions are
-  assumed;
-* the analysis in `borrowck.jl` is equivalent to `check`. It is a different program. Only the output that
-  is passed through `borrowck-verify` is covered. Known differences are below.
+* the certificate describes the Julia program: all accesses, calls, tasks and pointers, and which types are immutable
+  or synchronized (region 0);
+* the reader (`Parse.lean`) understands the certificate as the format says. It is about 400 lines and not verified;
+* trusted functions do nothing that the most general body for their signature could not do. The reader writes this
+  body into the program (`Parse.trusted`), and `check` checks it. It does not link regions that the signature keeps
+  apart. A finalizer that a trusted function registers itself is not in the model: it has to be safe whenever its
+  object is unreachable or released;
+* models do the same as the functions that they replace;
+* inference, the optimizer, codegen, LLVM, the collector and the runtime are correct;
+* the caller of the entry point keeps its signature;
+* the compiled `check` computes the same as the function in the theorem: the Lean compiler is trusted when the tool
+  runs.
 
-**That memory is freed.** It is not: `Examples.leaky_leaks` is an accepted program that ends with a live object that
-nothing refers to. Leaks come from objects that escape, exceptions, and places where no `drop` was inserted.
+The tool prints the names, signatures and reasons of all trusted functions, and the models, of an accepted program.
+For a file with `stage optimized`, which is about one compiled function, it says `ACCEPTED`, not `PROVEN`, as the
+signatures of the callees come from the typed certificate. How the two stages are connected is argued in the contract,
+not proven.
 
-Assumptions of the model that the implementation has to meet:
+Also not covered: type confusion (there is no operation for it), deadlocks, leaks, and stack overflow.
 
-* The world never frees anything. Code without a checked body, dynamic calls, and functions with exception
-  handlers belong to the world: they must not drop anything, and their arguments must escape.
-* There is **one stack**. Callbacks are nested: the function that made the unknown call resumes only after
-  everything that was called back has returned or thrown. **Not modelled** are other tasks or threads that
-  run checked code whose frames interleave with these in another order. Julia programs do that all the time. The
-  expected argument is that another task only frees objects that it created itself and that did not escape, so
-  that it looks like steps of the world to this one. That is not formalised.
-* Callbacks happen at `extern`. Where the exporter prints a call with a known signature but without a body, for example
-  a C function in `FOREIGN_SIGS`, the callee is assumed to obey its signature, *including* anything it calls back.
-* Every step is atomic; there are no data races.
-* `drop deep` frees each distinct buffer once. Zero-length `Memory` singletons are not freed. (`jl_own_drop_deep` and
-  `own_is_droppable` in `src/gc-own.c` do this, judging by reading them.)
-* An operation touches the objects that `OpErr` in `Semantics.lean` lists. Merely copying, storing or returning a
-  dangling reference is not an error by itself; using it, or the world being able to reach it, is.
-* A buffer is stored only through variables whose type can hold one (`maybuf`).
+## The checker
 
-The parser (`Parse.lean`) and the inference of certificates (`Infer.lean`) are not verified. A wrong inference is
-harmless, since its result is checked. A wrong parser is not. It also makes these translations:
+`check` (`Checker.lean`) is one pass over each block, starting from the given `in` sets. It has no fixpoint, so there
+is nothing to trust or prove about one. A program with 240000 lines takes about 2 seconds.
 
-* Arguments without a `loans` line hold no reference, according to the compiler, and are replaced by such a value.
-* The model has no counterpart of a result that is anything reachable from an *escaped* argument (`er`). It
-  is weakened to an external result, for the function and for its calls.
-* A `call` without `fn=`, without arguments, and with `alias ext=1` is an unknown call (`extern`).
-* A block without successors that does not `ret` gets a successor without effect, so that its last operation happens.
-* A call of a function that is not in the file (or without `fn=`) **assumes** its signature. The tool then says
-  `checked, assuming N callee signatures`. Only `whole program checked` is an instance of `check_sound`.
+## The proof
 
-## Differences from `borrowck.jl`
+The program runs together with ghost state (`Ghost.lean`). Each region of each frame stands for an *instance*, and so
+does each value in a queue. Every object belongs to one instance. Giving a region away means that the frame continues
+with a new instance. The invariant `Inv` says:
 
-The checker here is coarser, so it rejects some programs that the compiler accepts:
-
-* `B(a)` is computed from `L`, not from what fields may *directly* point to (`direct`, `dcontents`). For example, a deep
-  drop of a `Vector` whose elements are still used elsewhere is rejected. The refinement is not proven here.
-* `ret=fresh` needs the returned variable to be the allocation itself, not a copy or a phi of it.
-* The `BORROWCK_SELF_STORE` rule (off by default) is not covered.
-
-In one respect it is finer: `home` tracks in which arguments a fresh object may end up. This is how the holes 9 and 10
-(a fresh object stored into two arguments, or stored and also returned) are closed.
-
-## Files
+* fields lead to objects of the same instance, or to shared ones;
+* an instance belongs to the frames of at most one task, or to one queue slot. Below a frame, `Sep` says what the
+  callers have lent;
+* usable variables refer to objects of the instance for their region;
+* a usable pointer points into an object that an open preserve region holds, directly or through one field, in the
+  frame or in a caller;
+* released objects are in instances that nobody has;
+* there is a set with all roots and no collected object;
+* objects whose finalizers have started are out of reach for all other tasks.
 
 | file | content |
 |:--|:--|
-| `Syntax`, `Semantics` | programs and their execution |
-| `Checker` | the executable `check` |
-| `Invariant`, `Preserve`, `Calls` | the ghost state and how operations preserve it |
-| `Bits`, `Extract` | from the `Bool` check to propositions |
-| `Soundness`, `Corollaries`, `Axioms` | the theorems |
-| `Trace`, `Examples` | running concrete programs; accepted and rejected examples |
-| `Infer`, `Parse`, `Main.lean` | the tool; unverified |
+| `Syntax`, `Semantics`, `Checker`, `Safety` | what the theorem is about. Read these to know what is proven |
+| `Sets`, `Code` | from the `Bool` checks to propositions; live variables are usable |
+| `Ghost` | the invariant |
+| `Micro`, `Heap` | small changes of the ghost state that preserve it |
+| `Exec`, `Calls` | operations; calls, tasks, returns, exceptions |
+| `Soundness`, `Axioms` | states and steps, and the theorem |
+| `Run`, `Load`, `Examples` | concrete executions |
+| `Parse`, `Explain`, `Main.lean` | the tool; unverified. `Explain` only makes messages |
+
+## Tests
+
+`test/run.sh` runs the tool on `test/*.bck` and on `test/borrowck/certificates/*.bck`, and compares with the verdict
+in the first line of each file: `accept`, `reject` or `malformed` (exit codes 0, 1 and 2).

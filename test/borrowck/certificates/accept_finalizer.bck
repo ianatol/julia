@@ -1,0 +1,28 @@
+# verdict: accept
+# why: a finalizer that touches only its own object, run at the death of the object
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 1
+params
+ret none
+block 1
+in
+alloc 1
+fin 1 F
+read 1
+release 1 1
+ret
+end
+fn F checked
+region 1 fin
+var 1 1
+params 1
+ret none
+block 1
+in 1
+write 1
+ret
+end
+end

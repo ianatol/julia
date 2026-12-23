@@ -1,0 +1,17 @@
+# verdict: malformed
+# why: an unknown operation
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 1
+params
+ret none
+block 1
+in
+alloc 1
+release 1 1
+par 1
+ret
+end
+end

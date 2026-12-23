@@ -264,6 +264,10 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz) JL_CANSAFEPOINT;
 // Like `jl_gc_managed_malloc`, for the data of a `GenericMemory`. The result may point past the
 // start of the allocation: `flags` receives the `GC_MALLOCD_*` flags to track and free it with.
 void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags) JL_CANSAFEPOINT;
+// Hint that the data of `m` is dead, though `m` itself may still be reachable. The GC may free
+// it at once. Returns 1 if it did; `m` then has its old length and no data. Returns 0 if
+// it ignored the hint, which it always may. Must be called in the gc-unsafe state.
+JL_DLLEXPORT int jl_gc_release_memory(struct _jl_genericmemory_t *m) JL_NOTSAFEPOINT;
 // Allocates a new weak-reference, assigns its value and increments Julia allocation
 // counters. If thread-local allocators are used, then this function should allocate in the
 // thread-local allocator of the thread referenced by the first jl_ptls_t argument.

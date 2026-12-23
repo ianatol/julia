@@ -937,6 +937,80 @@ static void gc_account_freed_malloced_memory(size_t freed, size_t nfreed) JL_NOT
     jl_atomic_fetch_add_relaxed((_Atomic(uint64_t) *)&gc_num.freecall, nfreed);
 }
 
+// Set by `JULIA_GC_POISON_RELEASED`: `jl_gc_release_memory` fills the block with 0xdb and leaks
+// it instead of freeing it, and reports when the same `Memory` is released again.
+static int gc_poison_released = 0;
+
+JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
+{
+    if (jl_genericmemory_how(m) != JL_GENERICMEMORY_GCMANAGED) {
+        if (__unlikely(gc_poison_released) && m->ptr == NULL && m->length != 0) {
+            jl_safe_printf("ERROR: data of Memory %p released twice\n", (void*)m);
+            jl_fprint_backtracet(ios_safe_stderr, jl_current_task);
+        }
+        return 0;
+    }
+    // Marking a buffer of references reads it, even if only a stale root has the `Memory`.
+    const jl_datatype_layout_t *layout = ((jl_datatype_t*)jl_typetagof(m))->layout;
+    if (layout->flags.arrayelem_isboxed || layout->first_ptr >= 0)
+        return 0;
+    jl_task_t *ct = jl_current_task;
+    // A cancellation must not abandon this function halfway.
+    if (jl_atomic_load_relaxed(&ct->reset_ctx) != NULL)
+        return 0;
+    assert(jl_atomic_load_relaxed(&ct->ptls->gc_state) == JL_GC_STATE_UNSAFE);
+    // Only this thread, or a collector while this thread is stopped, changes the list.
+    // A new entry is one of the last. After a collection it can be anywhere, so search longer
+    // for larger buffers, where that is still cheap compared to filling the buffer.
+    small_arraylist_t *list = &ct->ptls->gc_tls_common.heap.mallocarrays;
+    size_t limit = 64 + jl_genericmemory_nbytes(m) / 16;
+    size_t end = list->len > limit ? list->len - limit : 0;
+    size_t i = list->len;
+    uintptr_t entry;
+    do {
+        if (i == end)
+            return 0; // allocated by another thread, or too far away
+        entry = (uintptr_t)list->items[--i];
+    } while ((entry & ~(uintptr_t)GC_MALLOCD_FLAGS) != (uintptr_t)m);
+    int flags = entry & GC_MALLOCD_FLAGS;
+    if (!(flags & GC_MALLOCD_ALIGNED))
+        return 0; // passed to `unsafe_wrap`
+    list->items[i] = list->items[--list->len];
+
+    int last_errno = errno;
+#ifdef _OS_WINDOWS_
+    DWORD last_error = GetLastError();
+#endif
+    size_t freed;
+    if (__unlikely(gc_poison_released)) {
+        freed = 0;
+        memset(m->ptr, 0xdb, jl_genericmemory_nbytes(m));
+    }
+    else {
+        freed = jl_gc_free_memory(m, flags);
+    }
+#ifdef _OS_WINDOWS_
+    SetLastError(last_error);
+#endif
+    errno = last_errno;
+    // Codegen may load the length later than the program does, so it has to stay.
+    m->ptr = NULL;
+    jl_genericmemory_data_owner_field(m) = NULL;
+
+    jl_atomic_fetch_add_relaxed((_Atomic(uint64_t) *)&gc_num.freecall, 1);
+    // Lower the heap size at once, which delays the next collection. But the heuristics rely on
+    // it not being lower than after the last collection: account for the rest in the next one.
+    uint64_t heap_size = jl_atomic_load_relaxed(&gc_heap_stats.heap_size);
+    while (heap_size >= old_heap_size + freed) {
+        if (jl_atomic_cmpswap_relaxed(&gc_heap_stats.heap_size, &heap_size, heap_size - freed)) {
+            jl_atomic_fetch_add_relaxed((_Atomic(int64_t) *)&gc_num.freed, freed);
+            return 1;
+        }
+    }
+    jl_batch_accum_free_size(&ct->ptls->gc_tls_common.gc_num, freed);
+    return 1;
+}
+
 // pool allocation
 STATIC_INLINE jl_taggedvalue_t *gc_reset_page(jl_ptls_t ptls2, const jl_gc_pool_t *p, jl_gc_pagemeta_t *pg) JL_NOTSAFEPOINT
 {
@@ -4558,6 +4632,8 @@ void jl_gc_init(void)
 
     jl_gc_init_page();
     jl_gc_debug_init();
+    char *poison = getenv("JULIA_GC_POISON_RELEASED");
+    gc_poison_released = poison != NULL && atoi(poison) != 0;
 
     arraylist_new(&finalizer_list_marked, 0);
     arraylist_new(&to_finalize, 0);

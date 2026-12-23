@@ -120,6 +120,14 @@ public
     exit_on_sigint,
     windowserror,
 
+# Borrow checker
+    Locked,
+    Owned,
+    ProgramReport,
+    checked_pointer,
+    with_lock,
+    write_certificate,
+
 # Macros
     @assume_effects,
     @constprop,

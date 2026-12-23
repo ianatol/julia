@@ -1,35 +1,48 @@
-import Borrowck.Infer
-import Borrowck.Parse
-open Borrowck
+import Borrowck.Explain
+import Borrowck.Axioms
+open Borrowck Borrowck.Parse
 
-/-- `borrowck-verify FILE...`: check the functions in each file. Exit code 1 if one is rejected. -/
-def main (args : List String) : IO UInt32 := do
-  if args.isEmpty then
-    IO.eprintln "usage: borrowck-verify [-v] FILE..."
+def usage : String := "usage: borrowck-verify [-q] FILE...
+Check certificates of the borrow checker (Compiler/src/ssair/borrowck_format.md).
+Exit code: 0 if all are accepted, 1 if one is not accepted, 2 if one cannot be read. -q prints only one line for each file."
+
+/-- Check one file and return the exit code. -/
+def verify (quiet : Bool) (name : String) : IO UInt32 := do
+  let text ← try some <$> IO.FS.readFile name catch e => do IO.println s!"{name}: UNREADABLE: {e}"; pure none
+  let some text := text | return 2
+  match parse text with
+  | .error e =>
+    IO.println s!"{name}: MALFORMED: {e}"
     return 2
-  let verbose := args.contains "-v"
-  let mut bad := false
-  for a in args.filter (· ≠ "-v") do
-    let text ← IO.FS.readFile a
-    match Parse.file text >>= Parse.program with
-    | .error e => IO.println s!"{a}: {e}"; bad := true
-    | .ok l =>
-      let cs := inferAll l.prog
-      let mut allok := true
-      for i in [0:l.nreal] do
-        let F := l.prog[i]!
-        let c := cs[i]!
-        let drops := F.code.foldl (fun n i => match i.op with | .drop .. => n + 1 | _ => n) 0
-        if checkFunc l.prog F c then
-          IO.println s!"ok        {l.names[i]!} ({drops} drops)"
-        else
-          IO.println s!"REJECTED  {l.names[i]!} ({drops} drops)"
-          allok := false
-          if verbose then for m in explain l.prog F c do IO.println s!"          {m}"
-      if !allok then bad := true
-      else if l.nreal == l.prog.size then
-        -- the hypothesis of `check_sound` for the whole program
-        if check l.prog cs then IO.println s!"{a}: whole program checked"
-        else IO.println s!"{a}: whole program REJECTED"; bad := true
-      else IO.println s!"{a}: checked, assuming {l.prog.size - l.nreal} callee signatures"
-  return if bad then 1 else 0
+  | .ok f =>
+    let entry := f.info[f.prog.entry]!.name
+    let what := if f.optimized then s!"hints of {entry}" else s!"program {entry}"
+    -- `check_sound f.prog : check f.prog = true → Safe f.prog`
+    if check f.prog then
+      let count (s : Status) := (f.info.filter (·.status == s)).size
+      IO.println s!"{name}: {if f.optimized then "ACCEPTED" else "PROVEN"}: {what} ({count .checked} checked, {count .library - 1} library, {count .model} model, {count .trusted} trusted functions)"
+      unless quiet do
+        if f.optimized then
+          IO.println "  This is about one compiled function. It assumes the signatures below, which the typed certificate has to prove."
+        for i in f.info do
+          if i.status == .trusted then IO.println s!"  trusted: {i.name}{i.sig}{if i.reason == "" then "" else " : " ++ i.reason}"
+        for i in f.info do
+          if i.status == .model then IO.println s!"  model: {i.name}{i.sig} : assumed to do the same as the function that it replaces"
+      return 0
+    else
+      IO.println s!"{name}: REJECTED: {what}"
+      unless quiet do
+        let msgs := explain f
+        for m in msgs.take 50 do IO.println s!"  {m}"
+        if msgs.length > 50 then IO.println s!"  ... and {msgs.length - 50} more"
+      return 1
+
+def main (args : List String) : IO UInt32 := do
+  let quiet := args.contains "-q"
+  let files := args.filter (· != "-q")
+  if files.isEmpty || files.any (·.startsWith "-") then
+    IO.eprintln usage
+    return 2
+  let mut rc := 0
+  for a in files do rc := max rc (← verify quiet a)
+  return rc

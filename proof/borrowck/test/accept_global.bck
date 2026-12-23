@@ -1,0 +1,36 @@
+# verdict: accept
+# why: a global channel, and an atomic store of a shared object into another
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 0
+var 2 1
+var 3 2
+var 4 0
+params
+ret none
+block 1
+in
+global 1 Main.ch
+alloc 2
+send 1 2
+spawn 3 worker
+alloc 4
+store 1 4
+ret
+end
+fn worker checked
+var 1 0
+var 2 1
+params
+ret none
+block 1
+in
+global 1 Main.ch
+recv 2 1
+write 2
+release 1 2
+ret
+end
+end

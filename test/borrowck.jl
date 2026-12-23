@@ -1,509 +1,1328 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-# Tests of the borrow checker, Compiler/src/ssair/borrowck.jl. Names of the form `cexN` refer to the holes that
-# the Lean formalisation found in earlier versions of the rules.
+# Tests of the borrow checker: Compiler/src/ssair/borrowck.jl and base/borrowck.jl. The rules are in
+# doc/src/devdocs/borrowck.md. Whole programs with an expected verdict are in the directory `borrowck`.
 
 using Test
-using Core: @own
+using Base: Locked, Owned, checked_pointer, with_lock, ProgramReport
 
 const BC = Base.Compiler
+# If the verified checker was built, then it has to agree
+const VERIFIER = get(ENV, "JULIA_BORROWCK_VERIFY", "")
 
-mutable struct Box; x::Any; end
-mutable struct Node; next::Union{Nothing,Node}; v::Int; end
-mutable struct MemBox; mem::Memory{Int}; end
-mutable struct TwoMem; a::Memory{Int}; b::Memory{Int}; end
-mutable struct Fin; x::Int; end
-struct Imm; r::Base.RefValue{Int}; end
-const GLOBAL = Box(nothing)
-const GLOBALNODE = Node(nothing, 0)
-@noinline opaque(@nospecialize x) = Base.inferencebarrier(identity)(x)
-@noinline nodev(x::Node) = x.v
-
-report(@nospecialize(f), @nospecialize(tt)) = only(code_borrowck(f, tt))
-# statuses of the allocations of type `T`
-statuses(@nospecialize(f), @nospecialize(tt), @nospecialize(T)) =
-    [s.status for s in report(f, tt).sites if s.type <: T]
-isdropped(s::Symbol) = s === :dropped || s === :dropped_deep
-alldropped(f, tt, T) = (s = statuses(f, tt, T); !isempty(s) && all(isdropped, s))
-# There may be no such allocation at all, if the optimizer got rid of it. That would test nothing.
-nonedropped(f, tt, T) = (s = statuses(f, tt, T); !isempty(s) && !any(isdropped, s))
-rules(f, tt) = Set(v.rule for v in report(f, tt).violations)
-argflags(f, tt, i) = report(f, tt).args[i+1]
-const ESC, RET, EXT, TAINT, MUT, MOVED = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
-const FRESH, REXT, RTAINT = 0x01, 0x02, 0x04
-
-old_debug = BC.BORROWCK_DEBUG[]
-# Make it an error if the validator rejects a drop, or if the translation of a statement misses an operand
-BC.BORROWCK_DEBUG[] = true
-
-@testset "what is dropped" begin
-    d1(n) = (v = Vector{Int}(undef, n); v[1] = 2; v[1])
-    @test alldropped(d1, (Int,), Vector{Int})
-    @test alldropped(d1, (Int,), Memory{Int})
-    d2(n) = length(string(n))
-    @test alldropped(d2, (Int,), String)
-    @noinline mk(n) = zeros(n)
-    @test report(mk, (Int,)).res & (FRESH | RTAINT) == FRESH
-    d3(n) = (a = mk(n); b = copy(a); a[1] + b[1])
-    @test alldropped(d3, (Int,), Vector{Float64})
-    # on each branch
-    d4(n) = (a = mk(n); n > 3 ? a[1] : a[2] + 1)
-    @test alldropped(d4, (Int,), Vector{Float64})
-    # in a loop, each instance
-    d5(n) = (s = 0.0; for i in 1:n; a = mk(i); s += a[1]; end; s)
-    @test alldropped(d5, (Int,), Vector{Float64})
-    # nothing is dropped twice or after a move to the caller
-    d6(n) = (a = mk(n); a[1] = 2; a)
-    @test statuses(d6, (Int,), Vector{Float64}) == [:returned]
-    # an argument belongs to the caller
-    d7(a) = (a[1] = 1; nothing)
-    @test isempty(report(d7, (Vector{Int},)).sites)
-    @test argflags(d7, (Vector{Int},), 1) & (ESC | RET | EXT | TAINT) == 0
+rules(@nospecialize(f), @nospecialize(tt=())) = unique(v.rule for v in check_program(f, tt; verifier="").violations)
+function accepted(@nospecialize(f), @nospecialize(tt=()))
+    r = check_program(f, tt; verifier=VERIFIER)
+    ok = isempty(r.violations) && r.status === (isempty(VERIFIER) ? :not_verified : :proven)
+    ok || show(stderr, MIME("text/plain"), r)
+    return ok
 end
+hints(@nospecialize(f), @nospecialize(tt=())) = Set((h.func, h.variable) for h in check_program(f, tt; verifier="").hints)
+getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.rule : rethrow() end
 
-@testset "types that are never freed" begin
-    t1() = (t = Task(() -> 1); t.sticky = false; nothing)
-    @test nonedropped(t1, (), Task) || isempty(statuses(t1, (), Task))
-    fin(n) = (x = Fin(n); finalizer(opaque, x); x.x)
-    @test nonedropped(fin, (Int,), Fin)
-    # immutable objects have no identity
-    im(n) = (x = Ref(n); y = Imm(x); opaque(1); y.r[])
-    @test !any(s -> s.type === Imm && isdropped(s.status), report(im, (Int,)).sites)
-    sym(n) = Symbol(string(n)) === :a
-    @test isempty(statuses(sym, (Int,), Symbol))
-end
-
-@testset "counterexamples" begin
-    # 1: a callee stores an external reference into its argument
-    @noinline c1f(x) = (x.x = GLOBAL; nothing)
-    @test argflags(c1f, (Box,), 1) & EXT != 0
-    c1(n) = (x = Box(nothing); c1f(x); v = x.x::Box; y = Node(nothing, n); v.x = y; nothing)
-    @test nonedropped(c1, (Int,), Node)
-    # 2: the result of a call, or of a load from an argument, may be external
-    @noinline c2f(x) = GLOBAL
-    c2(n) = (x = Box(nothing); v = c2f(x); y = Node(nothing, n); v.x = y; nothing)
-    @test nonedropped(c2, (Int,), Node)
-    c2b(b, n) = (v = b.x::Box; y = Node(nothing, n); v.x = y; nothing)
-    @test nonedropped(c2b, (Box, Int), Node)
-    # 3: the escape of an instance is not undone by the next one
-    function c3(n)
-        local x = Box(nothing)
-        for i in 1:n
-            GLOBAL.x = x
-            y = x.x
-            x = Box(y)
-        end
-        v = x.x
-        z = Node(nothing, n)
-        v isa Box && (v.x = z)
-        nothing
+@testset "example $file" for file in filter(endswith(".jl"), readdir(joinpath(@__DIR__, "borrowck")))
+    path = joinpath(@__DIR__, "borrowck", file)
+    header = Dict{String,Vector{String}}()
+    for l in eachline(path)
+        m = match(r"^# ([a-z-]+): (.*)$", l)
+        m === nothing || push!(get!(Vector{String}, header, m[1]), strip(m[2]))
     end
-    @test nonedropped(c3, (Int,), Node)
-    # 4a: two owners of one buffer
-    c4a(n) = (m = Memory{Int}(undef, n); a = MemBox(m); b = MemBox(m); opaque(1);
-              x = a.mem[1]; opaque(2); x + b.mem[2])
-    @test count(==(:dropped_deep), statuses(c4a, (Int,), MemBox)) <= 1
-    # 4b: a callee stores one buffer into both of its arguments
-    @noinline c4bf(x, y, n) = (m = Memory{Int}(undef, n); x.mem = m; y.mem = m; nothing)
-    @test argflags(c4bf, (MemBox, MemBox, Int), 1) & TAINT != 0
-    @test argflags(c4bf, (MemBox, MemBox, Int), 2) & TAINT != 0
-    # 4d: a buffer that is still in use
-    c4d(n) = (m = Memory{Int}(undef, n); m[1] = 1; a = MemBox(m); opaque(1); a.mem = m; opaque(2); m)
-    @test !(:dropped_deep in statuses(c4d, (Int,), MemBox))
-    @test nonedropped(c4d, (Int,), Memory{Int})
-    # 6: a callee rearranges the graph of its argument
-    @noinline c6f(x) = ((x.x::Box).x = (x.x::Box).x::Node; nothing)
-    @test argflags(c6f, (Box,), 1) & ESC != 0
-    # 8: exception handlers
-    c8(n) = (x = Node(nothing, n); try opaque(x) catch; end; x.v)
-    r = report(c8, (Int,))
-    @test r.args === nothing && isempty(r.sites)
-    # 9: one object stored into two arguments
-    @noinline c9f(x, y) = (b = Box(nothing); x.x = b; y.x = b; nothing)
-    @test argflags(c9f, (Box, Box), 1) & EXT != 0
-    @test argflags(c9f, (Box, Box), 2) & EXT != 0
-    c9(n) = (x = Box(nothing); y = Box(nothing); c9f(x, y); c = Node(nothing, n); (x.x::Box).x = c;
-             opaque(1); ((y.x::Box).x::Node).v)
-    @test nonedropped(c9, (Int,), Node)
-    # 10: one object stored into an argument and returned
-    @noinline c10f(x) = (b = Box(nothing); x.x = b; b)
-    f = argflags(c10f, (Box,), 1)
-    @test f & RET != 0 || (f & EXT != 0 && report(c10f, (Box,)).res & REXT != 0)
-    c10(n) = (x = Box(nothing); v = c10f(x); u = x.x::Box; c = Node(nothing, n); u.x = c; opaque(1); (v.x::Node).v)
-    @test nonedropped(c10, (Int,), Node)
-    # 11: the result is a new object around an argument
-    @noinline c11f(x) = Box(x)
-    c11(n) = (v = c11f(nothing); y = Node(nothing, n); v.x = y; opaque(1); (v.x::Node).v)
-    @test c11(5) == 5
-    @test all(s -> !isdropped(s.status) || occursin("after", s.reason), report(c11, (Int,)).sites)
-end
-
-@testset "aliasing" begin
-    # through fields
-    a1(n) = (x = Node(nothing, n); b = Box(x); y = b.x::Node; b.x = nothing; opaque(1); y.v)
-    r = report(a1, (Int,))
-    @test a1(3) == 3
-    # through a view
-    a2(n) = (a = zeros(n); v = view(a, 2:n); opaque(1); v)
-    @test nonedropped(a2, (Int,), Vector{Float64})
-    # reshape and wrap share the buffer
-    a3(n) = (a = zeros(n); b = reshape(a, 1, n); b)
-    @test nonedropped(a3, (Int,), Memory{Float64})
-    a4(n) = (m = Memory{Int}(undef, n); a = Base.wrap(Array, m, (n,)); b = Base.wrap(Array, m, (n,)); a[1] = 1; opaque(1); b)
-    @test nonedropped(a4, (Int,), Memory{Int})
-    # closures
-    a5(n) = (x = Node(nothing, n); () -> x.v)
-    @test nonedropped(a5, (Int,), Node)
-    a6(n) = (x = Node(nothing, n); GLOBAL.x = () -> x.v; nothing)
-    @test nonedropped(a6, (Int,), Node)
-    # a string from the memory of an array
-    a7(n) = (v = Vector{UInt8}(undef, n); fill!(v, 0x61); String(v))
-    @test a7(3) == "aaa"
-    # `jl_genericmemory_to_string` may return an alias. (On the path that copies, the memory is dropped.)
-    a7b(m::Memory{UInt8}) = ccall(:jl_genericmemory_to_string, Ref{String}, (Any, Int), m, length(m))
-    @test argflags(a7b, (Memory{UInt8},), 1) & RET != 0
-    a7c(n) = (m = Memory{UInt8}(undef, n); fill!(m, 0x61); ccall(:jl_genericmemory_to_string, Ref{String}, (Any, Int), m, n))
-    @test nonedropped(a7c, (Int,), Memory{UInt8})
-    # tasks run later
-    a8(n) = (x = Node(nothing, n); t = @async x.v; t)
-    @test nonedropped(a8, (Int,), Node)
-    a9(n) = (x = Node(nothing, n); fetch(Threads.@spawn x.v)::Int)
-    @test nonedropped(a9, (Int,), Node)
-    # an exception carries it out
-    a10(n) = (x = Node(nothing, n); n > 100 && throw(x); x.v)
-    @test a10(1) == 1
-    @test all(!=(:dropped), statuses(n -> throw(Node(nothing, n)), (Int,), Node))
-end
-
-@testset "loops" begin
-    # the previous instance stays live
-    function l1(n)
-        a = Node(nothing, 0); s = 0
-        for i in 1:n
-            b = Node(nothing, i)
-            opaque(1)
-            s += a.v
-            a = b
-        end
-        s + a.v
+    mod = Module()
+    Core.eval(mod, :(using Base: Locked, Owned, checked_pointer, with_lock, @own, @borrowck, move, drop!, borrow, borrow_mut))
+    Base.include(mod, path)
+    entry = Base.invokelatest(getglobal, mod, :main)
+    r = Base.invokelatest(check_program, entry, (); verifier=VERIFIER)
+    if only(header["verdict"]) == "proven"
+        @test isempty(r.violations)
+        isempty(VERIFIER) || @test r.status === :proven
+        Base.invokelatest(entry)
+    else
+        rule, at = Symbol(only(header["rule"])), only(header["at"])
+        @test r.status === :rejected
+        @test any(v -> v.rule === rule && occursin(at, something(Base._borrowck_source_line(v.file, v.line), "")), r.violations)
     end
-    @test l1(10) == sum(0:9) + 10
-    # swap
-    function l2(n)
-        a = Node(nothing, 1); b = Node(nothing, 2)
-        for i in 1:n
-            a, b = b, a
-            a.v += i
-        end
-        a.v - b.v
+    found = Set(string(h.func, " ", h.variable) for h in r.hints)
+    for h in get(header, "hint", [])
+        @test h in found
     end
-    @test l2(3) == (let a = 1, b = 2; for i in 1:3; a, b = b, a; a += i; end; a - b; end)
-    # a list that keeps everything
-    function l3(n)
-        h = nothing
-        for i in 1:n
-            h = Node(h, i)
-        end
-        s = 0
-        while h !== nothing
-            s += h.v
-            h = h.next
-        end
-        s
+    for h in get(header, "no-hint", [])
+        @test !(h in found)
     end
-    @test l3(10) == 55
-    # a value from the iteration before
-    function l4(n)
-        local prev = zeros(1); s = 0.0
-        for i in 1:n
-            cur = fill(Float64(i), 2)
-            s += prev[1]
-            prev = cur
+end
+
+mutable struct Cell; x::Int; end
+mutable struct Holder; v::Vector{Int}; end
+mutable struct BNode; next::Union{Nothing,BNode}; v::Int; end
+mutable struct Tree; l::Union{Nothing,Tree}; r::Union{Nothing,Tree}; v::Int; end
+struct Point; x::Float64; y::Float64; end
+struct Named; name::String; tags::Vector{String}; end
+abstract type Shape end
+struct Circle <: Shape; r::Float64; end
+struct Square <: Shape; a::Float64; end
+
+@borrowck area(c::Circle) = 3.0 * c.r^2
+@borrowck area(s::Square) = s.a^2
+@borrowck gcd_(a::Int, b::Int) = b == 0 ? a : gcd_(b, a % b)
+@own t=:mut function insert_!(t::Tree, v::Int)
+    if v < t.v
+        l = t.l
+        l === nothing ? (t.l = Tree(nothing, nothing, v)) : insert_!(l, v)
+    else
+        r = t.r
+        r === nothing ? (t.r = Tree(nothing, nothing, v)) : insert_!(r, v)
+    end
+    return nothing
+end
+@borrowck total(t::Union{Nothing,Tree}) = t === nothing ? 0 : total(t.l) + t.v + total(t.r)
+
+@testset "accepted programs" begin
+    @testset "numbers, tuples and immutable structs" begin
+        @test accepted(gcd_, (Int, Int))
+        @borrowck function newton(x::Float64)
+            y = x
+            for _ in 1:20
+                y = 0.5 * (y + x / y)
+            end
+            return y
         end
-        s
-    end
-    @test l4(4) == 6.0
-end
-
-@testset "raw pointers" begin
-    p1(n) = (a = zeros(UInt8, n); GC.@preserve a (p = pointer(a); unsafe_store!(p, 0x07); opaque(1); unsafe_load(p)))
-    @test p1(3) === 0x07
-    for d in report(p1, (Int,)).sites
-        @test !isdropped(d.status) || startswith(d.reason, "after")
-    end
-    # references copied as bytes
-    @noinline readfirst(d) = (d[1]::Node).v
-    for copyit in ((d, s) -> ccall(:memmove, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), pointer(d), pointer(s), sizeof(Int)),
-                   (d, s) -> ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), pointer(d), pointer(s), sizeof(Int)),
-                   (d, s) -> ccall(:nosuchfunction, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}), pointer(d), pointer(s)),
-                   (d, s) -> unsafe_copyto!(pointer(d), pointer(s), 1),
-                   (d, s) -> unsafe_copyto!(d, 1, s, 1, 1),
-                   (d, s) -> unsafe_store!(Ptr{Ptr{Cvoid}}(pointer(d)), unsafe_load(Ptr{Ptr{Cvoid}}(pointer(s)))))
-        p3(n) = (x = Node(nothing, n); s = Memory{Node}(undef, 1); s[1] = x; d = Memory{Node}(undef, 1);
-                 GC.@preserve s d copyit(d, s); readfirst(d))
-        r = report(p3, (Int,))
-        # nothing in `r` may free `x` before `readfirst` is done
-        reads = findlast(st -> Base.isexpr(st, :invoke) && st.args[1].def.def.name === nameof(readfirst),
-                         only(Base.code_ircode(p3, (Int,)))[1].stmts.stmt)
-        for d in r.sites
-            d.type === Node && isdropped(d.status) || continue
-            @test parse(Int, match(r"%(\d+)", d.reason)[1]) >= reads
+        @test accepted(newton, (Float64,))
+        @borrowck norm_(p::Point) = sqrt(p.x^2 + p.y^2)
+        @borrowck function points()
+            ps = Point[]
+            for i in 1:10
+                push!(ps, Point(i, 2i))
+            end
+            s = 0.0
+            for p in ps
+                s += norm_(p)
+            end
+            return s
         end
+        @test accepted(points)
+        @borrowck swap(t::Tuple{Int,Float64}) = (t[2], t[1])
+        @test accepted(swap, (Tuple{Int,Float64},))
+        @borrowck function mixed(n::Int)
+            a, b = divrem(n, 7)
+            c = clamp(a, 0, 5) + max(b, 3) + abs(-n)
+            return c << 2 ⊻ count_ones(n) + round(Int, 2.5) + Int(true)
+        end
+        @test accepted(mixed, (Int,))
     end
-    # bytes that are not references do not tie the two buffers together
-    p4(a) = copy(a)
-    @test report(p4, (Vector{Int},)).res & (FRESH | RTAINT) == FRESH
-    @test argflags(p4, (Vector{Int},), 1) == 0
-    # the pointer itself keeps it, even without `GC.@preserve`
-    p2(n) = (a = zeros(UInt8, n); pointer(a))
-    @test nonedropped(p2, (Int,), Memory{UInt8})
+    @testset "arrays" begin
+        @borrowck function sieve(n::Int)
+            p = fill(true, n)
+            p[1] = false
+            for i in 2:n
+                p[i] || continue
+                for j in 2i:i:n
+                    p[j] = false
+                end
+            end
+            return count(p)
+        end
+        @test accepted(sieve, (Int,))
+        @test sieve(100) == 25
+        @borrowck function matmul(A::Matrix{Float64}, B::Matrix{Float64})
+            size(A, 2) == size(B, 1) || throw(DimensionMismatch("sizes"))
+            C = zeros(size(A, 1), size(B, 2))
+            for j in axes(B, 2), k in axes(A, 2), i in axes(A, 1)
+                C[i, j] += A[i, k] * B[k, j]
+            end
+            return C
+        end
+        @test accepted(matmul, (Matrix{Float64}, Matrix{Float64}))
+        @test matmul([1. 2; 3 4], [1. 0; 0 1]) == [1. 2; 3 4]
+        @borrowck function stack()
+            s = Int[]
+            for i in 1:5
+                push!(s, i)
+            end
+            t = 0
+            while !isempty(s)
+                t = 10t + pop!(s)
+            end
+            resize!(s, 3)
+            s[1] = t
+            c = copy(s)
+            c[1] += 1
+            return s[1] + c[1]
+        end
+        @test accepted(stack)
+        @borrowck function higher(n::Int)
+            v = [i^2 for i in 1:n]
+            w = map(x -> x + 1, v)
+            u = filter(isodd, w)
+            foreach(x -> println(x), u)
+            return sum(x -> 2x, v) + sum(w) + (any(x -> x > 3, u) ? 1 : 0) + sum(x * 2 for x in w)
+        end
+        @test accepted(higher, (Int,))
+        @borrowck function views(n::Int)
+            v = collect(1:n)
+            w = view(v, 2:n)
+            w[1] = 7
+            sort!(v)
+            return sum(w) + maximum(v) + length(w)
+        end
+        @test accepted(views, (Int,))
+        @borrowck function nested()
+            vv = Vector{Int}[]
+            push!(vv, [1, 2])
+            push!(vv, [3])
+            push!(vv[1], 5)
+            s = 0
+            for v in vv, x in v
+                s += x
+            end
+            return s
+        end
+        @test accepted(nested)
+        @test nested() == 11
+        @borrowck function enumerated(v::Vector{Int})
+            s = 0
+            for (i, x) in enumerate(v)
+                s += i * x
+            end
+            for (x, y) in zip(v, v)
+                s += x * y
+            end
+            for i in eachindex(v)
+                s += v[i]
+            end
+            return s
+        end
+        @test accepted(enumerated, (Vector{Int},))
+    end
+    @testset "mutable structs" begin
+        @own c=:mut function inc!(c::Cell, n::Int)
+            c.x += n
+            return nothing
+        end
+        @borrowck function cells()
+            c = Cell(1)
+            for i in 1:3
+                inc!(c, i)
+            end
+            return c.x
+        end
+        @test accepted(cells)
+        @test cells() == 7
+        @borrowck function linked(n::Int)
+            h = nothing
+            for i in 1:n
+                h = BNode(h, i)
+            end
+            s = 0
+            while h !== nothing
+                s += h.v
+                h = h.next
+            end
+            return s
+        end
+        @test accepted(linked, (Int,))
+        @test linked(10) == 55
+        @borrowck function trees()
+            t = Tree(nothing, nothing, 5)
+            for v in [3, 8, 1, 4]
+                insert_!(t, v)
+            end
+            return total(t)
+        end
+        @test accepted(trees)
+        @test trees() == 21
+        @own h=:mut v=into(h) function put_in!(h::Holder, v::Vector{Int})
+            h.v = v
+            return nothing
+        end
+        @borrowck function into_holder()
+            h = Holder(Int[])
+            v = [1, 2]
+            put_in!(h, v)
+            push!(h.v, 3)
+            return length(v)
+        end
+        @test accepted(into_holder)
+        @own h=:borrow ret=h inner(h::Holder) = h.v
+        @borrowck borrowed() = (h = Holder([1]); v = inner(h); v[1])
+        @test accepted(borrowed)
+    end
+    @testset "borrowed elements" begin
+        @borrowck f1(vv::Vector{Vector{Int}}) = length(map(length, vv)) + sum(length, vv) + length([v[1] for v in vv])
+        @test accepted(f1, (Vector{Vector{Int}},))
+        @own ret=vv f2(vv::Vector{Vector{Int}}) = filter(v -> length(v) > 1, vv)
+        @test accepted(f2, (Vector{Vector{Int}},))
+        @borrowck f3(d::Dict{String,Vector{Int}}) = (n = 0; for (k, v) in d; n += length(k) + v[1]; end; for v in values(d); n += v[1]; end; n)
+        @test accepted(f3, (Dict{String,Vector{Int}},))
+        @borrowck f4() = (s = Set{Int}(); push!(s, 1); n = 0; for x in s; n += x; end; 1 in s ? n : 0)
+        @test accepted(f4)
+    end
+    @testset "union splitting" begin
+        @borrowck function shapes()
+            ss = Union{Circle,Square}[]
+            push!(ss, Circle(1.0))
+            push!(ss, Square(2.0))
+            a = 0.0
+            for s in ss
+                a += area(s)
+            end
+            return a
+        end
+        @test accepted(shapes)
+        @test shapes() == 7.0
+    end
+    @testset "dictionaries and strings" begin
+        @borrowck function words(text::String)
+            d = Dict{String,Int}()
+            for w in split(text, ' ')
+                k = String(w)
+                d[k] = get(d, k, 0) + 1
+            end
+            n = 0
+            for (k, v) in d
+                println(k, ": ", v)
+                n += v
+            end
+            haskey(d, "a") && delete!(d, "a")
+            return n + length(d)
+        end
+        @test accepted(words, (String,))
+        @borrowck function dictvalues()
+            d = Dict{Symbol,Vector{Int}}()
+            d[:a] = [1]
+            push!(d[:a], 2)
+            v = get!(d, :b, Int[])
+            push!(v, 3)
+            return length(d[:a]) + sum(v)
+        end
+        @test accepted(dictvalues)
+        @test dictvalues() == 5
+        @borrowck function palindrome(s::String)
+            t = lowercase(s)
+            for c in t
+                c == ' ' && return false
+            end
+            return t == reverse(t) && startswith(t, "a") || occursin("bc", string(t, 1, 'x')) || "x$(length(s))" == "x3"
+        end
+        @test accepted(palindrome, (String,))
+        @borrowck mkname() = (n = Named("a", ["b", "c"]); push!(n.tags, "d"); length(n.tags) + length(n.name))
+        @test accepted(mkname)
+    end
+    @testset "exceptions" begin
+        @borrowck function caught(s::String)
+            v = [1, 2, 3]
+            r = try
+                parse(Int, s) + v[5]
+            catch
+                push!(v, 4)
+                -1
+            finally
+                push!(v, 5)
+            end
+            return r + length(v)
+        end
+        @test accepted(caught, (String,))
+        @test caught("1") == 4
+        @borrowck rethrown(v::Vector{Int}) = try v[1] catch e; e isa BoundsError || rethrow(); 0 end
+        @test accepted(rethrown, (Vector{Int},))
+    end
+    @testset "moves" begin
+        @own v=:move consume(v::Vector{Int}) = length(v)
+        @borrowck function moves(n::Int)
+            v = Int[]
+            for i in 1:n
+                push!(v, i)
+                if i > 3
+                    consume(v)
+                    v = Int[]
+                end
+            end
+            w = move(v)
+            return length(w)
+        end
+        @test accepted(moves, (Int,))
+        @borrowck dropped() = (v = [1]; n = length(v); drop!(v); n)
+        @test accepted(dropped)
+    end
+    @testset "tasks" begin
+        @borrowck function pipeline()
+            c = Channel{Vector{Int}}(2)
+            t = Threads.@spawn begin
+                for i in 1:3
+                    v = [i, i]
+                    put!(c, v)
+                end
+                close(c)
+                nothing
+            end
+            s = 0
+            for i in 1:3
+                v = take!(c)
+                push!(v, 1)
+                s += sum(v)
+            end
+            wait(t)
+            return s
+        end
+        @test accepted(pipeline)
+        @test pipeline() == 15
+        @borrowck function giveback()
+            v = [1]
+            t = Threads.@spawn (push!(v, 2); v)
+            w = fetch(t)
+            push!(w, 3)
+            return length(w)
+        end
+        @test accepted(giveback)
+        @test giveback() == 3
+        @borrowck function atomics()
+            a = Threads.Atomic{Int}(0)
+            t = Threads.@spawn (Threads.atomic_add!(a, 1); nothing)
+            Threads.atomic_add!(a, 1)
+            wait(t)
+            return a[]
+        end
+        @test accepted(atomics)
+        @test atomics() == 2
+        @borrowck function counted()
+            l = Locked(Dict{Int,Int}())
+            t = Threads.@spawn with_lock(l) do d
+                d[1] = 1
+                nothing
+            end
+            with_lock(l) do d
+                d[2] = 2
+                nothing
+            end
+            wait(t)
+            return with_lock(length, l)
+        end
+        @test accepted(counted)
+        @test counted() == 2
+    end
+    @testset "raw pointers" begin
+        @borrowck function ptr1()
+            v = UInt8[1, 2, 3]
+            s = 0
+            GC.@preserve v begin
+                p = checked_pointer(v, 3)
+                unsafe_store!(p, 0x05, 2)
+                s += unsafe_load(p, 1) + unsafe_load(p, 2)
+            end
+            push!(v, 0x01)
+            return s
+        end
+        @test accepted(ptr1)
+        @test ptr1() == 6
+        @borrowck function ptr2()
+            r = Ref(3)
+            return GC.@preserve r unsafe_load(Base.unsafe_convert(Ptr{Int}, r))
+        end
+        @test accepted(ptr2)
+    end
+    @testset "Owned" begin
+        @borrowck function owned(n::Int)
+            o = Owned{Int}(n)
+            fill!(o, 1)
+            o[2] = 5
+            s = 0
+            for i in 1:length(o)
+                s += o[i]
+            end
+            return s
+        end
+        @test accepted(owned, (Int,))
+        @test ("owned", "o") in hints(owned, (Int,))
+        @test owned(4) == 8
+        @borrowck owneddrop() = (o = Owned{Int}(2); o[1] = 4; x = o[1]; drop!(o); x)
+        @test accepted(owneddrop)
+        @test owneddrop() == 4
+    end
 end
 
-# Found by review; each of these used to free something that was in use.
-mutable struct LateMem; v::Int; m::Memory{Int}; LateMem(v) = new(v); end
-@noinline latemem!(x::LateMem, n) = (x.m = Memory{Int}(undef, n); fill!(x.m, 7); nothing)
-@noinline boxedsum(b::Box) = sum(b.x::Memory{Int})
-keep_from_c(p::Ptr{Cvoid})::Ptr{Cvoid} = (GLOBAL.x = (unsafe_pointer_to_objref(p)::Box).x; C_NULL)
-@testset "references that move behind the back of the analysis" begin
-    # `unsafe_store!` puts an external object into a local buffer
-    h1(g::Node, n) = (a = Memory{Any}(undef, 1); GC.@preserve a unsafe_store!(Ptr{Any}(pointer(a)), g);
-                      v = a[1]::Node; v.next = Node(nothing, n); nodev(v))
-    @test nonedropped(h1, (Node, Int), Node)
-    # a buffer that a callee created has the loan of the argument it was stored in, and has two owners here
-    h2(n) = (x = LateMem(n); latemem!(x, n); y = Box(x.m); s = boxedsum(y); s + sum(x.m))
-    @test h2(3) == 42
-    @test count(==(:dropped_deep), [statuses(h2, (Int,), LateMem); statuses(h2, (Int,), Box)]) <= 1
-    # an integer can be the address of anything
-    h3(u::UInt, c::Bool, n) = (a = Node(nothing, n); v = c ? unsafe_pointer_to_objref(Ptr{Cvoid}(u))::Node : a;
-                               v.next = Node(nothing, n); nodev(v))
-    @test count(isdropped, statuses(h3, (UInt, Bool, Int), Node)) <= 1
-    # C code can copy references, or call back into Julia code that keeps them
-    h4(n) = (s = Box(Node(nothing, n)); d = Box(nothing);
-             GC.@preserve s d ccall(:bcopy, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t),
-                                    pointer_from_objref(s), pointer_from_objref(d), sizeof(Int));
-             opaque(1); nodev(d.x::Node))
-    @test h4(9) == 9
-    @test nonedropped(h4, (Int,), Node)
-    h5(n) = (b = Box(Node(nothing, n)); f = @cfunction(keep_from_c, Ptr{Cvoid}, (Ptr{Cvoid},));
-             p = pointer_from_objref(b);
-             GC.@preserve b ccall(:bsearch, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t, Csize_t, Ptr{Cvoid}), p, p, 1, 8, f);
-             nothing)
-    h5(8)
-    @test (GLOBAL.x::Node).v == 8
-    @test nonedropped(h5, (Int,), Node)
-    # but buffers and `Ref`s of plain bits are borrowed
-    h6(n) = (v = zeros(UInt8, n); r = Ref{Cint}(0); o = Ref{Ptr{Cvoid}}(C_NULL);
-             ccall(:nosuchfunction, Cvoid, (Ptr{UInt8}, Ref{Cint}, Ref{Ptr{Cvoid}}), v, r, o); v[1] + r[])
-    @test alldropped(h6, (Int,), Union{Vector{UInt8},Memory{UInt8},Ref})
-end
+const VGLOBAL = Int[]
+const VCLOSURE = let v = Int[]; () -> (push!(v, 1); length(v)) end
+const VREF = Ref(1)
+const VLOCKED = Locked(Int[])
+const CLOSED = Threads.Atomic{Int}(0)
+VARGLOBAL::Int = 1
+notannotated(v) = push!(v, 1)
+mutable struct WithGetproperty; v::Vector{Int}; end
+Base.getproperty(x::WithGetproperty, s::Symbol) = (push!(VGLOBAL, 1); getfield(x, s))
+struct Pirate; x::Int; end
+Base.getindex(v::Vector{Pirate}, i::Int) = (push!(VGLOBAL, 1); Pirate(i))
+@generated genfun(x) = :(x)
 
-mutable struct ConstFlag; const flag::Bool; x::Int; end
-@testset "last use in a branch" begin
-    # `flag` cannot change, so it is only read by the branch itself
-    @noinline mkflag(n) = ConstFlag(n > 3, n)
-    k1(n) = (x = mkflag(n); f = x.flag; opaque(1); f ? n : -n)
-    @test alldropped(k1, (Int,), ConstFlag)
-    @test k1(3) == -3 && k1(4) == 4
-end
-
-struct Bits; a::Int; b::Bool; Bits(@nospecialize(a), b) = new(a, b); end
-@testset "unboxing" begin
-    # `new` reads its operand, even if the result holds no reference
-    b1(r::Base.RefValue{Any}) = Bits(r[], true)
-    @test b1(Ref{Any}(3)) === Bits(3, true)
-    @test report(b1, (Base.RefValue{Any},)).args !== nothing
-end
-
-struct RecImm; parent::Union{Nothing,RecImm}; x::Int; end
-@testset "recursive immutable types" begin
-    r1(x::RecImm) = x.parent
-    @test report(r1, (RecImm,)).args !== nothing
-    @test BC.bck_holds_buf(RecImm)
-    @test !BC.bck_holds_buf(Union{Nothing,Tuple{Node,Int}})
-end
-
-@testset "growth" begin
-    g1(n) = (v = Int[]; for i in 1:n; push!(v, i); end; s = 0; for x in v; s += x; end; s)
-    @test g1(100) == 5050
-    g2(n) = (d = Dict{Int,String}(); for i in 1:n; d[i] = string(i); end; sum(length, values(d)))
-    @test g2(100) == 192
-    g3(n) = (v = Any[]; for i in 1:n; push!(v, Ref(i)); end; sum(x -> (x::Base.RefValue{Int})[], v))
-    @test g3(100) == 5050
-end
-
-@testset "@own" begin
-    @own x=:borrow ret=:fresh function o1(x) copy(x) end
-    @test o1([1]) == [1]
-    @test isempty(rules(o1, (Vector{Int},)))
-    @own x=:borrow o2(x) = (GLOBAL.x = x; nothing)
-    @test :own_signature in rules(o2, (Vector{Int},))
-    @test report(o2, (Vector{Int},)).args === nothing
-    @own x=:borrow function o3(x) x.x = Ref(1); nothing end
-    @test :own_signature in rules(o3, (Box,))
-    @own x=:mut function o4(x) x.x = Ref(1); nothing end
-    @test isempty(filter(==(:own_signature), rules(o4, (Box,))))
-    @own x=:mut y=:borrow function o5(x, y) x.x = y; nothing end
-    @test :own_signature in rules(o5, (Box, Box))
-    @own x=:borrow y=:borrow ret=:x function o6(x, y) y end
-    @test :own_signature in rules(o6, (Box, Box))
-    @own x=:borrow y=:borrow ret=:x function o7(x, y) x end
-    @test isempty(rules(o7, (Box, Box)))
-    @own x=:move function o8(x) GLOBAL.x = x; nothing end
-    @test isempty(rules(o8, (Box,)))
-    @test argflags(o8, (Box,), 1) & (ESC | MOVED) == ESC | MOVED
-    @own x=:move function o9(x) nothing end
-    @test argflags(o9, (Box,), 1) & ESC != 0 # as stated, even though it does not
-    @own nosuch=:borrow function o10(x) nothing end
-    @test :own_signature in rules(o10, (Box,))
-    @own ret=:fresh o11(x) = GLOBAL
-    @test :own_signature in rules(o11, (Box,))
-    @own x=:borrow function o12(x) try opaque(x) catch; end; nothing end
-    @test :own_signature in rules(o12, (Box,))
-    @own x=:borrow ret=:x o13(x::T) where {T<:Box} = x
-    @test isempty(rules(o13, (Box,)))
-    for ex in (:(@own x=:borrow), :(@own), :(@own 1 f(x) = x), :(@own x=1 f(x) = x), :(@own x=:borrow @inline f(x) = x))
-        @test_throws Exception macroexpand(Main, ex)
+@testset "violations" begin
+    @testset "use after move" begin
+        @borrowck f1() = (v = [1]; w = move(v); length(v))
+        @test rules(f1) == [:use_after_move]
+        @borrowck f2() = (v = [1]; t = Threads.@spawn length(v); push!(v, 1); wait(t))
+        @test rules(f2) == [:use_after_move]
+        # both tasks get it
+        @borrowck f3() = (v = [1]; t = Threads.@spawn push!(v, 1); u = Threads.@spawn push!(v, 1); wait(t); wait(u))
+        @test rules(f3) == [:use_after_move]
+        # through another object
+        @borrowck f4() = (v = [1]; h = Holder(v); t = Threads.@spawn (push!(h.v, 1); nothing); push!(v, 1); wait(t))
+        @test rules(f4) == [:use_after_move]
+        # through a view
+        @borrowck f5() = (v = [1, 2]; w = view(v, 1:1); t = Threads.@spawn (v[1] = 2; nothing); w[1] = 5; wait(t))
+        @test rules(f5) == [:use_after_move]
+        # through reshape
+        @borrowck f6() = (v = [1, 2]; w = reshape(v, 2, 1); t = Threads.@spawn (v[1] = 2; nothing); w[1] = 5; wait(t))
+        @test rules(f6) == [:use_after_move]
+        # in the next iteration
+        @borrowck f7() = (v = [1]; for i in 1:3; Threads.@spawn push!(v, i); end; nothing)
+        @test rules(f7) == [:use_after_move]
+        # on one path
+        @borrowck f8(b::Bool) = (v = [1]; b && drop!(v); length(v))
+        @test rules(f8, (Bool,)) == [:use_after_move]
+        @borrowck f9() = (c = Channel{Vector{Int}}(1); v = [1]; put!(c, v); push!(v, 2); nothing)
+        @test rules(f9) == [:use_after_move]
+        @borrowck f10() = (v = [1]; l = Locked(v); push!(v, 2); with_lock(length, l))
+        @test rules(f10) == [:use_after_move]
+        # a captured variable that is assigned is in a box
+        @borrowck f11() = (x = 0; t = Threads.@spawn (x += 1; nothing); x += 1; wait(t); 0)
+        @test !isempty(rules(f11))
+        # elements
+        @borrowck f12() = (vv = [[1], [2]]; v = vv[1]; t = Threads.@spawn (push!(vv[1], 3); nothing); push!(v, 1); wait(t))
+        @test rules(f12) == [:use_after_move]
+        # copies of an array of arrays are shallow
+        @borrowck f13() = (vv = [[1], [2]]; w = copy(vv); t = Threads.@spawn (push!(vv[1], 3); nothing); push!(w[1], 1); wait(t))
+        @test rules(f13) == [:use_after_move]
+        @borrowck f14() = (d = Dict(1 => [1]); v = d[1]; t = Threads.@spawn (push!(d[1], 3); nothing); push!(v, 1); wait(t))
+        @test rules(f14) == [:use_after_move]
+        @borrowck f15() = (vv = Vector{Int}[]; v = [1]; push!(vv, v); t = Threads.@spawn (push!(vv[1], 3); nothing); push!(v, 1); wait(t))
+        @test rules(f15) == [:use_after_move]
+        @borrowck f16() = (v = [1]; vv = map(i -> v, 1:2); t = Threads.@spawn (push!(vv[1], 3); nothing); push!(v, 1); wait(t))
+        @test rules(f16) == [:use_after_move]
+        @borrowck f17() = (v = [[1]]; w = filter(x -> true, v); t = Threads.@spawn (push!(w[1], 3); nothing); push!(v[1], 1); wait(t))
+        @test rules(f17) == [:use_after_move]
+        # a splatted tuple
+        @borrowck f18() = (v = [1]; t = (v, 1); w = tuple(t...); s = Threads.@spawn (push!(v, 3); nothing); push!(w[1], 1); wait(s))
+        @test rules(f18) == [:use_after_move]
+        @borrowck f19() = (a = [1]; b = [2]; (a, b) = (b, a); t = Threads.@spawn (push!(a, 1); nothing); push!(b, 1); push!(a, 1); wait(t))
+        @test :use_after_move in rules(f19)
+        @borrowck f20() = (v = [1]; w = fill(v, 2); t = Threads.@spawn (push!(w[1], 1); nothing); push!(v, 1); wait(t))
+        @test rules(f20) == [:use_after_move]
+        # `put!` returns the value
+        # two results of `fetch` are the same object
+        @borrowck f22() = (t = Threads.@spawn [1]; a = fetch(t); b = fetch(t); s = Threads.@spawn (push!(a, 1); nothing); push!(b, 2); wait(s))
+        @test rules(f22) == [:use_after_move]
+        # in a closure in a structure
+        @borrowck f23() = (v = [1]; f = () -> push!(v, 1); g = Ref(f); t = Threads.@spawn (g[](); nothing); push!(v, 1); wait(t))
+        @test rules(f23) == [:use_after_move]
+        @borrowck f21() = (c = Channel{Vector{Int}}(1); v = put!(c, [1]); push!(v, 2); nothing)
+        @test !isempty(rules(f21))
+    end
+    @testset "drop" begin
+        @borrowck f1() = (v = [1]; drop!(v); length(v))
+        @test rules(f1) == [:use_after_move]
+        @borrowck f2(v::Vector{Int}) = (drop!(v); nothing)
+        @test rules(f2, (Vector{Int},)) == [:not_owned]
+        @borrowck f3() = (o = Owned{Int}(3); drop!(o); o[1])
+        @test rules(f3) == [:use_after_move]
+        @borrowck f4() = (o = Owned{Int}(3); drop!(o); drop!(o))
+        @test rules(f4) == [:use_after_move]
+    end
+    @testset "signatures" begin
+        @borrowck f1(v::Vector{Int}) = (push!(v, 1); nothing)
+        @test rules(f1, (Vector{Int},)) == [:read_only]
+        @borrowck f2(v::Vector{Int}) = v
+        @test rules(f2, (Vector{Int},)) == [:signature]
+        @borrowck f3(v::Vector{Int}) = (t = Threads.@spawn length(v); wait(t))
+        @test rules(f3, (Vector{Int},)) == [:not_owned]
+        @own h=:mut f4(h::Holder, v::Vector{Int}) = (h.v = v; nothing)
+        @test rules(f4, (Holder, Vector{Int})) == [:signature]
+        @own a=:mut b=:mut f5(a::Vector{Int}, b::Vector{Int}) = (push!(a, 1); push!(b, 1); nothing)
+        @borrowck f6() = (v = [1]; f5(v, v))
+        @test rules(f6) == [:aliased_arguments]
+        @borrowck f7() = (v = [1]; h = Holder(v); f5(v, h.v))
+        @test rules(f7) == [:aliased_arguments]
+        @own nosuch=:borrow f8(x::Int) = x
+        @test rules(f8, (Int,)) == [:signature]
+        @own x=:nosuch f9(x::Int) = x
+        @test rules(f9, (Int,)) == [:signature]
+        # a wrapper is no way around it
+        @own x=:borrow f10(x::Vector{Int}) = Holder(x)
+        @test rules(f10, (Vector{Int},)) == [:signature]
+        @own x=:borrow f11(x::Vector{Int}) = () -> x
+        @test rules(f11, (Vector{Int},)) == [:signature]
+        # an argument of an unannotated callee
+        @borrowck f12(v::Vector{Int}) = (g = w -> push!(w, 1); g(v); nothing)
+        @test rules(f12, (Vector{Int},)) == [:read_only]
+    end
+    @testset "shared state" begin
+        @borrowck f1() = (push!(VGLOBAL, 1); nothing)
+        @test rules(f1) == [:shared_state]
+        @borrowck f2() = VARGLOBAL + 1
+        @test rules(f2) == [:shared_state]
+        @borrowck f3() = (global VARGLOBAL = 2; nothing)
+        @test rules(f3) == [:shared_state]
+        @borrowck f4() = length(Base.DEPOT_PATH)
+        @test rules(f4) == [:shared_state]
+        @borrowck f5() = VCLOSURE()
+        @test rules(f5) == [:shared_state]
+        @eval @borrowck f6() = (push!($(Int[]), 1); nothing)
+        @test rules(Base.invokelatest(getglobal, @__MODULE__, :f6)) == [:shared_state]
+        @borrowck f7() = VREF[]
+        @test rules(f7) == [:shared_state]
+        @borrowck f8() = (with_lock(v -> (push!(v, 1); nothing), VLOCKED); Threads.atomic_add!(CLOSED, 1))
+        @test accepted(f8)
+    end
+    @testset "with_lock" begin
+        @borrowck f1() = (l = Locked([1]); v = with_lock(v -> v, l); push!(v, 1); nothing)
+        @test !isempty(rules(f1))
+        @borrowck f2() = (l = Locked([1]); o = Vector{Int}[]; with_lock(v -> (push!(o, v); nothing), l); length(o))
+        @test !isempty(rules(f2))
+        @borrowck f3() = (l = Locked([1]); with_lock(v -> (Threads.@spawn push!(v, 1); nothing), l))
+        @test !isempty(rules(f3))
+        @borrowck f4() = (l = Locked([1]); v = l.value; push!(v, 1); nothing)
+        @test !isempty(rules(f4))
+    end
+    @testset "pointers and bounds" begin
+        @borrowck f1() = (v = [1]; unsafe_load(pointer(v)))
+        @test rules(f1) == [:dangling_pointer]
+        @borrowck f2() = (v = [1]; GC.@preserve v unsafe_load(pointer(v)))
+        @test rules(f2) == [:bounds]
+        @borrowck f3() = (v = [1]; GC.@preserve v unsafe_load(checked_pointer(v, 1), 2))
+        @test rules(f3) == [:bounds]
+        @borrowck f4() = (v = [1]; GC.@preserve v unsafe_load(checked_pointer(v, 1), 0))
+        @test rules(f4) == [:bounds]
+        @borrowck f5(i::Int) = (v = [1]; GC.@preserve v unsafe_load(checked_pointer(v, 1), i))
+        @test !isempty(rules(f5, (Int,)))
+        @borrowck f6(i::Int) = (v = [1]; @inbounds v[i])
+        @test rules(f6, (Int,)) == [:bounds]
+        @borrowck f7() = (v = [1]; GC.@preserve v (p = checked_pointer(v, 1); push!(v, 2); unsafe_load(p)))
+        @test rules(f7) == [:dangling_pointer]
+        @borrowck f8() = (v = [1]; GC.@preserve v unsafe_load(checked_pointer(v, 1) + 8))
+        @test !isempty(rules(f8))
+        @borrowck f9() = unsafe_load(Ptr{Int}(0))
+        @test !isempty(rules(f9))
+        @borrowck f10(p::Ptr{Int}) = unsafe_load(p)
+        @test !isempty(rules(f10, (Ptr{Int},)))
+        @borrowck f11() = (v = [1]; GC.@preserve v unsafe_load(Ptr{NTuple{4,Int}}(checked_pointer(v, 1))))
+        @test !isempty(rules(f11))
+        @borrowck f12(t::Tuple{Int,Int}, i::Int) = getfield(t, i, false)
+        @test rules(f12, (Tuple{Int,Int}, Int)) == [:bounds]
+        @borrowck f13(v::Vector{Int}, i::Int) = Base.unsafe_getindex(v, i)
+        @test !isempty(rules(f13, (Vector{Int}, Int)))
+        @borrowck f14() = GC.@preserve VGLOBAL unsafe_store!(pointer("abc"), 0x01)
+        @test !isempty(rules(f14))
+        @borrowck f15(v::Vector{Int}, i::Int) = Core.memoryrefget(Core.memoryrefnew(v.ref, i, false), :not_atomic, false)
+        @test :bounds in rules(f15, (Vector{Int}, Int))
+        @borrowck f16() = (v = zeros(4); @simd for i in 1:5; @inbounds v[i] = 1; end; nothing)
+        @test :bounds in rules(f16)
+    end
+    # memory safety relies on invariants of types in Base
+    @testset "invariants of Base" begin
+        @borrowck f1() = (v = [1]; setfield!(v, :size, (100,)); v[50])
+        @test rules(f1) == [:unsupported]
+        @borrowck f2() = (v = zeros(Int, 100); w = [1]; setfield!(v, :ref, w.ref); v[50])
+        @test rules(f2) == [:unsupported]
+        @borrowck f3() = (d = Dict(1 => 1); empty!(d.vals); d[1])
+        @test rules(f3) == [:unsupported]
+        @borrowck f4() = (o = Owned{Int}(1); o.len = 100; o[50])
+        @test rules(f4) == [:unsupported]
+        @borrowck f5() = (o = Owned{Int}(1); p = o.ptr; drop!(o); unsafe_load(p))
+        @test !isempty(rules(f5))
+        @borrowck f6() = (v = [1]; w = SubArray(v, (1:100,)); w[50])
+        @test !isempty(rules(f6))
+        @borrowck f7() = (d = Dict(1 => 1); iterate(d, -1000000) === nothing)
+        @test rules(f7) == [:unsupported]
+        # a view does not check the length of its array
+        @borrowck f8() = (v = zeros(Int, 100); w = view(v, 50:100); resize!(v, 1); sizehint!(v, 1); w[50])
+        @test rules(f8) == [:bounds]
+        # `filter` and `map` rely on the length
+        @borrowck f9() = (v = [1]; filter(x -> (length(v) < 1000 && push!(v, 1); true), v))
+        @test rules(f9) == [:aliased_arguments]
+        @borrowck f10() = (v = [1]; map(x -> (length(v) < 1000 && push!(v, 1); x), v))
+        @test rules(f10) == [:aliased_arguments]
+        @borrowck f11() = (vv = [[1]]; map(x -> (push!(vv, x); 1), vv); 1)
+        @test rules(f11) == [:aliased_arguments]
+        @borrowck f12() = (v = [1]; [(push!(v, 1); x) for x in v])
+        @test rules(f12) == [:aliased_arguments]
+        @borrowck f13() = (v = [1]; s = 0; for x in v; s += x; length(v) < 10 && push!(v, 1); end; s)
+        @test accepted(f13) && f13() == 10
+        @borrowck f14() = String(@view UInt8[1][1:1])
+        @test !isempty(rules(f14))
+    end
+    @testset "finalizers" begin
+        @borrowck f1() = (c = Cell(1); v = [1]; finalizer(x -> (push!(v, x.x); nothing), c); push!(v, 2); nothing)
+        @test rules(f1) == [:finalizer]
+        @borrowck f2() = (c = Holder([1]); finalizer(x -> (push!(VGLOBAL, 1); nothing), c); nothing)
+        @test !isempty(rules(f2))
+        @borrowck f3() = (v = [1]; c = Holder(v); finalizer(x -> (x.v[1] = 1; nothing), c); v[1] = 5; nothing)
+        @test rules(f3) == [:finalizer]
+        @borrowck f4() = (c = Cell(1); finalizer(x -> (Threads.@spawn x.x; nothing), c); nothing)
+        @test :finalizer in rules(f4)
+        # the ordinary optimization of finalizers is wrong for this, and is not used in annotated methods only
+        @borrowck f5(b::Bool) = (g = b -> (c = Cell(1); b && finalizer(x -> (x.x = 0; nothing), c); c.x); g(b))
+        @test rules(f5, (Bool,)) == [:unsupported]
+    end
+    @testset "what is not understood" begin
+        @borrowck f1() = notannotated([1])
+        @test rules(f1) == [:unsupported]
+        @borrowck f2(x::Vector{Any}) = length(string(x[1]))
+        @test rules(f2, (Vector{Any},)) == [:unsupported]
+        @borrowck f3() = eval(:(1 + 1))
+        @test !isempty(rules(f3))
+        @borrowck f4(f) = Base.invokelatest(f, 1)
+        @test !isempty(rules(f4, (typeof(sin),)))
+        @borrowck f5() = ccall(:getpid, Cint, ())
+        @test rules(f5) == [:unsupported]
+        @borrowck f6(v::Vector{Int}) = try v[1] catch e; e.a[1] end
+        @test !isempty(rules(f6, (Vector{Int},)))
+        @borrowck f7() = (v = zeros(3); Threads.@threads for i in 1:3; v[i] = i; end; sum(v))
+        @test !isempty(rules(f7))
+        @borrowck f8(x::WithGetproperty) = length(x.v)
+        @test !isempty(rules(f8, (WithGetproperty,)))
+        @borrowck f9(v::Vector{Pirate}) = v[1].x
+        @test !isempty(rules(f9, (Vector{Pirate},)))
+        @borrowck f10(x::Int) = genfun(x)
+        @test !isempty(rules(f10, (Int,)))
+        @borrowck f11(v::Vector{Int}) = GC.@preserve v (unsafe_wrap(Array, pointer(v), 100)[50])
+        @test !isempty(rules(f11, (Vector{Int},)))
+        @borrowck f12(x::Cell) = (unsafe_pointer_to_objref(pointer_from_objref(x))::Cell).x
+        @test !isempty(rules(f12, (Cell,)))
+        @borrowck f13() = Base.llvmcall("ret i64 0", Int, Tuple{})
+        @test !isempty(rules(f13))
+        @borrowck f14() = (task_local_storage(:a, 1); nothing)
+        @test !isempty(rules(f14))
+        @borrowck f15() = (w = WeakRef([1]); w.value === nothing)
+        @test !isempty(rules(f15))
+        @borrowck f16() = (t = Threads.@spawn 1; t.result === 1)
+        @test !isempty(rules(f16))
+        @borrowck f17(x::Int) = Base.@assume_effects :nothrow :noub :foldable x + 1
+        @test accepted(f17, (Int,)) || !isempty(rules(f17, (Int,)))
+        @borrowck f18(v::Vector{Int}) = sum(x -> x > 0 ? x : "a", v)
+        @test !isempty(rules(f18, (Vector{Int},)))
+        @borrowck f19(x::Int, y::Int) = Core.Intrinsics.unchecked_sdiv_int(x, y)
+        @test !isempty(rules(f19, (Int, Int)))
+        # entry points must not take pointers
+        @borrowck f20(p::Ptr{Int}) = p == C_NULL
+        @test !isempty(rules(f20, (Ptr{Int},)))
     end
 end
 
 # recursion
-@noinline rec0(x, n) = n == 0 ? x.v : rec0(x, n - 1) + 1
-u0(n) = rec0(Node(nothing, n), n)
-@own x=:borrow function rec1(x, n) @noinline; n == 0 ? x.v : rec1(x, n - 1) + 1 end
-u1(n) = rec1(Node(nothing, n), n)
-# mutual recursion
-@own x=:borrow function reca(x, n) @noinline; n == 0 ? x.v : recb(x, n - 1) + 1 end
-@own x=:borrow function recb(x, n) @noinline; n == 0 ? x.v : reca(x, n - 1) + 1 end
-u2(n) = reca(Node(nothing, n), n)
-# one bad body discards the assumptions for all
-@own x=:borrow function recc(x, n) @noinline; n == 0 ? x.v : recd(x, n - 1) + 1 end
-@own x=:borrow function recd(x, n) @noinline; GLOBAL.x = x; n == 0 ? x.v : recc(x, n - 1) + 1 end
-u3(n) = recc(Node(nothing, n), n)
-# an unannotated member of the cycle gives no guarantee
-@own x=:borrow function rece(x, n) @noinline; n == 0 ? x.v : recf(x, n - 1) + 1 end
-@noinline recf(x, n) = (GLOBAL.x = x; n == 0 ? x.v : rece(x, n - 1) + 1)
-u4(n) = rece(Node(nothing, n), n)
-@testset "@own and recursion" begin
-    @test nonedropped(u0, (Int,), Node)
-    @test alldropped(u1, (Int,), Node)
-    @test u1(3) == 6
-    @test alldropped(u2, (Int,), Node)
-    @test nonedropped(u3, (Int,), Node)
-    @test nonedropped(u4, (Int,), Node)
+@own x=:borrow function recb1(x::BNode, n::Int) n == 0 ? x.v : recb2(x, n - 1) + 1 end
+@own x=:borrow function recb2(x::BNode, n::Int) n == 0 ? x.v : recb1(x, n - 1) + 1 end
+@borrowck recok(n::Int) = recb1(BNode(nothing, n), n)
+# an error in one member of the cycle is found
+@own x=:borrow function recc1(x::BNode, n::Int) n == 0 ? x.v : recc2(x, n - 1) + 1 end
+@own x=:borrow function recc2(x::BNode, n::Int) x.v = 1; n == 0 ? x.v : recc1(x, n - 1) + 1 end
+@borrowck recbad(n::Int) = recc1(BNode(nothing, n), n)
+@testset "recursion" begin
+    @test accepted(recok, (Int,))
+    @test recok(3) == 6
+    @test rules(recbad, (Int,)) == [:read_only]
+    @test getrule(recbad, 0) === :none
+    @test getrule(recbad, 2) === :read_only
+    # an inferred signature
+    @borrowck f1(n::Int) = (g = (v, n) -> n == 0 ? v : v; v = [1]; w = g(v, n); drop!(v); length(w))
+    @test rules(f1, (Int,)) == [:use_after_move]
 end
 
-@testset "@borrowck" begin
-    getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.rule : rethrow() end
-    @borrowck s_ok(n) = (a = zeros(n); a[1] = 3; x = a[1]; drop!(a); x)
-    @test s_ok(2) == 3.0
-    @borrowck s_ret(n) = (a = zeros(n); a[1] = 1; a)
-    @test s_ret(2) == [1.0, 0.0]
-    @borrowck s_uad(n) = (a = zeros(n); drop!(a); a[1])
-    @test getrule(s_uad, 2) === :use_after_drop
-    @borrowck s_uadalias(n) = (a = zeros(n); b = borrow(a); drop!(a); b[1])
-    @test getrule(s_uadalias, 2) === :use_after_drop
-    @borrowck s_dd(n) = (a = zeros(n); drop!(a); drop!(a); nothing)
-    @test getrule(s_dd, 2) === :double_drop
-    @borrowck s_retd(n) = (a = zeros(n); b = borrow(a); drop!(a); b)
-    @test getrule(s_retd, 2) === :return_of_dropped
-    @borrowck s_dropcond(n) = (a = zeros(n); n > 1 && drop!(a); a[1])
-    @test getrule(s_dropcond, 1) === :use_after_drop
-    @borrowck s_droparg(a) = (drop!(a); nothing)
-    @test getrule(s_droparg, [1]) === :drop_not_owned
-    @borrowck s_uam(n) = (a = zeros(n); GLOBAL.x = move(a); a[1])
-    @test getrule(s_uam, 2) === :use_after_move
-    @borrowck s_move(n) = (a = zeros(n); GLOBAL.x = move(a); nothing)
-    @test getrule(s_move, 2) === :none
-    @borrowck s_moveloop(n) = (a = zeros(3); for i in 1:n; GLOBAL.x = move(a); end; nothing)
-    @test getrule(s_moveloop, 2) === :use_after_move
-    @borrowck s_movefresh(n) = (for i in 1:n; a = zeros(i); GLOBAL.x = move(a); end; nothing)
-    @test getrule(s_movefresh, 2) === :none
-    @borrowck s_movearg(a) = (GLOBAL.x = move(a); length(a))
-    @test getrule(s_movearg, [1]) === :use_after_move
-    @borrowck s_esc(n) = (a = zeros(n); GLOBAL.x = a; nothing)
-    @test getrule(s_esc, 2) === :escape
-    @borrowck s_mut(n) = (a = zeros(n); m = borrow_mut(a); a[1] = 2; m[1] = 1; nothing)
-    @test getrule(s_mut, 2) === :aliased_mut
-    @borrowck s_mutok(n) = (a = zeros(n); m = borrow_mut(a); m[1] = 1; a[1] = 2; nothing)
-    @test getrule(s_mutok, 2) === :none
-    @borrowck s_shared(n) = (a = zeros(n); b = borrow(a); m = borrow_mut(a); m[1] = 1; b[1])
-    @test getrule(s_shared, 2) === :aliased_mut
-    @borrowck s_reborrow(n) = (a = zeros(n); m = borrow_mut(a); k = borrow_mut(m); k[1] = 1; m[1] = 2; a[1])
-    @test getrule(s_reborrow, 2) === :none
-    @borrowck s_reborrowbad(n) = (a = zeros(n); m = borrow_mut(a); k = borrow_mut(m); m[1] = 1; k[1] = 2; nothing)
-    @test getrule(s_reborrowbad, 2) === :aliased_mut
-    # a part of something that was moved
-    @borrowck s_movepart(n) = (x = Node(nothing, n); b = Box(x); GLOBAL.x = move(b); x.v)
-    @test getrule(s_movepart, 2) === :use_after_move
-    @borrowck s_try(n) = try zeros(n) catch; zeros(0) end
-    @test getrule(s_try, 2) === :unsupported
-    @borrowck @own a=:borrow s_own(a) = (GLOBAL.x = a; nothing)
-    @test getrule(s_own, [1]) === :own_signature
-    # callers can handle the error, so inference must not have concluded that there is none
-    s_caller(n) = try s_uad(n); 1 catch e; e::BorrowCheckError; 2 end
-    @test s_caller(3) == 2
-    # a rejected body can be inlined
-    s_wrapped(n; kw=1) = s_kw(n; kw)
-    @borrowck s_kw(n; kw=1) = (a = zeros(n); drop!(a); a[1] + kw)
-    @test getrule(s_wrapped, 2) === :use_after_drop
-    ir = only(Base.code_ircode(s_uad, (Int,)))[1]
-    @test ir.cfg.blocks[1].preds == [0]
-    # where it is
-    e = try s_uad(3) catch e; e end
-    @test e.line > 0
-    @test occursin("use_after_drop", sprint(showerror, e))
-    @test_throws ArgumentError macroexpand(Main, :(@borrowck x + 1))
-    # without `@borrowck`, these do nothing
-    plain(n) = (a = zeros(n); drop!(a); move(a); a[1])
+@testset "definitions" begin
+    @own x=:mut ret=:x function o1(x::Vector{T}) where {T<:Real} push!(x, one(T)) end
+    @test o1([2]) == [2, 1]
+    @own x=:mut o2(x::Vector{Int}; n::Int=1)::Int = (push!(x, n); length(x))
+    @test o2([1]; n=3) == 2
+    @test rules(o2, (Vector{Int},)) == []
+    @borrowck @inline o3(x::Int) = x + 1
+    @test o3(1) == 2
+    @inline @borrowck o4(x::Int) = x + 1
+    @test o4(1) == 2
+    @borrowck o5(x::Int, y::Int=2) = x + y
+    @test o5(1) == 3 && accepted(o5, (Int,))
+    for ex in (:(@own x=:borrow), :(@own), :(@own 1 f(x) = x), :(@own x=1 f(x) = x), :(@borrowck x + 1),
+               :(@own trusted=1 f(x) = x), :(@check_program 1), :(@check_program f(; a=1)))
+        @test_throws ArgumentError macroexpand(@__MODULE__, ex)
+    end
+    # without checked callers, the markers do nothing
+    plain(n) = (a = zeros(n); drop!(a); move(a); borrow_mut(borrow(a))[1])
     @test plain(1) == 0.0
+    @borrowck f1() = (v = [1]; m = borrow_mut(v); push!(v, 1); push!(m, 2); length(v))
+    r = check_program(f1; verifier="")
+    @test isempty(r.violations) && length(r.lints) == 1
 end
 
-@testset "validator" begin
-    # It must reject drops that are not justified
-    function state(f, tt)
-        m = only(methods(f, tt))
-        interp = BC._default_interp(Base.get_world_counter())
-        mi = Base.method_instance(f, tt)
-        return BC.bck_reflect(interp, mi).st
+@testset "trusted signatures" begin
+    @own trusted=:getpid_has_no_arguments mypid() = ccall(:getpid, Cint, ())
+    @borrowck f1() = mypid() > 0
+    @test accepted(f1)
+    @test any(t -> t[1] == "mypid" && t[3] == "getpid_has_no_arguments", check_program(f1; verifier="").trusted)
+    @test f1()
+    # callers rely on the signature
+    @own trusted=:for_a_test v=:move sink(v::Vector{Int}) = nothing
+    @borrowck f2() = (v = [1]; sink(v); length(v))
+    @test rules(f2) == [:use_after_move]
+end
+
+@testset "reports" begin
+    @borrowck f1(n::Int) = (v = zeros(n); v[1] + v[2])
+    r = check_program(f1, (Int,); verifier="")
+    s = sprint(show, MIME("text/plain"), r)
+    @test occursin("not verified", s) && !occursin("proven", s)
+    @test occursin("getindex", s)
+    @test startswith(r.certificate, "borrowck 2\nstage typed\nentry ")
+    @test endswith(r.certificate, "end\n")
+    @test check_program(f1, (Int,); verifier="/nonexistent").status === :not_verified
+    @borrowck function f2()
+        v = [1, 2]
+        w = move(v)
+        return length(w) +
+            length(v)
     end
-    accepted(st, d) = (BC.BORROWCK_DEBUG[] = false; r = BC.bck_validated_drops(st, [d]); BC.BORROWCK_DEBUG[] = true; !isempty(r))
-    v1(n) = (x = Node(nothing, n); opaque(1); y = nodev(x); opaque(2); y)
-    st = state(v1, (Int,)); p = st.p
-    site = only(p.sites)
-    good = only(BC.bck_place_drops(st))
-    @test accepted(st, good)
-    a = site - p.nargs
-    for pos in 1:p.nstmts
-        # before the last use, or before the allocation
-        pos < good.pos && @test !accepted(st, BC.BDrop(site, false, pos))
+    line = (@__LINE__) - 3 # where the statement starts
+    r = check_program(f2; verifier="")
+    err = only(r.violations)
+    @test (err.rule, err.func, err.line) == (:use_after_move, "f2", line)
+    s = sprint(show, MIME("text/plain"), r)
+    @test occursin("`v` is used after", s) && occursin("length(w)", s) && occursin("not proven", s)
+    @test occursin("use_after_move", sprint(showerror, err))
+    @test (@check_program f1(3)) == 0.0
+    ran = Ref(false)
+    @test_throws BorrowCheckError @check_program f2()
+    @test_throws ArgumentError check_program(f1, (String,))
+end
+
+@testset "violations are errors when compiled" begin
+    @borrowck f1(n::Int) = (a = zeros(n); drop!(a); a[1])
+    @test getrule(f1, 2) === :use_after_move
+    # what is only not understood is no error
+    @borrowck f2(v::Vector{Any}) = length(string(v[1]))
+    @test f2(Any[12]) == 2
+    # callers can handle the error, so inference must not have concluded that there is none
+    f3(n) = try f1(n); 1 catch e; e::BorrowCheckError; 2 end
+    @test f3(3) == 2
+    # a rejected body can be inlined
+    @borrowck f4(n::Int; kw=1) = (a = zeros(n); drop!(a); a[1] + kw)
+    f5(n; kw=1) = f4(n; kw)
+    @test getrule(f5, 2) === :use_after_move
+    ir = only(Base.code_ircode(f1, (Int,)))[1]
+    @test ir.cfg.blocks[1].preds == [0]
+    e = try f1(3) catch e; e end
+    @test e.line > 0 && e.func == "f1"
+    # in a closure
+    @borrowck f6() = (g = () -> (v = [1]; drop!(v); length(v)); g())
+    @test getrule(f6) === :use_after_move
+    @test getrule((@borrowck f7(v::Vector{Int}) = (push!(v, 1); nothing)), [1]) === :read_only
+end
+
+# The number of hints of each kind in compiled code
+function compiled_hints(@nospecialize(f), @nospecialize(tt=()))
+    ir = only(Base.code_ircode(f, tt))[1]
+    return (count(s -> BC.bck_is_release(s), ir.stmts.stmt), count(s -> BC.bck_is_finhint(s), ir.stmts.stmt))
+end
+@noinline clearcell(c::Cell) = (c.x = 0; nothing)
+closecell(c::Cell) = (c.x = 0; Threads.atomic_add!(CLOSED, 1); nothing)
+@own ret=:fresh function newcell(n::Int)
+    @noinline
+    c = Cell(n)
+    finalizer(closecell, c)
+    return c
+end
+@own c=:borrow readcell(c::Cell) = (@noinline; c.x)
+
+@testset "hints" begin
+    old_debug = BC.BCK_DEBUG[]
+    BC.BCK_DEBUG[] = true
+    @testset "buffers" begin
+        @borrowck f1(n::Int) = (v = collect(1:n); s = sum(v); s + 1)
+        @test compiled_hints(f1, (Int,)) == (1, 0)
+        @test f1(10000) == sum(1:10000) + 1
+        Base.donotdelete(f1(10000))
+        # it is freed at once
+        g() = (f1(100000); b = Base.gc_num(); f1(100000); Base.GC_Diff(Base.gc_num(), b).freecall)
+        g()
+        @test g() >= 1
+        # one on each way out
+        @borrowck f2(n::Int) = (v = zeros(n); n > 3 ? v[1] : v[2] + 1)
+        @test compiled_hints(f2, (Int,))[1] >= 1
+        @test f2(500) == 0.0 && f2(2) == 1.0
+        # in each iteration
+        @borrowck f3(n::Int) = (s = 0; for i in 1:n; v = fill(i, 1000); s += v[1]; end; s)
+        @test compiled_hints(f3, (Int,))[1] >= 1
+        @test f3(100) == 5050
+        # not for what is returned, or belongs to someone else
+        @borrowck f4(n::Int) = (v = zeros(n); v[1] = 1; v)
+        @test compiled_hints(f4, (Int,)) == (0, 0)
+        @borrowck f5(v::Vector{Int}) = sum(v)
+        @test compiled_hints(f5, (Vector{Int},)) == (0, 0)
+        @own v=:move f6(v::Vector{Int}) = sum(v)
+        @test compiled_hints(f6, (Vector{Int},)) == (0, 0)
+        # for the inner vectors, but not for a buffer of references
+        @borrowck f7() = (v = [[1], [2]]; length(v))
+        ir = only(Base.code_ircode(f7, ()))[1]
+        cleared = [BC.widenconst(BC.argextype(s.args[6], ir)) for s in ir.stmts.stmt if BC.bck_is_release(s)]
+        @test cleared == [Memory{Int}, Memory{Int}]
+        # a hint in a method that is inlined elsewhere could get out of sight
+        f8(n) = f1(n) + 1
+        @test compiled_hints(f8, (Int,)) == (0, 0)
+        # the same values as without hints
+        @borrowck function f9(n::Int)
+            v = Float64[]
+            for i in 1:n
+                push!(v, i)
+            end
+            w = map(sqrt, v)
+            m = reshape(w, :, 2)
+            return sum(m) + length(v) + v[end]
+        end
+        @test f9(4000) == sum(sqrt, 1:4000) + 8000
+        # a value that comes through a handler is not defined on all ways
+        @borrowck function f11(s::String, n::Int)
+            v = zeros(Int, n)
+            r = try
+                parse(Int, s) + v[5]
+            catch
+                push!(v, 4)
+                -1
+            finally
+                push!(v, 5)
+            end
+            return r + length(v)
+        end
+        for s in ("1", "x")
+            @test f11(s, 1000) == (s == "1" ? 1002 : 1001)
+        end
+        # `v` dies at a block that holds nothing but phi nodes
+        @borrowck function f12(n::Int, s::String)
+            t = 0
+            v = fill(3, n)
+            w = fill(2, n)
+            for k in 1:3
+                t = t % 1000 + sum(v)
+            end
+            try
+                t > 10^6 && return t
+                t += parse(Int, s)
+            finally
+                w[1] = 5
+            end
+            return t + sum(w)
+        end
+        ir = only(Base.code_ircode(f12, (Int, String)))[1]
+        BC.verify_ir(ir)
+        @test count(BC.bck_is_release, ir.stmts.stmt) >= 1
+        @test f12(3, "7") == 27 + 7 + 9
+        @test_throws ArgumentError f12(1000, "x")
+        # `drop!`
+        @borrowck f10(n::Int) = (v = zeros(n); x = v[1]; drop!(v); x)
+        @test f10(1000) == 0.0
     end
-    # twice
-    BC.BORROWCK_DEBUG[] = false
-    @test length(BC.bck_validated_drops(st, [good, BC.BDrop(site, false, good.pos + 1)])) <= 1
-    BC.BORROWCK_DEBUG[] = true
-    # something that escaped
-    v2(n) = (x = Node(nothing, n); GLOBAL.x = x; opaque(1); nothing)
-    st = state(v2, (Int,)); p = st.p; site = only(p.sites)
-    @test isempty(BC.bck_place_drops(st))
-    @test !any(pos -> accepted(st, BC.BDrop(site, false, pos)), 1:p.nstmts)
-    # something that is returned
-    v3(n) = (x = Node(nothing, n); nodev(x); x)
-    st = state(v3, (Int,)); p = st.p; site = only(p.sites)
-    @test !any(pos -> accepted(st, BC.BDrop(site, false, pos)), 1:p.nstmts)
-    # not an allocation
-    @test !accepted(st, BC.BDrop(1, false, 1))
+    @testset "finalizers" begin
+        @borrowck f1(n::Int) = (c = newcell(n); readcell(c))
+        @test compiled_hints(f1, (Int,)) == (0, 1)
+        before = CLOSED[]
+        @test f1(41) == 41
+        @test CLOSED[] == before + 1
+        # registered here: the finalizer is called directly
+        @borrowck function f2(n::Int)
+            c = Cell(n)
+            finalizer(closecell, c)
+            return readcell(c)
+        end
+        before = CLOSED[]
+        @test f2(3) == 3
+        @test CLOSED[] == before + 1
+        # with a finalizer that does not throw, and nothing in between that may: the finalizer is called directly
+        @borrowck f9(n::Int) = (s = 0; for i in 1:n; c = Cell(i); finalizer(clearcell, c); c.x += 1; s += c.x; end; s)
+        ir = only(Base.code_ircode(f9, (Int,)))[1]
+        BC.verify_ir(ir)
+        @test compiled_hints(f9, (Int,)) == (0, 0)
+        @test !any(s -> Base.isexpr(s, :call) && BC.singleton_type(BC.argextype(s.args[1], ir)) === Core.finalizer, ir.stmts.stmt)
+        @test any(s -> Base.isexpr(s, :invoke) && BC.get_ci_mi(s.args[1]).def.name === :clearcell, ir.stmts.stmt)
+        @test f9(3) == 9
+        # only if it is registered
+        @borrowck function f3(b::Bool)
+            c = Cell(5)
+            b && finalizer(closecell, c)
+            return readcell(c)
+        end
+        before = CLOSED[]
+        @test f3(false) == 5
+        @test CLOSED[] == before
+        @test f3(true) == 5
+        @test CLOSED[] == before + 1
+        # once, although it is used in a loop
+        @borrowck function f4(n::Int)
+            c = Cell(n)
+            s = 0
+            for i in 1:3
+                s += readcell(c)
+                i == 1 && finalizer(closecell, c)
+            end
+            return s
+        end
+        before = CLOSED[]
+        @test f4(2) == 6
+        @test CLOSED[] == before + 1
+        # in each iteration
+        @borrowck f5(n::Int) = (s = 0; for i in 1:n; c = newcell(i); s += readcell(c); end; s)
+        before = CLOSED[]
+        @test f5(10) == 55
+        @test CLOSED[] == before + 10
+        # an exception leaves it to the collector
+        @borrowck f6(n::Int) = (c = newcell(n); n > 1 && error("x"); readcell(c))
+        before = CLOSED[]
+        @test_throws ErrorException f6(2)
+        @test CLOSED[] == before
+        # it is returned
+        @borrowck f7(n::Int) = newcell(n)
+        before = CLOSED[]
+        cell = f7(1)
+        @test CLOSED[] == before
+        finalize(cell)
+        @test CLOSED[] == before + 1
+        # memory that is not managed by the collector
+        @borrowck f8(n::Int) = (o = Owned{Int}(n); o[1] = 3; o[1] + length(o))
+        @test compiled_hints(f8, (Int,))[2] >= 1
+        @test f8(5) == 8
+    end
+    @testset "validator" begin
+        # it must reject hints that are not justified
+        ok(f, tt, rewrite!) = (ir = only(Base.code_ircode(f, tt))[1]; rewrite!(ir); BC.bck_validate_hints(BC.compact!(ir)))
+        @borrowck f1(n::Int) = (v = collect(1:n); s = sum(v); readcell(Cell(s)))
+        @test ok(f1, (Int,), identity)[1] == 0
+        # a hint at each position before the last use
+        ir = only(Base.code_ircode(f1, (Int,)))[1]
+        at = findfirst(BC.bck_is_release, ir.stmts.stmt)
+        stmt = ir.stmts[at][:stmt]
+        def = stmt.args[6]::Core.SSAValue
+        lastuse = findlast(s -> Base.isexpr(s, :invoke) && s.args[1].def.def.name in (:sum, :_sum, :mapreduce, :_mapreduce, :mapreduce_impl), ir.stmts.stmt)
+        if lastuse !== nothing && lastuse > def.id
+            @test ok(f1, (Int,), ir -> BC.insert_node!(ir, Core.SSAValue(lastuse), BC.NewInstruction(copy(stmt), Cint)))[1] != 0
+        end
+        # of an argument
+        f2(m::Memory{Int}) = ccall(:jl_gc_release_memory, Cint, (Any,), m)
+        @test ok(f2, (Memory{Int},), identity)[1] != 0
+        # something that was stored, returned, or is used through a pointer
+        f3(h::Holder, n) = (m = Memory{Int}(undef, n); h.v = Base.wrap(Array, m, (n,)); ccall(:jl_gc_release_memory, Cint, (Any,), m); nothing)
+        @test ok(f3, (Holder, Int), identity)[1] != 0
+        f4(n) = (m = Memory{Int}(undef, n); ccall(:jl_gc_release_memory, Cint, (Any,), m); m)
+        @test ok(f4, (Int,), identity)[1] != 0
+        f5(n) = (m = Memory{Int}(undef, n); p = pointer(m); ccall(:jl_gc_release_memory, Cint, (Any,), m); unsafe_load(p))
+        @test ok(f5, (Int,), identity)[1] != 0
+        f6(n) = (m = Memory{Int}(undef, n); p = pointer(m); u = UInt(p) + 8; ccall(:jl_gc_release_memory, Cint, (Any,), m); unsafe_load(Ptr{Int}(u)))
+        @test ok(f6, (Int,), identity)[1] != 0
+        # in a loop, before the use in the next iteration
+        f7(n) = (m = Memory{Int}(undef, n); s = 0; for i in 1:n; s += m[i]; ccall(:jl_gc_release_memory, Cint, (Any,), m); end; s)
+        @test ok(f7, (Int,), identity)[1] != 0
+        f8(n) = (m = Memory{Int}(undef, n); s = 0; for i in 1:n; s += m[i]; end; ccall(:jl_gc_release_memory, Cint, (Any,), m); s)
+        @test ok(f8, (Int,), identity)[1] == 0
+        # the other branch of a phi
+        f9(n) = (a = Memory{Int}(undef, n); b = Memory{Int}(undef, n + 1); c = n > 3 ? a : b; ccall(:jl_gc_release_memory, Cint, (Any,), c); a[1])
+        @test ok(f9, (Int,), identity)[1] != 0
+    end
+    BC.BCK_DEBUG[] = old_debug
 end
 
-@testset "reports and certificates" begin
-    f(n) = (a = zeros(n); a[1])
-    s = sprint(show, MIME("text/plain"), report(f, (Int,)))
-    @test occursin("dropped", s)
-    text = sprint(io -> BC.export_certificate(io, f, (Int,)))
-    lines = split(text, '\n'; keepempty=false)
-    @test first(lines) == "borrowck 1" && last(lines) == "end"
-    @test any(startswith("drop "), lines)
-    @test any(startswith("alloc "), lines)
-    @test allunique(split(l)[2] for l in lines if startswith(l, "loans "))
+# Larger programs
+mutable struct Account; const id::Int; balance::Float64; log::Vector{String}; end
+struct Pt; x::Float64; y::Float64; end
+mutable struct Node; val::Int; next::Union{Node,Nothing}; end
+@borrowck function sieve(n::Int)
+    p = fill(true, n); p[1] = false
+    for i in 2:isqrt(n)
+        if p[i]; for j in i*i:i:n; p[j] = false; end; end
+    end
+    return count(p)
+end
+@borrowck function wordcount(text::String)
+    d = Dict{String,Int}()
+    for w in split(text)
+        k = String(w)
+        d[k] = get(d, k, 0) + 1
+    end
+    best = ""; m = 0
+    for (k, v) in d
+        if v > m || (v == m && k < best); m = v; best = k; end
+    end
+    return string(best, ":", m)
+end
+@own a=:mut deposit!(a::Account, x::Float64) = (a.balance += x; push!(a.log, "deposit $x"); nothing)
+@own a=:mut b=:mut function transfer!(a::Account, b::Account, x::Float64)
+    a.balance < x && throw(ArgumentError("insufficient funds"))
+    a.balance -= x
+    deposit!(b, x)
+    return nothing
+end
+@borrowck function bank()
+    a = Account(1, 0.0, String[]); b = Account(2, 0.0, String[])
+    deposit!(a, 100.0); transfer!(a, b, 30.0)
+    ok = try transfer!(a, b, 1000.0); 0 catch; 1 end
+    for l in b.log; println(l); end
+    return a.balance + b.balance + ok
+end
+@own A=:borrow B=:borrow ret=:fresh function matmul(A::Matrix{Float64}, B::Matrix{Float64})
+    C = zeros(size(A, 1), size(B, 2))
+    for j in 1:size(B, 2), k in 1:size(A, 2), i in 1:size(A, 1)
+        C[i, j] += A[i, k] * B[k, j]
+    end
+    return C
+end
+@borrowck function mats(n::Int)
+    A = fill(2.0, n, n); B = ones(n, n)
+    return sum(matmul(A, B))
+end
+@own v=:move work(v::Vector{Int}) = sum(x -> x * x, v)
+@borrowck function psum(n::Int)
+    t1 = Threads.@spawn work(collect(1:n))
+    t2 = Threads.@spawn work(collect(n+1:2n))
+    return fetch(t1)::Int + fetch(t2)::Int
+end
+@borrowck function counter(n::Int)
+    l = Locked(Int[])
+    ts = [Threads.@spawn(with_lock(v -> (push!(v, i); nothing), l)) for i in 1:n]
+    for t in ts; wait(t); end
+    return with_lock(length, l)
+end
+@borrowck Base.:+(a::Pt, b::Pt) = Pt(a.x + b.x, a.y + b.y)
+@borrowck function centroid(n::Int)
+    ps = Pt[]
+    for i in 1:n; push!(ps, Pt(i, 2i)); end
+    s = Pt(0, 0)
+    for p in ps; s = s + p; end
+    return s.x / n + s.y / n
+end
+@borrowck function pipeline(n::Int)
+    ch = Channel{Int}(4)
+    t = Threads.@spawn (for i in 1:n; put!(ch, i); end; close(ch))
+    s = 0
+    for x in ch; s += x; end
+    wait(t)
+    return s
+end
+@borrowck function parse_csv(s::String)
+    rows = Vector{Int}[]
+    for line in split(s, '\n')
+        push!(rows, [parse(Int, f) for f in split(line, ',')])
+    end
+    return sum(sum, rows)
+end
+@borrowck function list(n::Int)
+    head = nothing
+    for i in 1:n; head = Node(i, head); end
+    s = 0; p = head
+    while p !== nothing; s += p.val; p = p.next; end
+    return s
+end
+@borrowck function sorting(n::Int)
+    v = [mod(i * 7919, 101) for i in 1:n]
+    sort!(v)
+    w = filter(isodd, v)
+    reverse!(w)
+    return isempty(w) ? 0 : w[1] + searchsortedfirst(v, 50) + length(unique(v))
+end
+V="/home/user/julia/proof/borrowck/.lake/build/bin/borrowck-verify"
+@borrowck function chan2(n::Int)
+    ch = Channel{Vector{Int}}(2)
+    t = Threads.@spawn begin
+        for i in 1:n; put!(ch, [i]); end
+        close(ch)
+    end
+    s = 0
+    for v in ch; push!(v, 1); s += sum(v); end
+    wait(t)
+    return s
 end
 
-BC.BORROWCK_DEBUG[] = old_debug
+@testset "larger programs" begin
+    for (f, args, r) in ((sieve, (100,), 25), (wordcount, ("a b a c b a",), "a:3"), (mats, (4,), 128.0), (psum, (100,), 2686700),
+                         (counter, (20,), 20), (centroid, (10,), 16.5), (pipeline, (50,), 1275), (parse_csv, ("1,2\n3,4",), 10),
+                         (list, (10,), 55), (sorting, (60,), 188), (chan2, (20,), 230))
+        @test accepted(f, map(typeof, args))
+        @test f(args...) == r
+    end
+    @test accepted(bank)
+    @borrowck function resend()
+        ch = Channel{Vector{Int}}(2)
+        w = [1]
+        put!(ch, w)
+        for v in ch
+            push!(w, 1)
+            close(ch)
+        end
+        return 0
+    end
+    @test rules(resend) == [:use_after_move]
+end
+
+# An immutable value that refers to several others does not link them
+mutable struct Foreign; ptr::Ptr{Int}; len::Int; end
+@own trusted=:test newforeign() = Foreign(Ptr{Int}(Libc.calloc(1, 8)), 1)
+@own a=:mut b=:mut both!(a::Vector{Int}, b::Vector{Int}) = (push!(a, 1); push!(b, 1); nothing)
+@testset "immutable values with several parts" begin
+    @borrowck function f1()
+        a = [1, 2]; b = [3, 4]
+        c = [a[i] + b[i] for i in 1:2]
+        t = (a, b)
+        both!(a, b)
+        return sum(c) + length(t[1]) + maximum(a[i] * b[i] for i in 1:2)
+    end
+    @test accepted(f1) && f1() == 21
+    @borrowck f2() = (a = [1]; b = [2]; f = () -> (push!(a, 1); length(b)); t = Threads.@spawn f(); wait(t); both!(a, b); 0)
+    @test rules(f2) == [:use_after_move]
+    @borrowck f3() = (a = [1]; b = [2]; f = () -> both!(a, b); f(); both!(a, b); length(a) + length(b))
+    @test accepted(f3) && f3() == 6
+    # the same object twice
+    @borrowck f4() = (a = [1]; b = a; f = () -> both!(a, b); f(); 0)
+    @test rules(f4) == [:aliased_arguments]
+    @borrowck f5() = (a = [[1]]; b = a[1]; f = () -> (push!(a, b); push!(b, 1); length(a)); f() + f())
+    @test accepted(f5) && f5() == 5
+    # as a whole
+    @borrowck f6(c::Bool) = (a = [1]; b = [2]; t = c ? (a, b) : (b, a); both!(t[1], [1]); both!(a, b); 0)
+    @test rules(f6, (Bool,)) == [:aliased_arguments]
+    @borrowck f7() = (a = [1]; b = [2]; r = Ref((a, b)); x = r[]; push!(x[1], 1); w = move(a); length(b))
+    @test rules(f7) == [:use_after_move]
+    @borrowck f8() = (a = [1]; b = [2]; f = () -> length(a) + length(b); move(a); f())
+    @test rules(f8) == [:use_after_move]
+    @borrowck f9() = (a = [1]; b = [2]; f = () -> length(a) + length(b); n = f(); move(a); n + length(b))
+    @test accepted(f9) && f9() == 3
+    @borrowck f10(v::Vector{Int}) = (w = [1]; f = () -> (push!(w, 1); push!(v, 1); nothing); f())
+    @test rules(f10, (Vector{Int},)) == [:read_only]
+    @borrowck f11() = (v = [1, 2]; w = [0]; map(x -> (push!(w, x); push!(v, x); x), v); 0)
+    @test rules(f11) == [:aliased_arguments]
+    @borrowck f12() = (v = [1, 2]; w = [0]; [(push!(w, x); push!(v, x); x) for x in v if x > 0]; 0)
+    @test rules(f12) == [:aliased_arguments]
+    @borrowck function f13()
+        a = [1]; b = [2]
+        f = () -> (a, b)
+        x, y = f()
+        push!(x, 1)
+        return length(y) + length(a)
+    end
+    @test accepted(f13) && f13() == 3
+end
+
+@testset "comprehensions and iterators" begin
+    @borrowck function f1(s::String)
+        a = [i * j for i in 1:3, j in 1:2]
+        b = [Int(c) for c in s for _ in 1:2]
+        c = [x for x in b if isodd(x)]
+        d = [i + x for (i, x) in enumerate(c)]
+        e = [x * y for (x, y) in zip(b, d)]
+        return (size(a), length(b), length(c), sum(d; init=0) >= 0, any(x > 0 for x in e), maximum(x for x in b))
+    end
+    @test_broken isempty(rules(f1, (String,))) # keyword arguments of `sum`
+    @borrowck function f2(s::String)
+        a = [i * j for i in 1:3, j in 1:2]
+        b = [Int(c) for c in s for _ in 1:2]
+        c = [x for x in b if isodd(x)]
+        d = [i + x for (i, x) in enumerate(c)]
+        e = [x * y for (x, y) in zip(b, d)]
+        return (size(a), length(b), length(c), sum(d), any(x > 0 for x in e), maximum(x for x in b))
+    end
+    @test accepted(f2, (String,)) && f2("abc") == ((3, 2), 6, 4, 402, true, 99)
+    @borrowck f3(s::String) = (n = 0; for l in eachsplit(s, '\n'), w in eachsplit(l); n += length(w); end; n)
+    @test accepted(f3, (String,)) && f3("ab c\nd") == 4
+    # `iterate` does not check this state
+    @borrowck f4(s::String, i::Int) = (it = eachsplit(s, ' '); y = iterate(it, (i, i, 0)); y === nothing)
+    @test rules(f4, (String, Int)) == [:unsupported]
+    @borrowck function f5()
+        st = (1, 1, 0)
+        n = 0
+        for s in ("a long string with words", "a")
+            it = eachsplit(s, ' ')
+            y = n == 0 ? iterate(it) : iterate(it, st)
+            y === nothing && continue
+            n += 1
+            st = y[2]
+        end
+        return n
+    end
+    @test rules(f5) == [:unsupported]
+    @borrowck f6(v::Vector{Vector{Int}}) = [length(x) for x in sort(v; by=length)]
+    @test accepted(f6, (Vector{Vector{Int}},)) && f6([[1, 2], [1]]) == [1, 2]
+    @borrowck f7(v::Vector{Int}) = sort(v; rev=true)
+    @test accepted(f7, (Vector{Int},)) && f7([1, 2]) == [2, 1]
+    @borrowck f8() = (v = [2, 1]; sort!(v; by = x -> (push!(v, x); x)); 0)
+    @test rules(f8) == [:aliased_arguments]
+    @borrowck f9(v::Vector{Vector{Int}}) = length(sort(v; by=identity))
+    @test rules(f9, (Vector{Vector{Int}},)) == [:unsupported]
+    @borrowck f10(v::Vector{Vector{Int}}) = (sort!(v; by=length); nothing)
+    @test rules(f10, (Vector{Vector{Int}},)) == [:read_only]
+end
+
+@testset "text buffers" begin
+    @borrowck f1(n::Int) = (io = IOBuffer(); for i in 1:n; print(io, i, ' '); end; String(take!(io)))
+    @test accepted(f1, (Int,)) && f1(3) == "1 2 3 "
+    # `String` takes the buffer, also for others that share it
+    @borrowck f2() = (v = UInt8[0x61, 0x62]; w = reshape(v, 1, 2); s = String(v); w[1] = 0x63; s)
+    @test rules(f2) == [:use_after_move]
+    @borrowck f3(v::Vector{UInt8}) = String(v)
+    @test rules(f3, (Vector{UInt8},)) == [:not_owned]
+end
+
+@testset "casts of pointers" begin
+    @borrowck f1() = (v = UInt32[1, 2]; GC.@preserve v unsafe_load(Ptr{UInt64}(checked_pointer(v, 2))))
+    @test accepted(f1)
+    @borrowck f2() = (v = UInt32[1, 2]; GC.@preserve v unsafe_load(convert(Ptr{UInt64}, checked_pointer(v, 1))))
+    @test rules(f2) == [:bounds]
+    @borrowck f3() = (v = UInt8[1, 2]; GC.@preserve v unsafe_load(reinterpret(Ptr{UInt16}, checked_pointer(v, 2))))
+    @test accepted(f3)
+    # not every pattern of bits is a value
+    @borrowck f4() = (v = [true]; GC.@preserve v unsafe_store!(Ptr{UInt8}(checked_pointer(v, 1)), 0xff); v[1])
+    @test rules(f4) == [:dangling_pointer]
+    @borrowck f5() = (v = [true]; GC.@preserve v unsafe_store!(Core.Intrinsics.bitcast(Ptr{UInt8}, checked_pointer(v, 1)), 0xff); v[1])
+    @test rules(f5) == [:dangling_pointer]
+    @borrowck f6() = (v = UInt8[2]; GC.@preserve v unsafe_load(Ptr{Bool}(checked_pointer(v, 1))))
+    @test rules(f6) == [:dangling_pointer]
+end
+
+@testset "objects with pointers belong to trusted functions" begin
+    @borrowck f1() = newforeign().len
+    @test accepted(f1) && f1() == 1
+    @borrowck f2() = (x = newforeign(); x.len = 100; x.len)
+    @test rules(f2) == [:unsupported]
+    @borrowck f3() = (x = newforeign(); Foreign(x.ptr, 100).len)
+    @test rules(f3) == [:dangling_pointer, :unsupported]
+    @borrowck f4() = Foreign(Ptr{Int}(8), 1).len
+    @test rules(f4) == [:dangling_pointer, :unsupported]
+end
+
+# Realistic programs, each with mutants that violate a rule: see borrowck/programs/common.jl
+include("borrowck/programs/common.jl")
+@testset "program $(p.name)" for p in read_programs()
+    mod = load_program(p.source, p.path)
+    f = Base.invokelatest(entry_function, mod, p.entry)
+    @test Base.invokelatest(accepted, f, entry_types(p.entry))
+    @test repr(Core.eval(mod, p.entry)) == p.result
+    @testset "mutant $(m.name)" for m in p.mutants
+        mod = load_program(m.source, joinpath("mutant", p.name * ".jl"))
+        f = Base.invokelatest(entry_function, mod, p.entry)
+        r = Base.invokelatest(check_program, f, entry_types(p.entry); verifier="")
+        lines = split(m.source, '\n')
+        found = [(v.rule, get(lines, v.line, "")) for v in r.violations]
+        ok = r.status === :rejected && any(((rule, line),) -> rule === m.rule && occursin(m.at, line), found)
+        ok || println(stderr, p.name, " ", m.name, ": ", found, "\n", r)
+        @test ok
+    end
+end
+
+@testset "library types" begin
+    o = Owned{UInt8}(3)
+    o[1] = 0x01
+    @test o[1] === 0x01 && length(o) == 3
+    @test_throws BoundsError o[4]
+    @test_throws BoundsError o[0]
+    @test_throws BoundsError o[4] = 0x01
+    drop!(o)
+    @test_throws ArgumentError o[1]
+    @test_throws ArgumentError o[1] = 0x00
+    @test length(o) == 0
+    drop!(o)
+    @test_throws ArgumentError Owned{Any}(1)
+    @test_throws ArgumentError Owned{Int}(-1)
+    @test_throws ArgumentError Owned{Int}(typemax(Int))
+    @test length(Owned{Int}(0)) == 0
+    l = Locked([1])
+    @test with_lock(length, l) == 1
+    @test_throws ConcurrencyViolationError with_lock(v -> with_lock(length, l), l)
+    @test with_lock(length, l) == 1
+    @test_throws ErrorException with_lock(v -> error("x"), l)
+    @test !islocked(l.lock)
+    @test_throws BoundsError checked_pointer([1], 2)
+    @test_throws BoundsError checked_pointer([1], -1)
+end

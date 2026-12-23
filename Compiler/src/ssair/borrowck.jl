@@ -1,2991 +1,3581 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-# Ownership inference, borrow checking and insertion of drops.
+# The borrow checker. The rules are in doc/src/devdocs/borrowck.md, and the abstract program that this file extracts
+# from inferred code is defined in borrowck_format.md. The user-facing side is base/borrowck.jl.
 #
-# The contract is `doc/src/devdocs/borrowck.md`; the exported text format is documented in
-# `borrowck_format.md` next to this file. In short:
+# Nothing in here runs unless a method has a signature (`Expr(:meta, :own, ...)`), or `check_program` is called.
 #
-#   bck_extract       IRCode -> abstract operations (alloc/copy/load/store/call/use/escape/phi/ret)
-#   bck_solve!        loans L, contents C, direct points-to D/Cd, buffers B, escapes Esc
-#   bck_summarize     what callers may assume about the arguments and the result
-#   bck_place_drops!  where each owned object dies
-#   bck_check_drops   an independent validator that every drop must pass before it is inserted
-#   bck_strict        the additional user-facing rules of `@borrowck`
-#
-# Anything the extraction does not recognise escapes all its reference-carrying operands and has
-# an unknown result, so imprecision is a leak and never a use after free.
+#   1. kinds of types                     bck_kind
+#   2. extraction of the operations       bck_extract!
+#   3. regions and signatures (fixpoint)  bck_unify!, bck_signature!
+#   4. usable variables and the rules     bck_flow!, bck_check!
+#   5. the certificate                    bck_write
+#   6. hints to the collector             bck_place_hints!, bck_insert_hints!, bck_validate_hints
+#   7. the compiler's entry point         borrowck_pass!
 
-############
-# switches #
-############
+# Filled by base/borrowck.jl
+struct BckTrusted
+    sig             # the argument types, without the function
+    modes::Vector{Any}  # per argument, the last one repeats: `:borrow`, `:mut`, `:move`, `k` (in the region of
+                        # argument `k`), `-k` (the same if the elements of `k` are tracked, or else `:borrow`),
+                        # `:link` (all of these are in one region)
+    ret             # `:fresh`, `:static`, `k`, `-k` or `:link`, likewise
+    reason::String
+    model           # a function that is checked instead, or `nothing`
+end
+const BCK_TRUSTED = IdDict{Any,Vector{BckTrusted}}()
+const BCK_SPECIAL = IdDict{Any,Symbol}()    # functions with an operation of their own
+const BCK_GUARDED = Any[]                   # `TypeName`s of types with invariants that trusted functions rely on
+const BCK_SHRINK = Any[]                    # functions that may make a `Vector` shorter
+const BCK_FINALIZED = Any[]                 # `TypeName`s of types whose objects always have a finalizer
+const BCK_SYNC = Any[]                      # `TypeName`s of synchronized types that do not look like it
 
-# Run the analysis (and cache summaries) at the end of optimization.
-const BORROWCK_ANALYSIS = RefValue{Bool}(true)
-# Insert the drops. Off while bootstrapping, and with a runtime that has no `jl_own_drop`.
-const BORROWCK_INSERT = RefValue{Bool}(false)
-# Throw if the independent validator rejects a drop, instead of silently not inserting it.
-const BORROWCK_DEBUG = RefValue{Bool}(false)
-# Allow a function to rearrange what is stored directly in an argument, `a.x = g(a.y)`, without
-# `a` escaping. This is needed for e.g. `push!` not to leak every array that it grows. It is
-# off by default, because Amendment 1 of the contract says that such a store escapes; `Callee.write`
-# in the formal semantics does permit it. See `bck_selfstores!`.
-const BORROWCK_SELF_STORE = RefValue{Bool}(false)
+################
+# 1. Kinds     #
+################
 
-borrowck_insert_drops!(on::Bool) = (BORROWCK_INSERT[] = on; nothing)
+const BCK_PLAIN   = 0x00
+const BCK_SHARED  = 0x01 # immutable or synchronized
+const BCK_TRACKED = 0x02
 
-#############
-# summaries #
-#############
-
-# per argument
-const S_ESC   = 0x01 # escapes on some normally returning path
-const S_RET   = 0x02 # the result may alias it, or contain references into its graph
-const S_EXT   = 0x04 # writes_ext: a reference that is not fresh may be stored into its graph
-const S_TAINT = 0x08 # a memory-typed field may be overwritten with memory that is not fresh
-const S_MUT   = 0x10 # some reference may be stored into its graph
-const S_MOVE  = 0x20 # annotated `:move`: the caller loses ownership
-# result
-const R_FRESH = 0x01 # a new, uniquely owned object
-const R_EXT   = 0x02 # the result may be, or contain, an external object
-const R_TAINT = 0x04 # its directly referenced buffers may be shared
+bck_is_array(@nospecialize t) = isa(t, DataType) && t.name === Array.body.body.name
+bck_is_memory(@nospecialize t) = isa(t, DataType) && t.name === GenericMemory.body.body.body.name
+bck_is_memoryref(@nospecialize t) = isa(t, DataType) && t.name === GenericMemoryRef.body.body.body.name
 
 """
-    BorrowSummary
+    bck_kind(t) -> kind
 
-The interprocedural facts about a method body, cached in the `analysis_results` of its
-`CodeInstance`. A missing summary means that everything escapes.
+What a value of type `t` may refer to. Types, modules, symbols and functions without captures count as plain:
+they are never collected while they can be reached, and nothing can be done to them.
 """
-struct BorrowSummary
-    args::Vector{UInt8} # `S_*` bits
-    res::UInt8          # `R_*` bits
+function bck_kind(@nospecialize(t), depth::Int=0)
+    isa(t, Type) || isa(t, TypeVar) || isvarargtype(t) || (t = widenconst(t))
+    t === Bottom && return BCK_PLAIN
+    isa(t, Union) && return max(bck_kind(t.a, depth), bck_kind(t.b, depth))
+    isa(t, TypeVar) && return depth > 8 ? BCK_TRACKED : bck_kind(t.ub, depth + 1)
+    isvarargtype(t) && return isdefined(t, :T) ? bck_kind(t.T, depth + 1) : BCK_TRACKED
+    t <: Type && return BCK_PLAIN
+    if isa(t, UnionAll)
+        t = unwrap_unionall(t)
+        isa(t, DataType) || return BCK_TRACKED
+    end
+    t = t::DataType
+    (t === Symbol || t === Module || t <: Builtin) && return BCK_PLAIN
+    t === String && return BCK_SHARED
+    if t.name === Tuple.name
+        k = BCK_PLAIN
+        for p in t.parameters
+            k = max(k, bck_kind(p, depth))
+        end
+        return k
+    end
+    (isabstracttype(t) || t === SimpleVector) && return BCK_TRACKED
+    isbitstype(t) && return BCK_PLAIN
+    contains_is(BCK_SYNC, t.name) && return BCK_SHARED
+    (bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t) || t === Task || t === Core.TypeName) && return BCK_TRACKED
+    (depth > 8 || !isconcretetype(t)) && return BCK_TRACKED
+    k = ismutabletype(t) ? BCK_SHARED : BCK_PLAIN
+    ismutabletype(t) && t.name.module === Core && return BCK_TRACKED # these may have contents that are not fields
+    for i = 1:fieldcount(t)
+        ismutabletype(t) && !isconst(t, i) && !isfieldatomic(t, i) && return BCK_TRACKED
+        k = max(k, bck_kind(fieldtype(t, i), depth + 1))
+    end
+    return k
 end
 
-bck_summary_arg(s::BorrowSummary, i::Int) =
-    isempty(s.args) ? S_ESC : s.args[i > length(s.args) ? length(s.args) : i]
-
-function bck_cached_summary(ci::Union{CodeInstance,InferenceResult})
-    s = traverse_analysis_results(ci) do @nospecialize result
-        return result isa BorrowSummary ? result : nothing
+# May the elements of a container of this type be tracked?
+function bck_elements_tracked(@nospecialize t)
+    t = unwrap_unionall(widenconst(t))
+    isa(t, DataType) || return true
+    if t.name === Tuple.name || isbitstype(t)
+        return bck_kind(t) === BCK_TRACKED
     end
-    return s isa BorrowSummary ? s : nothing
+    bck_is_array(t) && return bck_kind(t.parameters[1]) === BCK_TRACKED
+    bck_is_memory(t) && return bck_kind(t.parameters[2]) === BCK_TRACKED
+    for p in t.parameters
+        (isa(p, Type) || isa(p, TypeVar)) || continue
+        # the array below a view, and similar wrappers
+        if t <: AbstractArray && isa(p, DataType) && (bck_is_array(p) || bck_is_memory(p)) ? bck_elements_tracked(p) : bck_kind(p) === BCK_TRACKED
+            return true
+        end
+    end
+    return isempty(t.parameters) && bck_kind(t) === BCK_TRACKED
+end
+
+bck_is_base(m::Module) = (r = moduleroot(m); r === Base || r === Core)
+
+# Do all types that occur in `t` come from Base or Core?
+function bck_base_types(@nospecialize(t), depth::Int=0)
+    depth > 20 && return false
+    isa(t, TypeVar) && return bck_base_types(t.ub, depth + 1)
+    isa(t, UnionAll) && return bck_base_types(t.var, depth + 1) && bck_base_types(t.body, depth + 1)
+    isa(t, Union) && return bck_base_types(t.a, depth + 1) && bck_base_types(t.b, depth + 1)
+    isvarargtype(t) && return !isdefined(t, :T) || bck_base_types(t.T, depth + 1)
+    isa(t, DataType) || return !isa(t, Type)
+    bck_is_base(t.name.module) || return false
+    for p in t.parameters
+        bck_base_types(p, depth + 1) || return false
+    end
+    return true
 end
 
 ######################
-# foreign signatures #
+# 2. Operations      #
 ######################
 
-struct ForeignSig
-    name::Symbol
-    args::Vector{UInt8} # `S_*` bits, 0x00 is a plain borrow
-    res::UInt8          # `R_*` bits
-    flow::Tuple{Int,Int} # (src, dst): references are copied from the contents of src to those of dst
-    why::String
-end
+const OP_ALLOC   = 0x01
+const OP_COPY    = 0x02
+const OP_LOAD    = 0x03
+const OP_STORE   = 0x04
+const OP_READ    = 0x05
+const OP_WRITE   = 0x06
+const OP_CALL    = 0x07
+const OP_SPAWN   = 0x08
+const OP_JOIN    = 0x09
+const OP_SEND    = 0x0a
+const OP_RECV    = 0x0b
+const OP_PRES    = 0x0c
+const OP_PTR     = 0x0d
+const OP_PACC    = 0x0e
+const OP_UNPRES  = 0x0f
+const OP_FIN     = 0x10
+const OP_RELEASE = 0x11
+const OP_GLOBAL  = 0x12 # dst = the shared constant with the number `a`
+const OP_TOUCH   = 0x13 # not an operation: keeps `args` alive up to here, for the placement of hints
+const OP_TAINT   = 0x14 # not an operation: something that is not understood has seen `args`
 
-"""
-    FOREIGN_SIGS
-
-The trusted ownership signatures of C functions. A `foreigncall` has no body to check, so every entry
-is an axiom and needs a justification from the C source. This is the only such table.
-
-Functions that are not listed get these defaults:
-- An argument passed as an object (`Any` and other boxed types) escapes.
-- An argument passed as a raw pointer is borrowed for the duration of the call and may be written
-  through (`S_EXT | S_TAINT | S_MUT`), if `bck_points_to_refs` finds that it points to memory without
-  references. This is the existing rule for `ccall`: C code may not keep a pointer to Julia memory unless
-  the Julia side keeps the object alive.
-- What any other raw pointer points into escapes. The function can copy the references that it finds there,
-  or call back into Julia code that stores them somewhere, which is perfectly valid with a collector.
-- The result is external, and may alias every raw pointer argument.
-"""
-const FOREIGN_SIGS = ForeignSig[
-    ForeignSig(:jl_alloc_string, UInt8[0x00], R_FRESH, (0, 0),
-        "array.c: jl_gc_alloc of a new String. For length 0 it returns the immortal jl_an_empty_string, which the runtime must refuse to free."),
-    ForeignSig(:jl_pchar_to_string, UInt8[0x00, 0x00], R_FRESH, (0, 0),
-        "array.c: jl_alloc_string followed by memcpy from the pointer."),
-    ForeignSig(:jl_cstr_to_string, UInt8[0x00], R_FRESH, (0, 0),
-        "array.c: jl_pchar_to_string(str, strlen(str))."),
-    ForeignSig(:jl_alloc_genericmemory, UInt8[0x00, 0x00], R_FRESH, (0, 0),
-        "genericmemory.c: allocates; the type argument is only read. For length 0 it returns the immortal instance of the type, which the runtime must refuse to free."),
-    ForeignSig(:jl_genericmemory_to_string, UInt8[S_RET, 0x00], 0x00, (0, 0),
-        "genericmemory.c: returns either a copy or the String that owns the memory (JL_GENERICMEMORY_STRINGOWNED), i.e. an alias of the argument."),
-    ForeignSig(:jl_string_to_genericmemory, UInt8[S_RET], 0x00, (0, 0),
-        "genericmemory.c: a new header whose data pointer and owner are the argument."),
-    ForeignSig(:jl_genericmemory_owner, UInt8[S_RET], 0x00, (0, 0),
-        "genericmemory.c: returns the argument or its owner."),
-    ForeignSig(:jl_genericmemory_copyto, UInt8[S_MUT, S_MUT, 0x00, 0x00, 0x00], 0x00, (3, 1),
-        "genericmemory.c: memmove_refs of the elements of src to dest; nothing is retained. Neither buffer is freed or replaced."),
-    ForeignSig(:jl_string_ptr, UInt8[S_RET], 0x00, (0, 0),
-        "runtime_ccall/julia.h: address of the data of the argument."),
-    ForeignSig(:jl_value_ptr, UInt8[S_RET], 0x00, (0, 0),
-        "codegen intrinsic: address of the argument."),
-    ForeignSig(:jl_symbol_name, UInt8[0x00], R_EXT, (0, 0),
-        "jlapi/ast.c: address of the name of a Symbol, which is immortal."),
-    ForeignSig(:jl_object_id, UInt8[0x00], 0x00, (0, 0),
-        "builtins.c: hashes the argument recursively, or its address; retains nothing."),
-    ForeignSig(:jl_ptr_to_array_1d, UInt8[0x00, S_RET, 0x00, 0x00], R_EXT, (0, 0),
-        "array.c: a new Array on the memory behind the pointer; the type is only read."),
-    ForeignSig(:jl_ptr_to_array, UInt8[0x00, S_RET, 0x00, 0x00], R_EXT, (0, 0),
-        "array.c: as jl_ptr_to_array_1d; the dimensions tuple is copied."),
-    ForeignSig(:jl_ptr_to_genericmemory, UInt8[0x00, S_RET, 0x00, 0x00], R_EXT, (0, 0),
-        "genericmemory.c: a new Memory header on the memory behind the pointer."),
-    ForeignSig(:memcpy, UInt8[S_RET | S_MUT, 0x00, 0x00], 0x00, (2, 1),
-        "C standard. The bytes can be references, as in unsafe_copyto!(::Ptr{Any}, ::Ptr{Any}, n)."),
-    ForeignSig(:memmove, UInt8[S_RET | S_MUT, 0x00, 0x00], 0x00, (2, 1),
-        "C standard; see memcpy."),
-    ForeignSig(:memset, UInt8[S_RET, 0x00, 0x00], 0x00, (0, 0),
-        "C standard; writes bytes only."),
-    ForeignSig(:memcmp, UInt8[0x00, 0x00, 0x00], 0x00, (0, 0),
-        "C standard; reads only."),
-    ForeignSig(:memchr, UInt8[S_RET, 0x00, 0x00], 0x00, (0, 0),
-        "C standard; returns a pointer into the first argument."),
-    ForeignSig(:strlen, UInt8[0x00], 0x00, (0, 0),
-        "C standard; reads only."),
-]
-
-function foreign_sig(name::Symbol)
-    for sig in FOREIGN_SIGS
-        sig.name === name && return sig
-    end
-    return nothing
-end
-
-##############
-# type facts #
-##############
-
-# May a value of type `t` hold a tracked reference: a heap object, or a raw pointer into one?
-# Raw pointers count, so that e.g. `unsafe_pointer_to_objref(pointer_from_objref(x))` stays an
-# alias of `x`.
-function bck_holds_ref(@nospecialize(t))
-    t === Union{} && return false
-    t === Symbol && return false
-    if isa(t, Union)
-        return bck_holds_ref(t.a) || bck_holds_ref(t.b)
-    end
-    isa(t, DataType) || return true
-    isconcretetype(t) || return true
-    t <: Ptr && return true
-    isprimitivetype(t) && return false
-    ismutabletype(t) && return true
-    datatype_pointerfree(t) || return true
-    for ft in datatype_fieldtypes(t)
-        bck_holds_ref(ft) && return true
-    end
-    return false
-end
-
-is_genericmemory_type(@nospecialize t) = isa(t, DataType) && t.name === GenericMemory.body.body.body.name
-is_genericmemoryref_type(@nospecialize t) = isa(t, DataType) && t.name === GenericMemoryRef.body.body.body.name
-
-# May a value of type `t` directly be, or directly contain, a reference to a `Memory` buffer? (A
-# reference to a mutable object that has such a field does not count.)
-function bck_holds_buf(@nospecialize(t))
-    if isa(t, Union)
-        return bck_holds_buf(t.a) || bck_holds_buf(t.b)
-    end
-    t === Union{} && return false
-    isa(t, DataType) || return true
-    is_genericmemory_type(t) && return true
-    isconcretetype(t) || return GenericMemory <: t || t <: GenericMemory || !(isabstracttype(t) && t <: Number)
-    (ismutabletype(t) || isprimitivetype(t)) && return false
-    datatype_pointerfree(t) && return false
-    for ft in datatype_fieldtypes(t)
-        bck_field_holds_buf(ft) && return true
-    end
-    return false
-end
-
-# Only follows immutable types that are stored inline, so that this ends for recursive types.
-function bck_field_holds_buf(@nospecialize(ft))
-    if isa(ft, Union)
-        return bck_field_holds_buf(ft.a) || bck_field_holds_buf(ft.b)
-    end
-    if isa(ft, DataType) && isconcretetype(ft) && !ismutabletype(ft) && !isprimitivetype(ft) &&
-            !issingletontype(ft) && !allocatedinline(ft)
-        return true # an immutable in a box of its own
-    end
-    return bck_holds_buf(ft)
-end
-
-# Can an object of the concrete type `t`, or something below it, be a buffer?
-bck_may_reach_buf(@nospecialize(t)) = !(t === String || (isa(t, DataType) && isconcretetype(t) &&
-    !is_genericmemory_type(t) && datatype_pointerfree(t)))
-
-# Does the runtime know how to free an object of exactly this type, and is it ours to free?
-function bck_droppable(@nospecialize(t))
-    t === String && return true
-    isa(t, DataType) && isconcretetype(t) && ismutabletype(t) || return false
-    is_genericmemory_type(t) && return t.parameters[3] === Core.CPU
-    isdefined(t, :instance) && return false
-    datatype_layoutsize(t) == 0 && return false
-    if t.name.module === Core
-        # Task, Module, Method, WeakRef, SimpleVector, ... have identity or finalization in the runtime
-        return t <: Array || t === Core.Box
-    end
-    return true
-end
-
-# Fields that a deep drop would look at.
-function bck_has_buf_field(@nospecialize(t))
-    (isa(t, DataType) && isconcretetype(t)) || return false
-    (t === String || is_genericmemory_type(t)) && return false
-    for ft in datatype_fieldtypes(t)
-        bck_holds_buf(ft) && return true
-    end
-    return false
-end
-
-##############
-# bit matrix #
-##############
-
-struct BitRows
-    data::Vector{UInt64}
-    w::Int
-end
-function BitRows(rows::Int, bits::Int)
-    w = (bits + 63) >> 6
-    data = Vector{UInt64}(undef, rows * w)
-    fill!(data, UInt64(0))
-    return BitRows(data, w)
-end
-@inline bset!(r::BitRows, i::Int, b::Int) =
-    (k = (i - 1) * r.w + ((b - 1) >> 6) + 1; @inbounds r.data[k] |= UInt64(1) << ((b - 1) & 63); nothing)
-@inline bclr!(r::BitRows, i::Int, b::Int) =
-    (k = (i - 1) * r.w + ((b - 1) >> 6) + 1; @inbounds r.data[k] &= ~(UInt64(1) << ((b - 1) & 63)); nothing)
-@inline btest(r::BitRows, i::Int, b::Int) =
-    (k = (i - 1) * r.w + ((b - 1) >> 6) + 1; @inbounds (r.data[k] >> ((b - 1) & 63)) & UInt64(1) != UInt64(0))
-# dst[i] |= src[j]
-function bor!(dst::BitRows, i::Int, src::BitRows, j::Int)
-    a = (i - 1) * dst.w
-    b = (j - 1) * src.w
-    ch = false
-    @inbounds for k = 1:dst.w
-        old = dst.data[a + k]
-        new = old | src.data[b + k]
-        if new !== old
-            dst.data[a + k] = new
-            ch = true
-        end
-    end
-    return ch
-end
-function bcopy!(dst::BitRows, i::Int, src::BitRows, j::Int)
-    @inbounds for k = 1:dst.w
-        dst.data[(i - 1) * dst.w + k] = src.data[(j - 1) * src.w + k]
-    end
-end
-function band!(dst::BitRows, i::Int, src::BitRows, j::Int)
-    @inbounds for k = 1:dst.w
-        dst.data[(i - 1) * dst.w + k] &= src.data[(j - 1) * src.w + k]
-    end
-end
-function bdiffers(a::BitRows, i::Int, b::BitRows, j::Int)
-    @inbounds for k = 1:a.w
-        a.data[(i - 1) * a.w + k] !== b.data[(j - 1) * b.w + k] && return true
-    end
-    return false
-end
-bfillrow!(r::BitRows, i::Int, x::UInt64) = (@inbounds for k = 1:r.w; r.data[(i - 1) * r.w + k] = x; end; nothing)
-function bmeets(a::BitRows, i::Int, b::BitRows, j::Int)
-    @inbounds for k = 1:a.w
-        a.data[(i - 1) * a.w + k] & b.data[(j - 1) * b.w + k] != UInt64(0) && return true
-    end
-    return false
-end
-function bisempty(r::BitRows, i::Int)
-    @inbounds for k = 1:r.w
-        r.data[(i - 1) * r.w + k] != UInt64(0) && return false
-    end
-    return true
-end
-# next set bit of row i at or after b, or 0
-function bnext(r::BitRows, i::Int, b::Int)
-    k = ((b - 1) >> 6) + 1
-    k > r.w && return 0
-    x = @inbounds r.data[(i - 1) * r.w + k] & (typemax(UInt64) << ((b - 1) & 63))
-    while true
-        x != UInt64(0) && return ((k - 1) << 6) + trailing_zeros(x) + 1
-        k += 1
-        k > r.w && return 0
-        x = @inbounds r.data[(i - 1) * r.w + k]
-    end
-end
-
-##############
-# operations #
-##############
-
-const OP_ALLOC  = 0x01 # dst = alloc(args...); flag = 1 for a buffer
-const OP_COPY   = 0x02 # dst = copy(args...)
-const OP_LOAD   = 0x03 # dst = load(args[1]); flag = 1 for `getfield`
-const OP_STORE  = 0x04 # store(args[1], args[2]); flag = 1 for `setfield!`, 2 for a copy of contents
-const OP_CALL   = 0x05 # dst = call(args...) with a summary; dst may be 0
-const OP_USE    = 0x06
-const OP_ESCAPE = 0x07 # every one of args
-const OP_PHI    = 0x08 # dst = args[k] on the edge from block edges[k]
-const OP_RET    = 0x09
-
-struct BOp
-    kind::UInt8
-    flag::UInt8          # see above; for OP_CALL the `R_*` bits of the result
-    idx::Int             # statement
-    dst::Int             # variable or 0
-    args::Vector{Int}
-    aflags::Vector{UInt8} # OP_CALL: `S_*` bits per argument
-    edges::Vector{Int}    # OP_PHI
-end
-
-# Variables: 1:nargs are the arguments, nargs+i is SSA value i, then the external constant `extv`, then
-# temporaries. Loans ("universe"): 1 is EXT, 1+i is the graph of argument i, then the allocation sites.
-const EXT = 1
-
-struct BMarker
-    kind::Symbol # :move, :drop!, :borrow, :borrow_mut
-    idx::Int
-    var::Int
-    dst::Int
-end
-
-mutable struct BProgram
-    const ir::IRCode
-    const nargs::Int
-    const nstmts::Int
-    const extv::Int
-    nvars::Int
-    const ops::Vector{BOp}
-    const blocks::Vector{UnitRange{Int}}
-    const vref::Vector{Bool}
-    const vbuf::Vector{Bool}
-    const sites::Vector{Int}     # universe index - (1 + nargs) -> variable
-    const siteof::Vector{Int}    # variable -> universe index or 0
-    const sitedrop::Vector{Bool} # may be dropped at all
-    const sitebuf::Vector{Bool}  # may be, or own, a buffer that something else references directly
-    const sitestr::Vector{Bool}  # is a String, which other `Memory` headers can wrap
-    const siteown::Vector{Bool}  # has fields that a deep drop frees
-    const markers::Vector{BMarker}
-end
-universe(p::BProgram) = 1 + p.nargs + length(p.sites)
-firstsite(p::BProgram) = 2 + p.nargs
-isargloan(p::BProgram, b::Int) = 2 <= b <= 1 + p.nargs
-sitevar(p::BProgram, b::Int) = p.sites[b - 1 - p.nargs]
-
-const NO_FLAGS = UInt8[]
-const NO_EDGES = Int[]
-const NO_VARS = Int[]
-
-bck_emit!(p::BProgram, kind::UInt8, flag::UInt8, idx::Int, dst::Int, args::Vector{Int}) =
-    (push!(p.ops, BOp(kind, flag, idx, dst, args, NO_FLAGS, NO_EDGES)); nothing)
-
-function bck_tmp!(p::BProgram, buf::Bool)
-    p.nvars += 1
-    push!(p.vref, true); push!(p.vbuf, buf); push!(p.siteof, 0)
-    return p.nvars
-end
-
-# The variable of an operand, `extv` for constants that are objects, 0 for other constants.
-function bck_var(p::BProgram, @nospecialize(x))
-    isa(x, SSAValue) && return p.nargs + x.id
-    isa(x, Argument) && return x.n
-    (isa(x, Bool) || isa(x, Int) || isa(x, Symbol) || x === nothing) && return 0
-    if isa(x, Expr) && !(x.head === :static_parameter || x.head === :boundscheck || x.head === :copyast)
-        return p.extv # not a value; see `bck_flatten`
-    end
-    t = argextype_widened(x, p.ir)
-    issingletontype(t) && return 0
-    return bck_holds_ref(t) ? p.extv : 0
-end
-
-# Operands, including those in the `Expr(:tuple, name, library)` of a `foreigncall`
-function bck_flatten(args::Vector{Any}, first::Int, last::Int)
-    flat = Any[]
-    for i = first:last
-        x = args[i]
-        if isa(x, Expr) && x.head === :tuple
-            append!(flat, x.args)
-        else
-            push!(flat, x)
-        end
-    end
-    return flat
-end
-
-function bck_use!(p::BProgram, idx::Int, args::Vector{Any}, first::Int, last::Int=length(args))
-    vs = Int[]
-    for x in bck_flatten(args, first, last)
-        v = bck_var(p, x)
-        (v == 0 || v == p.extv) || push!(vs, v)
-    end
-    isempty(vs) || bck_emit!(p, OP_USE, 0x00, idx, 0, vs)
-    nothing
-end
-
-# Split operands into those that can hold a reference and those that are merely read here.
-function bck_split!(p::BProgram, idx::Int, args::Vector{Any}, first::Int, last::Int=length(args))
-    refs = Int[]
-    uses = Int[]
-    for x in bck_flatten(args, first, last)
-        v = bck_var(p, x)
-        v == 0 && continue
-        push!(p.vref[v] ? refs : uses, v)
-    end
-    isempty(uses) || bck_emit!(p, OP_USE, 0x00, idx, 0, uses)
-    return refs
-end
-
-function bck_external!(p::BProgram, idx::Int, dst::Int)
-    p.vref[dst] && bck_emit!(p, OP_CALL, R_EXT, idx, dst, NO_VARS)
-    nothing
-end
-
-# The default for everything that is not recognised.
-function bck_escape_all!(p::BProgram, idx::Int, args::Vector{Any}, first::Int)
-    refs = bck_split!(p, idx, args, first)
-    isempty(refs) || bck_emit!(p, OP_ESCAPE, 0x00, idx, 0, refs)
-    bck_external!(p, idx, p.nargs + idx)
-end
-
-function bck_newsite!(p::BProgram, v::Int, @nospecialize(t), drop::Bool, buf::Bool)
-    push!(p.sites, v)
-    p.siteof[v] = 1 + p.nargs + length(p.sites)
-    push!(p.sitedrop, drop)
-    push!(p.sitebuf, buf)
-    push!(p.sitestr, t === String)
-    push!(p.siteown, drop && bck_has_buf_field(t))
-    nothing
-end
-
-function bck_alloc!(p::BProgram, idx::Int, refs::Vector{Int}, isbuf::Bool)
-    v = p.nargs + idx
-    t = widenconst_split(p.ir.stmts.type[idx])
-    drop = bck_droppable(t) && !(p.ir.stmts.type[idx] isa Const)
-    # An object of statically unknown type could itself be a buffer
-    bck_newsite!(p, v, t, drop, isbuf || !drop)
-    bck_emit!(p, OP_ALLOC, UInt8(isbuf), idx, v, refs)
-    # Objects that we may not free still need a site, because they have contents
-    drop || bck_emit!(p, OP_ESCAPE, 0x00, idx, 0, Int[v])
-    nothing
-end
-
-function bck_new!(p::BProgram, idx::Int, args::Vector{Any})
-    bck_use!(p, idx, args, 1, 1) # the type
-    refs = bck_split!(p, idx, args, 2)
-    t = widenconst_split(p.ir.stmts.type[idx])
-    if isa(t, DataType) && isconcretetype(t) && !ismutabletype(t)
-        if p.vref[p.nargs + idx]
-            bck_emit!(p, OP_COPY, 0x00, idx, p.nargs + idx, refs)
-        elseif !isempty(refs) # these are unboxed here
-            bck_emit!(p, OP_USE, 0x00, idx, 0, refs)
-        end
-    else
-        bck_alloc!(p, idx, refs, false)
-    end
-    nothing
-end
-
-# Codegen evaluates `getfield` of an inline field lazily if the field cannot change: the "value" is then
-# a pointer into the parent, which is read when the value is used (see `emit_getfield_knownidx`).
-# Such a value keeps the loans of the parent even if its type can hold no reference.
-function bck_getfield_is_eager(p::BProgram, args::Vector{Any})
-    t = argextype_widened(args[2], p.ir)
-    (isa(t, DataType) && isconcretetype(t) && ismutabletype(t)) || return false
-    f = argextype(args[3], p.ir)
-    f isa Const || return false
-    fv = f.val
-    if fv isa Symbol
-        i = fieldindex(t, fv, false)
-    elseif fv isa Int
-        i = fv
-    else
-        return false
-    end
-    1 <= i <= datatype_fieldcount(t) || return false
-    return !isconst(t, i)
-end
-
-function bck_store!(p::BProgram, idx::Int, flag::UInt8, @nospecialize(w), @nospecialize(x))
-    wv = bck_var(p, w); xv = bck_var(p, x)
-    if xv == 0 || !p.vref[xv]
-        vs = Int[]
-        (wv == 0 || wv == p.extv) || push!(vs, wv)
-        xv == 0 || push!(vs, xv)
-        isempty(vs) || bck_emit!(p, OP_USE, 0x00, idx, 0, vs)
-    else
-        bck_emit!(p, OP_STORE, flag, idx, 0, Int[wv == 0 ? p.extv : wv, xv])
-    end
-    nothing
-end
-
-function bck_loadlike!(p::BProgram, idx::Int, flag::UInt8, @nospecialize(w), eager::Bool)
-    dst = p.nargs + idx
-    wv = bck_var(p, w)
-    if p.vref[dst] || !eager
-        if wv == 0 || wv == p.extv
-            bck_external!(p, idx, dst)
-        else
-            bck_emit!(p, OP_LOAD, flag, idx, dst, Int[wv])
-        end
-    elseif !(wv == 0 || wv == p.extv)
-        bck_emit!(p, OP_USE, 0x00, idx, 0, Int[wv])
-    end
-    nothing
-end
-
-function bck_intrinsic!(p::BProgram, idx::Int, @nospecialize(f), args::Vector{Any})
-    dst = p.nargs + idx
-    if f === Intrinsics.pointerref
-        bck_use!(p, idx, args, 3)
-        v = bck_var(p, args[2])
-        if !p.vref[dst]
-            v == 0 || bck_emit!(p, OP_USE, 0x00, idx, 0, Int[v])
-        elseif v == 0
-            bck_external!(p, idx, dst)
-        else
-            push!(p.ops, BOp(OP_CALL, R_EXT, idx, dst, Int[v], UInt8[S_RET], NO_EDGES))
-        end
-    elseif f === Intrinsics.pointerset
-        # Unlike `memoryrefset!`, we do not know where this goes. The stored reference escapes, and whatever
-        # the pointer is derived from now contains something that is not private.
-        x = bck_split!(p, idx, args, 3, 3)
-        isempty(x) || bck_emit!(p, OP_ESCAPE, 0x00, idx, 0, x)
-        bck_use!(p, idx, args, 2)
-        v = bck_var(p, args[2])
-        (isempty(x) || v == 0) ||
-            push!(p.ops, BOp(OP_CALL, 0x00, idx, 0, Int[v], UInt8[S_EXT | S_TAINT | S_MUT], NO_EDGES))
-        v == 0 || bck_emit!(p, OP_COPY, 0x00, idx, dst, Int[v])
-    elseif f === Intrinsics.llvmcall || f === Intrinsics.cglobal || f === Intrinsics.atomic_pointerref ||
-           f === Intrinsics.atomic_pointerset || f === Intrinsics.atomic_pointerswap ||
-           f === Intrinsics.atomic_pointermodify || f === Intrinsics.atomic_pointerreplace
-        bck_escape_all!(p, idx, args, 2)
-    else
-        # All others compute on bits. The bits may be an address, so keep its loans.
-        vs = Int[]
-        known = false
-        for i = 2:length(args)
-            v = bck_var(p, args[i])
-            v == 0 || (known |= argextype_widened(args[i], p.ir) <: Ptr)
-            (v == 0 || v == p.extv) || push!(vs, v)
-        end
-        # A pointer made of an integer can point to anything
-        p.vref[dst] && (!known || isempty(vs)) && push!(vs, p.extv)
-        if !isempty(vs)
-            if widenconst_split(p.ir.stmts.type[idx]) === Bool
-                bck_emit!(p, OP_USE, 0x00, idx, 0, vs)
-            else
-                bck_emit!(p, OP_COPY, 0x00, idx, dst, vs)
-            end
-        end
-    end
-    nothing
-end
-
-function bck_builtin!(p::BProgram, idx::Int, @nospecialize(f), args::Vector{Any})
-    n = length(args)
-    dst = p.nargs + idx
-    if f === getfield && 3 <= n <= 5
-        bck_use!(p, idx, args, 3)
-        bck_loadlike!(p, idx, 0x01, args[2], bck_getfield_is_eager(p, args))
-    elseif f === memoryrefget && n == 4
-        bck_loadlike!(p, idx, 0x00, args[2], true)
-    elseif f === const_memoryrefget && n == 4
-        bck_loadlike!(p, idx, 0x00, args[2], false)
-    elseif f === unsafe_memoryrefload && n >= 3 && !p.vref[dst]
-        bck_use!(p, idx, args, 2)
-    elseif f === unsafe_memoryrefstore! && n >= 4 && (v = bck_var(p, args[3]); v == 0 || !p.vref[v])
-        bck_use!(p, idx, args, 2)
-        bck_external!(p, idx, dst)
-    elseif f === setfield! && 4 <= n <= 5
-        bck_store!(p, idx, 0x01, args[2], args[4])
-        v = bck_var(p, args[4])
-        v == 0 || bck_emit!(p, OP_COPY, 0x00, idx, dst, Int[v])
-    elseif f === memoryrefset! && n == 5
-        bck_store!(p, idx, 0x00, args[2], args[3])
-        vs = Int[]
-        for i = 2:3
-            v = bck_var(p, args[i])
-            v == 0 || push!(vs, v)
-        end
-        p.vref[dst] && bck_emit!(p, OP_COPY, 0x00, idx, dst, vs)
-    elseif f === swapfield! && 4 <= n <= 5
-        bck_loadlike!(p, idx, 0x00, args[2], true)
-        bck_store!(p, idx, 0x00, args[2], args[4])
-    elseif f === Core.memoryrefswap! && n == 5
-        bck_loadlike!(p, idx, 0x00, args[2], true)
-        bck_store!(p, idx, 0x00, args[2], args[3])
-    elseif f === replacefield! && 5 <= n <= 7
-        bck_use!(p, idx, args, 4, 4)
-        bck_loadlike!(p, idx, 0x00, args[2], true)
-        bck_store!(p, idx, 0x00, args[2], args[5])
-    elseif f === Core.memoryrefreplace! && n == 7
-        bck_use!(p, idx, args, 3, 3)
-        bck_loadlike!(p, idx, 0x00, args[2], true)
-        bck_store!(p, idx, 0x00, args[2], args[4])
-    elseif f === setfieldonce! && 4 <= n <= 6
-        bck_store!(p, idx, 0x00, args[2], args[4])
-    elseif f === Core.memoryrefsetonce! && n == 6
-        bck_store!(p, idx, 0x00, args[2], args[3])
-    elseif f === tuple || f === svec
-        refs = bck_split!(p, idx, args, 2)
-        isempty(refs) || bck_emit!(p, p.vref[dst] ? OP_COPY : OP_USE, 0x00, idx, p.vref[dst] ? dst : 0, refs)
-    elseif f === Core._svec_ref && n == 3
-        bck_use!(p, idx, args, 3)
-        bck_loadlike!(p, idx, 0x00, args[2], true)
-    elseif f === memoryrefnew && n >= 2
-        bck_use!(p, idx, args, 3)
-        v = bck_var(p, args[2])
-        bck_emit!(p, OP_COPY, 0x00, idx, dst, Int[v == 0 ? p.extv : v])
-    elseif (f === typeassert && n == 3) || (f === compilerbarrier && n == 3) || (f === Core.ifelse && n == 4)
-        i1 = f === typeassert ? 2 : 3
-        i2 = f === typeassert ? 2 : n
-        f === Core.ifelse && bck_use!(p, idx, args, 2, 2)
-        f === typeassert && bck_use!(p, idx, args, 3)
-        vs = Int[]
-        for i = i1:i2
-            v = bck_var(p, args[i])
-            v == 0 || push!(vs, v)
-        end
-        isempty(vs) || bck_emit!(p, OP_COPY, 0x00, idx, dst, vs)
-    elseif f === Core.memorynew && n == 3
-        bck_use!(p, idx, args, 2, 2) # the type
-        bck_use!(p, idx, args, 3)
-        bck_alloc!(p, idx, Int[], true)
-    elseif f === (===) || f === isa || f === typeof || f === Core.sizeof || f === nfields ||
-           f === isdefined || f === donotdelete || f === memoryref_isassigned || f === memoryrefoffset ||
-           f === memoryrefunset! || f === Core._svec_len || f === (<:) || f === fieldtype
-        bck_use!(p, idx, args, 2)
-        bck_external!(p, idx, dst)
-    else
-        bck_escape_all!(p, idx, args, 2)
-    end
-    nothing
-end
-
-# The functions of the user-facing API, by identity.
-function bck_marker(@nospecialize(f))
-    isdefined(Base, :BorrowCheckError) || return nothing
-    f === Base.move && return :move
-    f === Base.drop! && return :drop!
-    f === Base.borrow && return :borrow
-    f === Base.borrow_mut && return :borrow_mut
-    return nothing
-end
-
-function bck_call_marker!(p::BProgram, idx::Int, kind::Symbol, @nospecialize(x))
-    v = bck_var(p, x)
-    dst = p.nargs + idx
-    if v != 0
-        kind === :drop! ? bck_emit!(p, OP_USE, 0x00, idx, 0, Int[v]) :
-                          bck_emit!(p, OP_COPY, 0x00, idx, dst, Int[v])
-        push!(p.markers, BMarker(kind, idx, v, kind === :drop! ? 0 : dst))
-    end
-    nothing
-end
-
-# A call with a known summary; `args[first]` is argument 1 of the callee.
-function bck_summary_call!(p::BProgram, idx::Int, s::BorrowSummary, args::Vector{Any}, first::Int)
-    dst = p.nargs + idx
-    vs = Int[]; fl = UInt8[]; esc = Int[]; uses = Int[]
-    for i = first:length(args)
-        v = bck_var(p, args[i])
-        v == 0 && continue
-        if !p.vref[v]
-            push!(uses, v)
-            continue
-        end
-        a = bck_summary_arg(s, i - first + 1)
-        if a & S_ESC != 0x00
-            push!(esc, v)
-            a & S_MOVE != 0x00 && push!(p.markers, BMarker(:move, idx, v, 0))
-        end
-        push!(vs, v); push!(fl, a & (S_RET | S_EXT | S_TAINT | S_MUT))
-    end
-    isempty(uses) || bck_emit!(p, OP_USE, 0x00, idx, 0, uses)
-    isempty(esc) || bck_emit!(p, OP_ESCAPE, 0x00, idx, 0, esc)
-    res = s.res
-    d = p.vref[dst] ? dst : 0
-    if d == 0
-        res = 0x00
-    elseif res & R_FRESH != 0x00
-        rt = p.ir.stmts.type[idx]
-        t = widenconst_split(rt)
-        if bck_droppable(t) && !(rt isa Const)
-            bck_newsite!(p, dst, t, true, bck_may_reach_buf(t))
-        else
-            res = R_EXT
-        end
-    end
-    push!(p.ops, BOp(OP_CALL, res, idx, d, vs, fl, NO_EDGES))
-    nothing
-end
-
-function bck_foreigncall!(p::BProgram, idx::Int, args::Vector{Any})
-    dst = p.nargs + idx
-    length(args) >= 5 && args[3] isa SimpleVector || return bck_escape_all!(p, idx, args, 1)
-    at = args[3]::SimpleVector
-    n = length(at)
-    length(args) >= 5 + n || return bck_escape_all!(p, idx, args, 1)
-    target = args[1]
-    name = nothing
-    if isexpr(target, :tuple)
-        bck_use!(p, idx, target.args, 1)
-        if length(target.args) == 1 # a library could define anything
-            name = target.args[1]
-            name isa QuoteNode && (name = name.value)
-        end
-    elseif isa(target, SSAValue) || isa(target, Argument)
-        bck_use!(p, idx, Any[target], 1)
-    end
-    sig = name isa Symbol ? foreign_sig(name) : nothing
-    if sig !== nothing && n > length(sig.args) && !isempty(sig.args)
-        sig = nothing # not the function that was audited
-    end
-    vs = Int[]; fl = UInt8[]; esc = Int[]; uses = Int[]
-    for i = 1:n
-        v = bck_var(p, args[5+i])
-        v == 0 && continue
-        if !p.vref[v]
-            v == p.extv || push!(uses, v)
-            continue
-        end
-        if sig !== nothing
-            a = sig.args[i]
-        else
-            if bck_foreign_bits(p, at[i], args[5+i]) && !bck_points_to_refs(p, args[5+i], 0)
-                a = S_RET | S_EXT | S_TAINT | S_MUT
-            else
-                a = S_ESC | S_RET
-                push!(esc, v)
-            end
-        end
-        push!(vs, v); push!(fl, a & ~S_ESC)
-    end
-    # everything else is kept alive for the duration of the call
-    for i = (6+n):length(args)
-        v = bck_var(p, args[i])
-        (v == 0 || v == p.extv) || push!(uses, v)
-    end
-    isempty(uses) || bck_emit!(p, OP_USE, 0x00, idx, 0, uses)
-    isempty(esc) || bck_emit!(p, OP_ESCAPE, 0x00, idx, 0, esc)
-    if sig !== nothing && sig.flow[1] != 0
-        s = bck_var(p, args[5+sig.flow[1]]); d = bck_var(p, args[5+sig.flow[2]])
-        s == 0 && (s = p.extv); d == 0 && (d = p.extv)
-        if !bck_points_to_bits(p, args[5+sig.flow[1]], 0) && !bck_points_to_bits(p, args[5+sig.flow[2]], 0)
-            t = bck_tmp!(p, true)
-            bck_emit!(p, OP_LOAD, 0x00, idx, t, Int[s])
-            bck_emit!(p, OP_STORE, 0x02, idx, 0, Int[d, t])
-        end
-    end
-    if sig !== nothing && sig.res & R_FRESH != 0x00
-        t = widenconst_split(p.ir.stmts.type[idx])
-        isempty(vs) || bck_emit!(p, OP_USE, 0x00, idx, 0, vs)
-        bck_alloc!(p, idx, Int[], is_genericmemory_type(t))
-    else
-        res = sig === nothing ? R_EXT : sig.res
-        d = p.vref[dst] ? dst : 0
-        (d == 0 && isempty(vs)) ||
-            push!(p.ops, BOp(OP_CALL, d == 0 ? 0x00 : res, idx, d, vs, fl, NO_EDGES))
-    end
-    nothing
-end
-
-# Is argument `x` of a `foreigncall` passed as bits, rather than as an object, for the declared type `ti`?
-# (For `Ref{T}`, the operand is a pointer already.)
-function bck_foreign_bits(p::BProgram, @nospecialize(ti), @nospecialize(x))
-    argextype_widened(x, p.ir) <: Ptr && return true
-    return isa(ti, DataType) && isconcretetype(ti) && !ismutabletype(ti) && datatype_pointerfree(ti)
-end
-
-# May the raw pointer `x` lead to references that a collector would trace? If its origin is out of sight,
-# then this trusts the element type of the pointer.
-function bck_points_to_refs(p::BProgram, @nospecialize(x), depth::Int)
-    t = argextype_widened(x, p.ir)
-    if is_genericmemory_type(t) || is_genericmemoryref_type(t)
-        return !(isconcretetype(t) && bck_is_bits(t.parameters[2]))
-    elseif t === String
-        return false
-    elseif !(t <: Ptr)
-        # an integer, or a struct such as `Cstring`
-        return !(isa(t, DataType) && isprimitivetype(t))
-    end
-    if isa(x, SSAValue) && depth < 20
-        stmt = p.ir.stmts.stmt[x.id]
-        if isa(stmt, PiNode)
-            return bck_points_to_refs(p, stmt.val, depth + 1)
-        elseif isa(stmt, SSAValue)
-            return bck_points_to_refs(p, stmt, depth + 1)
-        elseif isexpr(stmt, :foreigncall)
-            name = stmt.args[1]
-            isexpr(name, :tuple, 1) && (name = name.args[1])
-            name isa QuoteNode && (name = name.value)
-            name === :jl_string_ptr && return false
-            if name === :jl_value_ptr && length(stmt.args) >= 6
-                w = argextype_widened(stmt.args[6], p.ir)
-                # the types of Core can have contents that are not fields
-                return !(w === String || bck_is_bits(w) && w.name.module !== Core)
-            end
-        elseif isexpr(stmt, :call) && length(stmt.args) >= 3
-            f = singleton_type(argextype(stmt.args[1], p.ir))
-            if f === Intrinsics.bitcast
-                y = stmt.args[3]
-                if argextype_widened(y, p.ir) <: Ptr
-                    return bck_points_to_refs(p, y, depth + 1)
-                end
-            elseif f === Intrinsics.add_ptr || f === Intrinsics.sub_ptr
-                return bck_points_to_refs(p, stmt.args[2], depth + 1)
-            elseif f === getfield
-                w = argextype_widened(stmt.args[2], p.ir)
-                if is_genericmemory_type(w) || is_genericmemoryref_type(w)
-                    return bck_points_to_refs(p, stmt.args[2], depth + 1)
-                end
-            end
-        end
-    end
-    isa(t, DataType) && isconcretetype(t) || return true
-    e = t.parameters[1]
-    return e === Nothing || !bck_is_bits(e)
-end
-
-# Is there nothing in an object or element of type `t` that a collector would trace?
-bck_is_bits(@nospecialize(t)) = isa(t, Union) ? bck_is_bits(t.a) && bck_is_bits(t.b) :
-    isa(t, DataType) && isconcretetype(t) && datatype_pointerfree(t)
-
-# Is `x` surely a buffer, or a raw pointer into one, that has no room for references? The collector never
-# looked for references there either.
-function bck_points_to_bits(p::BProgram, @nospecialize(x), depth::Int)
-    t = argextype_widened(x, p.ir)
-    if is_genericmemory_type(t) || is_genericmemoryref_type(t)
-        return isconcretetype(t) && !bck_holds_ref(t.parameters[2])
-    end
-    t === String && return true
-    (isa(x, SSAValue) && t <: Ptr && depth < 20) || return false
-    stmt = p.ir.stmts.stmt[x.id]
-    if isa(stmt, PiNode)
-        return bck_points_to_bits(p, stmt.val, depth + 1)
-    elseif isa(stmt, SSAValue)
-        return bck_points_to_bits(p, stmt, depth + 1)
-    elseif isexpr(stmt, :foreigncall)
-        name = stmt.args[1]
-        isexpr(name, :tuple, 1) || return false
-        name = name.args[1]
-        name isa QuoteNode && (name = name.value)
-        return name === :jl_string_ptr
-    elseif isexpr(stmt, :call) && length(stmt.args) >= 3
-        f = singleton_type(argextype(stmt.args[1], p.ir))
-        if f === Intrinsics.bitcast
-            return bck_points_to_bits(p, stmt.args[3], depth + 1)
-        elseif f === Intrinsics.add_ptr || f === Intrinsics.sub_ptr
-            return bck_points_to_bits(p, stmt.args[2], depth + 1)
-        elseif f === getfield
-            w = argextype_widened(stmt.args[2], p.ir)
-            return (is_genericmemory_type(w) || is_genericmemoryref_type(w)) && isconcretetype(w) &&
-                !bck_holds_ref(w.parameters[2])
-        end
-    end
-    return false
-end
-
-is_own_drop(@nospecialize stmt) = isexpr(stmt, :foreigncall) && length(stmt.args) >= 1 &&
-    isexpr(stmt.args[1], :tuple) && length(stmt.args[1].args) == 1 &&
-    (let name = stmt.args[1].args[1]
-        name isa QuoteNode && (name = name.value)
-        name === :jl_own_drop || name === :jl_own_drop_deep
-    end)
-
-# Remove the drops that came with inlined bodies. The analysis of the caller places its own.
-function strip_own_drops!(ir::IRCode)
-    for i = 1:length(ir.stmts)
-        stmt = ir.stmts.stmt[i]
-        if stmt isa Expr && stmt.head === :foreigncall && is_own_drop(stmt)
-            ir.stmts.stmt[i] = nothing
-            ir.stmts.type[i] = Nothing
-            ir.stmts.flag[i] = IR_FLAGS_REMOVABLE | IR_FLAG_CONSISTENT | IR_FLAG_NOUB | IR_FLAG_NORTCALL
-        end
-    end
-    return ir
-end
-
-"""
-    bck_extract(ir::IRCode, nargs::Int, lookup) -> BProgram or nothing
-
-Translate `ir` into abstract operations. `lookup(::CodeInstance)` returns the `BorrowSummary` of a
-callee or `nothing`. Returns `nothing` for code that is not supported: exception handlers.
-"""
-function bck_extract(ir::IRCode, nargs::Int, @nospecialize(lookup))
-    isempty(ir.new_nodes) || return nothing
-    nstmts = length(ir.stmts)
-    nvars = nargs + nstmts + 1
-    vref = Vector{Bool}(undef, nvars)
-    vbuf = Vector{Bool}(undef, nvars)
-    for i = 1:nvars
-        if i == nvars
-            vref[i] = vbuf[i] = true
-            break
-        end
-        t = widenconst_split(i <= nargs ? ir.argtypes[i] : ir.stmts.type[i - nargs])
-        vref[i] = r = bck_holds_ref(t) && !issingletontype(t)
-        vbuf[i] = r && bck_holds_buf(t)
-    end
-    siteof = Vector{Int}(undef, nvars)
-    fill!(siteof, 0)
-    p = BProgram(ir, nargs, nstmts, nvars, nvars, BOp[], UnitRange{Int}[], vref, vbuf,
-                 Int[], siteof, Bool[], Bool[], Bool[], Bool[], BMarker[])
-    for bb = 1:length(ir.cfg.blocks)
-        start = length(p.ops) + 1
-        for idx in ir.cfg.blocks[bb].stmts
-            first = length(p.ops) + 1
-            bck_stmt!(p, idx, ir.stmts.stmt[idx], lookup) || return nothing
-            bck_cover!(p, idx, first)
-        end
-        push!(p.blocks, start:length(p.ops))
-    end
-    return p
-end
-
-# A safety net for the translation: an operand that no operation mentions would not be kept alive.
-function bck_cover!(p::BProgram, idx::Int, first::Int)
-    stmt = p.ir.stmts.stmt[idx]
-    for ur in userefs(stmt)
-        x = ur[]
-        (isa(x, SSAValue) || isa(x, Argument)) || continue
-        v = isa(x, SSAValue) ? p.nargs + x.id : x.n
-        found = false
-        for j = first:length(p.ops)
-            found |= v in p.ops[j].args
-        end
-        found && continue
-        if !p.vref[v] # bits, but they may be an address
-            bck_emit!(p, OP_USE, 0x00, idx, 0, Int[v])
-            continue
-        end
-        if BORROWCK_DEBUG[]
-            Core.println("forgotten: ", stmt, " operand ", x)
-            error("borrowck: an operand was forgotten")
-        end
-        bck_emit!(p, isa(stmt, PhiNode) ? OP_USE : OP_ESCAPE, 0x00, idx, 0, Int[v])
-    end
-    nothing
-end
-
-function bck_stmt!(p::BProgram, idx::Int, @nospecialize(stmt), @nospecialize(lookup))
-    ir = p.ir
-    dst = p.nargs + idx
-    if isa(stmt, Expr)
-        head = stmt.head
-        args = stmt.args
-        if head === :call
-            f = singleton_type(argextype(args[1], ir))
-            if isa(f, IntrinsicFunction)
-                bck_intrinsic!(p, idx, f, args)
-            elseif isa(f, Builtin)
-                bck_builtin!(p, idx, f, args)
-            else
-                if length(args) == 2 && f !== nothing && (m = bck_marker(f)) !== nothing
-                    bck_call_marker!(p, idx, m, args[2])
-                else
-                    bck_escape_all!(p, idx, args, 1)
-                end
-            end
-        elseif head === :invoke
-            if length(args) == 3 && (m = bck_marker(singleton_type(argextype(args[2], ir)))) !== nothing
-                bck_call_marker!(p, idx, m, args[3])
-                return true
-            end
-            ci = args[1]
-            s = ci isa CodeInstance ? lookup(ci) : nothing
-            if s isa BorrowSummary
-                bck_summary_call!(p, idx, s, args, 2)
-            else
-                bck_escape_all!(p, idx, args, 2)
-            end
-        elseif head === :new
-            bck_new!(p, idx, args)
-        elseif head === :splatnew
-            bck_new!(p, idx, args)
-        elseif head === :foreigncall
-            bck_foreigncall!(p, idx, args)
-        elseif head === :gc_preserve_begin
-            vs = Int[]
-            for x in args
-                v = bck_var(p, x)
-                (v == 0 || v == p.extv) || push!(vs, v)
-            end
-            isempty(vs) || bck_emit!(p, OP_COPY, 0x00, idx, dst, vs)
-        elseif head === :gc_preserve_end || head === :throw_undef_if_not
-            bck_use!(p, idx, args, 1)
-        elseif head === :enter || head === :leave || head === :pop_exception || head === :the_exception
-            return false
-        elseif head === :boundscheck || head === :meta || head === :loopinfo || head === :inbounds ||
-               head === :isdefined || head === :code_coverage_effect || head === :aliasscope ||
-               head === :popaliasscope || head === :latestworld
-        elseif head === :static_parameter || head === :copyast
-            bck_external!(p, idx, dst)
-        else
-            bck_escape_all!(p, idx, args, 1)
-        end
-    elseif isa(stmt, PhiNode)
-        vs = Int[]; es = Int[]
-        for k = 1:length(stmt.edges)
-            isassigned(stmt.values, k) || continue
-            v = bck_var(p, stmt.values[k])
-            v == 0 && continue
-            push!(vs, v); push!(es, Int(stmt.edges[k]))
-        end
-        push!(p.ops, BOp(OP_PHI, 0x00, idx, dst, vs, NO_FLAGS, es))
-    elseif isa(stmt, PiNode)
-        v = bck_var(p, stmt.val)
-        v == 0 || bck_emit!(p, OP_COPY, 0x00, idx, dst, Int[v])
-    elseif isa(stmt, ReturnNode)
-        if isdefined(stmt, :val)
-            v = bck_var(p, stmt.val)
-            bck_emit!(p, OP_RET, 0x00, idx, 0, v == 0 ? NO_VARS : Int[v])
-        end
-    elseif isa(stmt, GotoIfNot)
-        v = bck_var(p, stmt.cond)
-        v == 0 || bck_emit!(p, OP_USE, 0x00, idx, 0, Int[v])
-    elseif isa(stmt, GotoNode) || stmt === nothing
-    elseif isa(stmt, EnterNode) || isa(stmt, PhiCNode) || isa(stmt, UpsilonNode)
-        return false
-    else # a value: SSAValue, Argument, GlobalRef, constants
-        v = bck_var(p, stmt)
-        if v != 0
-            bck_emit!(p, OP_COPY, 0x00, idx, dst, Int[v])
-        elseif p.vref[dst]
-            bck_external!(p, idx, dst)
-        end
-    end
-    return true
-end
-
-##########
-# solver #
-##########
-
-mutable struct BState
-    const p::BProgram
-    const L::BitRows   # var -> loans, closed under C
-    const C::BitRows   # loan -> loans of everything stored in it, transitively closed
-    const D::BitRows   # var -> what it may directly be
-    const Cd::BitRows  # loan -> what may directly be stored in it
-    const B::BitRows   # loan -> buffers it may directly reference in a memory-typed field
-    const Ein::BitRows # block -> escaped at entry
-    const Eout::BitRows
-    const X::BitRows   # one row: EXT and all argument loans, i.e. not created by this frame
-    const self::Vector{Int} # op -> loan of the argument whose own parts are stored back, or 0
-    const selfok::Vector{Bool} # op -> and buffers only move within the object that held them
-    const reach::Vector{Bool}  # block -> reachable
-    const returns::Vector{Bool} # block -> a normal return is reachable from it
-end
-
-const BCK_MAX_WORDS = 1 << 21 # give up on (absurdly) large problems rather than exhaust memory
-
-function BState(p::BProgram)
-    u = universe(p)
-    nb = length(p.blocks)
-    w = (u + 63) >> 6
-    (p.nvars * 2 + u * 3 + nb * 2) * w > BCK_MAX_WORDS && return nothing
-    X = BitRows(1, u)
-    for b = 1:(1 + p.nargs)
-        bset!(X, 1, b)
-    end
-    reach, returns = bck_reachability(p)
-    st = BState(p, BitRows(p.nvars, u), BitRows(u, u), BitRows(p.nvars, u), BitRows(u, u), BitRows(u, u),
-                BitRows(nb, u), BitRows(nb, u), X, fill!(Vector{Int}(undef, length(p.ops)), 0),
-                fill!(Vector{Bool}(undef, length(p.ops)), false), reach, returns)
-    for i = 1:p.nargs
-        if p.vref[i]
-            bset!(st.L, i, 1 + i)
-            bset!(st.D, i, 1 + i)
-            bset!(st.Cd, 1 + i, 1 + i)
-        end
-    end
-    bset!(st.L, p.extv, EXT); bset!(st.D, p.extv, EXT); bset!(st.Cd, EXT, EXT)
-    return st
-end
-
-function bck_reachability(p::BProgram)
-    blocks = p.ir.cfg.blocks
-    nb = length(blocks)
-    reach = fill!(Vector{Bool}(undef, nb), false)
-    returns = fill!(Vector{Bool}(undef, nb), false)
-    work = Int[1]
-    reach[1] = true
-    while !isempty(work)
-        b = pop!(work)
-        for s in blocks[b].succs
-            if s != 0 && !reach[s]
-                reach[s] = true
-                push!(work, s)
-            end
-        end
-    end
-    for b = 1:nb
-        r = p.blocks[b]
-        if reach[b] && !isempty(r) && p.ops[last(r)].kind === OP_RET
-            returns[b] = true
-            push!(work, b)
-        end
-    end
-    while !isempty(work)
-        b = pop!(work)
-        for s in blocks[b].preds
-            if s != 0 && reach[s] && !returns[s]
-                returns[s] = true
-                push!(work, s)
-            end
-        end
-    end
-    return reach, returns
-end
-
-function bck_close!(r::BitRows, i::Int, C::BitRows)
-    ch = false
-    b = bnext(r, i, 1)
-    while b != 0
-        ch |= bor!(r, i, C, b)
-        b = bnext(r, i, b + 1)
-    end
-    return ch
-end
-
-# flow-insensitive loans and contents
-function bck_loans!(st::BState)
-    (; p, L, C) = st
-    u = universe(p)
-    while true
-        ch = false
-        for op in p.ops
-            k = op.kind
-            if k === OP_ALLOC
-                s = p.siteof[op.dst]
-                if !btest(L, op.dst, s)
-                    bset!(L, op.dst, s)
-                    ch = true
-                end
-                for x in op.args
-                    ch |= bor!(C, s, L, x)
-                end
-                ch |= bor!(L, op.dst, C, s)
-            elseif k === OP_COPY || k === OP_LOAD || k === OP_PHI
-                for x in op.args
-                    ch |= bor!(L, op.dst, L, x)
-                end
-            elseif k === OP_STORE
-                w = op.args[1]
-                b = bnext(L, w, 1)
-                while b != 0
-                    ch |= bor!(C, b, L, op.args[2])
-                    b = bnext(L, w, b + 1)
-                end
-            elseif k === OP_CALL
-                d = op.dst
-                if d != 0
-                    if op.flag & R_FRESH != 0x00
-                        s = p.siteof[d]
-                        if !btest(L, d, s)
-                            bset!(L, d, s)
-                            ch = true
-                        end
-                        for i = 1:length(op.args)
-                            op.aflags[i] & S_RET != 0x00 && (ch |= bor!(C, s, L, op.args[i]))
-                        end
-                        if op.flag & R_EXT != 0x00 && !btest(C, s, EXT)
-                            bset!(C, s, EXT)
-                            ch = true
-                        end
-                        ch |= bor!(L, d, C, s)
-                    else
-                        for i = 1:length(op.args)
-                            op.aflags[i] & S_RET != 0x00 && (ch |= bor!(L, d, L, op.args[i]))
-                        end
-                        if op.flag & R_EXT != 0x00 && !btest(L, d, EXT)
-                            bset!(L, d, EXT)
-                            ch = true
-                        end
-                    end
-                end
-                for i = 1:length(op.args)
-                    if op.aflags[i] & S_EXT != 0x00
-                        b = bnext(L, op.args[i], 1)
-                        while b != 0
-                            if !btest(C, b, EXT)
-                                bset!(C, b, EXT)
-                                ch = true
-                            end
-                            b = bnext(L, op.args[i], b + 1)
-                        end
-                    end
-                end
-            end
-        end
-        ch || return nothing
-        cch = true
-        while cch
-            cch = false
-            for b = 1:u
-                cch |= bck_close!(C, b, C)
-            end
-        end
-        for v = 1:p.nvars
-            bck_close!(L, v, C)
-        end
-    end
-end
-
-# Self-stores. In `a.x = y` with `a` an argument itself (not something loaded from it), everything
-# that can be reached from `a` is reachable from the stored-to object, so storing a part of `a` there is
-# not a new alias as far as any caller is concerned. Likewise for moving elements within one buffer.
-# `origin[v]` is the variable of the load that `v`'s buffer was directly read from, if it is that buffer
-# or a fresh one.
-function bck_rootarg(p::BProgram, v::Int)
-    while v > p.nargs
-        v - p.nargs > p.nstmts && return 0
-        stmt = p.ir.stmts.stmt[v - p.nargs]
-        stmt isa PiNode && (stmt = stmt.val)
-        if stmt isa SSAValue
-            v = p.nargs + stmt.id
-        elseif stmt isa Argument
-            v = stmt.n
-        else
-            return 0
-        end
-    end
-    return v
-end
-
-function bck_selfstores!(st::BState)
-    (; p, L, X) = st
-    origin = fill!(Vector{Int}(undef, p.nvars), 0)
-    originarg = fill!(Vector{Int}(undef, p.nvars), 0)
-    vartype(v) = v <= p.nargs ? widenconst_split(p.ir.argtypes[v]) :
-                 v - p.nargs <= p.nstmts ? widenconst_split(p.ir.stmts.type[v - p.nargs]) : Any
-    for j = 1:length(p.ops)
-        op = p.ops[j]
-        k = op.kind
-        if k === OP_LOAD && op.flag === 0x01 && p.vbuf[op.dst]
-            w = op.args[1]
-            a = bck_rootarg(p, w)
-            t = vartype(op.dst)
-            if a != 0 && ismutabletype(vartype(a)) && (is_genericmemory_type(t) || is_genericmemoryref_type(t))
-                origin[op.dst] = op.dst
-                originarg[op.dst] = a
-            elseif origin[w] != 0 && is_genericmemoryref_type(vartype(w))
-                origin[op.dst] = origin[w]
-            end
-        elseif k === OP_COPY || k === OP_PHI
-            o = 0
-            for x in op.args
-                p.vref[x] || continue # bits, such as an index
-                bmeets(L, x, X, 1) || continue # fresh
-                if origin[x] == 0 || (o != 0 && o != origin[x])
-                    o = 0
-                    break
-                end
-                o = origin[x]
-            end
-            origin[op.dst] = o
-        elseif k === OP_STORE
-            w, x = op.args[1], op.args[2]
-            btest(L, x, EXT) && continue
-            if op.flag === 0x01
-                a = bck_rootarg(p, w)
-                (a != 0 && isconcretetype(vartype(a)) && ismutabletype(vartype(a))) || continue
-                bck_only_arg(p, L, x, 1 + a) || continue
-                st.self[j] = 1 + a
-                o = origin[x]
-                st.selfok[j] = !p.vbuf[x] || !btest(L, x, 1 + a) || (o != 0 && originarg[o] == a)
-            elseif op.flag === 0x02
-                s = p.ops[j-1].args[1] # the load of the contents
-                (origin[w] != 0 && origin[w] == origin[s]) || continue
-                for a = 2:(1 + p.nargs)
-                    if btest(L, x, a) && bck_only_arg(p, L, x, a)
-                        st.self[j] = a
-                        st.selfok[j] = true
-                    end
-                end
-            end
-        end
-    end
-    nothing
-end
-
-function bck_only_arg(p::BProgram, L::BitRows, x::Int, a::Int)
-    btest(L, x, EXT) && return false
-    for b = 2:(1 + p.nargs)
-        b == a || !btest(L, x, b) || return false
-    end
-    return true
-end
-
-# Escaped sets, forward. An escape is never undone, not even by executing the allocation again.
-function bck_escape_op!(st::BState, E::BitRows, j::Int)
-    (; p, L, X) = st
-    op = p.ops[j]
-    if op.kind === OP_ESCAPE
-        for x in op.args
-            bor!(E, 1, L, x)
-        end
-    elseif op.kind === OP_STORE
-        w, x = op.args[1], op.args[2]
-        if bmeets(L, w, E, 1) || bmeets(L, w, X, 1) || bisempty(L, w)
-            a = st.self[j]
-            if a != 0
-                had = btest(E, 1, a)
-                bor!(E, 1, L, x)
-                had || bclr!(E, 1, a)
-            else
-                bor!(E, 1, L, x)
-            end
-        end
-    end
-    nothing
-end
-
-function bck_escapes!(st::BState)
-    (; p, Ein, Eout) = st
-    blocks = p.ir.cfg.blocks
-    nb = length(blocks)
-    E = BitRows(1, universe(p))
-    ch = true
-    while ch
-        ch = false
-        for b = 1:nb
-            st.reach[b] || continue
-            bset!(Ein, b, EXT)
-            for pred in blocks[b].preds
-                pred == 0 || !st.reach[pred] || bor!(Ein, b, Eout, pred)
-            end
-            bcopy!(E, 1, Ein, b)
-            for j in p.blocks[b]
-                bck_escape_op!(st, E, j)
-            end
-            ch |= bor!(Eout, b, E, 1)
-        end
-    end
-    nothing
-end
-
-# Direct points-to sets, and from them the buffers of each object. `L` alone cannot tell the buffer
-# of a `Vector{String}` from the strings in it.
-function bck_buffers!(st::BState)
-    (; p, L, D, Cd, B) = st
-    u = universe(p)
-    # an escaped object may have been given any other contents meanwhile
-    E = BitRows(1, u)
-    for b = 1:length(p.blocks)
-        st.reach[b] && bor!(E, 1, st.Eout, b)
-    end
-    for s = firstsite(p):u
-        if btest(E, 1, s)
-            bset!(Cd, s, EXT)
-            bset!(B, s, EXT)
-        end
-    end
-    ch = true
-    while ch
-        ch = false
-        for op in p.ops
-            k = op.kind
-            if k === OP_ALLOC
-                s = p.siteof[op.dst]
-                ch |= !btest(D, op.dst, s); bset!(D, op.dst, s)
-                for x in op.args
-                    ch |= bor!(Cd, s, D, x)
-                    p.vbuf[x] && (ch |= bck_addbuf!(st, s, x))
-                end
-            elseif k === OP_COPY || k === OP_PHI
-                for x in op.args
-                    ch |= bor!(D, op.dst, D, x)
-                end
-            elseif k === OP_LOAD
-                w = op.args[1]
-                ch |= bor!(D, op.dst, D, w)
-                b = bnext(D, w, 1)
-                while b != 0
-                    ch |= bor!(D, op.dst, Cd, b)
-                    b = bnext(D, w, b + 1)
-                end
-            elseif k === OP_STORE
-                w, x = op.args[1], op.args[2]
-                b = bnext(D, w, 1)
-                while b != 0
-                    ch |= bor!(Cd, b, D, x)
-                    p.vbuf[x] && (ch |= bck_addbuf!(st, b, x))
-                    b = bnext(D, w, b + 1)
-                end
-            elseif k === OP_CALL
-                d = op.dst
-                if d != 0
-                    fresh = op.flag & R_FRESH != 0x00
-                    s = fresh ? p.siteof[d] : 0
-                    if fresh
-                        ch |= !btest(D, d, s); bset!(D, d, s)
-                        # the callee's other new objects carry the same loan
-                        ch |= !btest(Cd, s, s); bset!(Cd, s, s)
-                    end
-                    M = fresh ? Cd : D
-                    r = fresh ? s : d
-                    for i = 1:length(op.args)
-                        op.aflags[i] & S_RET != 0x00 && (ch |= bor!(M, r, L, op.args[i]))
-                    end
-                    if op.flag & R_EXT != 0x00
-                        ch |= !btest(M, r, EXT); bset!(M, r, EXT)
-                    end
-                    if op.flag & R_TAINT != 0x00
-                        ch |= !btest(B, s, EXT); bset!(B, s, EXT)
-                    end
-                end
-                for i = 1:length(op.args)
-                    f = op.aflags[i]
-                    f & (S_MUT | S_EXT | S_TAINT) == 0x00 && continue
-                    b = bnext(L, op.args[i], 1)
-                    while b != 0
-                        ch |= !btest(Cd, b, b); bset!(Cd, b, b)
-                        if f & S_EXT != 0x00
-                            ch |= !btest(Cd, b, EXT); bset!(Cd, b, EXT)
-                        end
-                        if f & S_TAINT != 0x00
-                            ch |= !btest(B, b, EXT); bset!(B, b, EXT)
-                        end
-                        b = bnext(L, op.args[i], b + 1)
-                    end
-                end
-            end
-        end
-    end
-    nothing
-end
-
-# Record that the buffers in the value of `x` may be referenced directly by objects of site `a`.
-function bck_addbuf!(st::BState, a::Int, x::Int)
-    (; p, D, Cd, B) = st
-    ch = false
-    b = bnext(D, x, 1)
-    while b != 0
-        if b < firstsite(p)
-            t = b
-        elseif p.sitestr[b - firstsite(p) + 1]
-            t = EXT # some header that wraps the string
-        elseif p.sitebuf[b - firstsite(p) + 1] || btest(Cd, b, b)
-            # `Cd(b) ∋ b` if a callee may have created objects, such as a buffer, with the loan of `b`
-            t = b
-        else
-            t = 0
-        end
-        if t != 0 && !btest(B, a, t)
-            bset!(B, a, t)
-            ch = true
-        end
-        b = bnext(D, x, b + 1)
-    end
-    return ch
-end
-
-function bck_solve!(st::BState)
-    bck_loans!(st)
-    BORROWCK_SELF_STORE[] && bck_selfstores!(st)
-    bck_escapes!(st)
-    bck_buffers!(st)
-    return st
-end
-
-function bck_block_of(p::BProgram, idx::Int)
-    return block_for_inst(p.ir.cfg, idx)
-end
-
-###########
-# summary #
-###########
-
-# Is there a path from the end of block `b` back to it?
-function bck_in_cycle(p::BProgram, b::Int)
-    blocks = p.ir.cfg.blocks
-    seen = BitSet()
-    work = Int[]
-    append!(work, blocks[b].succs)
-    while !isempty(work)
-        s = pop!(work)
-        s == b && return true
-        (s == 0 || s in seen) && continue
-        push!(seen, s)
-        append!(work, blocks[s].succs)
-    end
-    return false
-end
-
-function bck_summarize(st::BState)
-    (; p, L, D, B, X) = st
-    u = universe(p)
-    fs = firstsite(p)
-    flags = fill!(Vector{UInt8}(undef, p.nargs), 0x00)
-    # In how many ways does each site become visible outside of the frame?
-    sinks = fill!(Vector{Int}(undef, u), 0)
-    for b = 1:length(p.blocks)
-        st.returns[b] || continue
-        for j in p.blocks[b]
-            op = p.ops[j]
-            if op.kind === OP_ESCAPE || op.kind === OP_RET
-                for x in op.args
-                    bck_count!(sinks, L, x)
-                end
-            elseif op.kind === OP_STORE && bmeets(L, op.args[1], X, 1)
-                bck_count!(sinks, L, op.args[2])
-            end
-        end
-    end
-    nret = 0
-    allfresh = true
-    res = 0x00
-    for b = 1:length(p.blocks)
-        st.returns[b] || continue
-        E = BitRows(1, u)
-        bcopy!(E, 1, st.Ein, b)
-        for j in p.blocks[b]
-            op = p.ops[j]
-            if op.kind === OP_STORE
-                w, x = op.args[1], op.args[2]
-                a = bnext(L, w, 2)
-                if a != 0 && a < fs
-                    fl = S_MUT
-                    if !bisempty(L, x)
-                        self = st.self[j]
-                        # Amendment 4: fresh memory must have one owner
-                        fresh = true
-                        t = bnext(L, x, 1)
-                        while t != 0
-                            if t < fs
-                                t == self || (fresh = false)
-                            elseif sinks[t] != 1
-                                fresh = false
-                            end
-                            t = bnext(L, x, t + 1)
-                        end
-                        # one object, or executed at most once
-                        fresh &= bck_rootarg(p, w) != 0 || !bck_in_cycle(p, b)
-                        self != 0 && !st.selfok[j] && (fl |= S_TAINT)
-                        if !fresh
-                            fl |= S_EXT
-                            p.vbuf[x] && (fl |= S_TAINT)
-                        end
-                    end
-                    while a != 0 && a < fs
-                        flags[a-1] |= fl
-                        a = bnext(L, w, a + 1)
-                    end
-                end
-            elseif op.kind === OP_CALL
-                for i = 1:length(op.args)
-                    f = op.aflags[i] & (S_EXT | S_TAINT | S_MUT)
-                    f == 0x00 && continue
-                    a = bnext(L, op.args[i], 2)
-                    while a != 0 && a < fs
-                        flags[a-1] |= f
-                        a = bnext(L, op.args[i], a + 1)
-                    end
-                end
-            elseif op.kind === OP_RET
-                nret += 1
-                for i = 1:p.nargs
-                    btest(E, 1, 1 + i) && (flags[i] |= S_ESC)
-                end
-                if isempty(op.args) || !p.vref[op.args[1]]
-                    allfresh = false
-                    continue
-                end
-                v = op.args[1]
-                t = bnext(L, v, 1)
-                while t != 0
-                    if t == EXT || btest(E, 1, t) && t >= fs
-                        res |= R_EXT
-                    elseif t < fs
-                        flags[t-1] |= S_RET
-                    end
-                    t = bnext(L, v, t + 1)
-                end
-                a = bnext(D, v, 1)
-                a == 0 && (allfresh = false)
-                while a != 0
-                    if a < fs || btest(E, 1, a) || !p.sitedrop[a - fs + 1]
-                        allfresh = false
-                        break
-                    end
-                    c = bnext(B, a, 1)
-                    while c != 0
-                        (c < fs || btest(E, 1, c)) && (res |= R_TAINT)
-                        c = bnext(B, a, c + 1)
-                    end
-                    a = bnext(D, v, a + 1)
-                end
-                # `B` describes the object that an allocation defines, not others with the same loan
-                bck_only_copies(p, v) || (res |= R_TAINT)
-                # new objects in something that is not itself a fresh object
-                t = bnext(L, v, fs)
-                t != 0 && (res |= 0x80)
-            end
-            bck_escape_op!(st, E, j)
-        end
-    end
-    if nret > 0 && allfresh
-        res |= R_FRESH
-    else
-        res & 0x80 != 0x00 && (res |= R_EXT)
-        res &= ~R_TAINT
-    end
-    return BorrowSummary(flags, res & 0x7f)
-end
-
-# Is the value of `v` exactly the result of an allocation, on every path?
-function bck_only_copies(p::BProgram, v::Int)
-    seen = BitSet()
-    work = Int[v]
-    def = fill!(Vector{Int}(undef, p.nvars), 0)
-    for j = 1:length(p.ops)
-        op = p.ops[j]
-        op.dst == 0 || (def[op.dst] = def[op.dst] == 0 ? j : -1)
-    end
-    while !isempty(work)
-        x = pop!(work)
-        x in seen && continue
-        push!(seen, x)
-        def[x] > 0 || return false
-        op = p.ops[def[x]]
-        if op.kind === OP_COPY || op.kind === OP_PHI
-            append!(work, op.args)
-        elseif p.siteof[x] == 0
-            return false
-        end
-    end
-    return true
-end
-
-function bck_count!(sinks::Vector{Int}, L::BitRows, x::Int)
-    t = bnext(L, x, 1)
-    while t != 0
-        sinks[t] += 1
-        t = bnext(L, x, t + 1)
-    end
-end
-
-###################
-# drop placement  #
-###################
-
-struct BDrop
-    site::Int  # variable of the allocation
-    deep::Bool
-    pos::Int   # after statement `pos`, or if negative, at the entry of block `-pos` (after its phi nodes)
-end
-
-# For each statement after which some site has no live loan any more: that statement and the sites that
-# are live after it.
-struct BLiveness
-    entry::BitRows          # block -> sites with a live loan after the phi nodes
-    cand::Vector{Vector{Int}} # statement -> sites that it uses for the last time
-    after::BitRows
-    afteridx::Vector{Int}   # statement -> row of `after`
-end
-
-function bck_op_uses(op::BOp)
-    return op.kind === OP_PHI ? NO_VARS : op.args
-end
-
-function bck_liveness(st::BState)
-    (; p, L) = st
-    u = universe(p)
-    fs = firstsite(p)
-    blocks = p.ir.cfg.blocks
-    nb = length(blocks)
-    # only variables with a loan on a site matter
-    track = fill!(Vector{Int}(undef, p.nvars), 0)
-    vars = Int[]
-    for v = 1:p.nvars
-        if bnext(L, v, fs) != 0
-            push!(vars, v)
-            track[v] = length(vars)
-        end
-    end
-    nt = length(vars)
-    (nb * 2 + 2) * ((nt + 63) >> 6) > BCK_MAX_WORDS && return nothing
-    livephi = BitRows(nb, max(nt, 1)) # live after the phi nodes
-    liveout = BitRows(nb, max(nt, 1))
-    row = BitRows(1, max(nt, 1))
-    ch = true
-    while ch
-        ch = false
-        for b = nb:-1:1
-            st.reach[b] || continue
-            for s in blocks[b].succs
-                s == 0 && continue
-                bcopy!(row, 1, livephi, s)
-                for j in p.blocks[s]
-                    op = p.ops[j]
-                    op.kind === OP_PHI || break
-                    track[op.dst] == 0 || bclr!(row, 1, track[op.dst])
-                end
-                for j in p.blocks[s]
-                    op = p.ops[j]
-                    op.kind === OP_PHI || break
-                    for k = 1:length(op.args)
-                        op.edges[k] == b && track[op.args[k]] != 0 && bset!(row, 1, track[op.args[k]])
-                    end
-                end
-                bor!(liveout, b, row, 1)
-            end
-            bcopy!(row, 1, liveout, b)
-            for j in reverse(p.blocks[b])
-                op = p.ops[j]
-                op.kind === OP_PHI && break
-                op.dst == 0 || track[op.dst] == 0 || bclr!(row, 1, track[op.dst])
-                for x in op.args
-                    track[x] == 0 || bset!(row, 1, track[x])
-                end
-            end
-            ch |= bor!(livephi, b, row, 1)
-        end
-    end
-    # second walk, now counting loans
-    entry = BitRows(nb, u)
-    cand = Vector{Vector{Int}}(undef, p.nstmts)
-    for i = 1:p.nstmts
-        cand[i] = NO_VARS
-    end
-    afteridx = fill!(Vector{Int}(undef, p.nstmts), 0)
-    afterdata = UInt64[]
-    cnt = Vector{Int}(undef, u)
-    live = BitRows(1, u)
-    add(v) = begin
-        track[v] == 0 && return
-        btest(row, 1, track[v]) && return
-        bset!(row, 1, track[v])
-        t = bnext(L, v, fs)
-        while t != 0
-            (cnt[t] += 1) == 1 && bset!(live, 1, t)
-            t = bnext(L, v, t + 1)
-        end
-    end
-    del(v) = begin
-        track[v] == 0 && return
-        btest(row, 1, track[v]) || return
-        bclr!(row, 1, track[v])
-        t = bnext(L, v, fs)
-        while t != 0
-            (cnt[t] -= 1) == 0 && bclr!(live, 1, t)
-            t = bnext(L, v, t + 1)
-        end
-    end
-    for b = 1:nb
-        st.reach[b] || continue
-        fill!(cnt, 0)
-        bfillrow!(live, 1, UInt64(0))
-        bfillrow!(row, 1, UInt64(0))
-        t = bnext(liveout, b, 1)
-        while t != 0
-            add(vars[t])
-            t = bnext(liveout, b, t + 1)
-        end
-        r = p.blocks[b]
-        j = last(r)
-        while j >= first(r)
-            p.ops[j].kind === OP_PHI && break
-            idx = p.ops[j].idx
-            # the ops of one statement
-            i = j
-            while i > first(r) && p.ops[i-1].idx == idx
-                i -= 1
-            end
-            dead = Int[]
-            for k = i:j
-                op = p.ops[k]
-                op.dst == 0 || bck_dead!(dead, st, cnt, op.dst)
-                for x in op.args
-                    bck_dead!(dead, st, cnt, x)
-                end
-            end
-            if !isempty(dead)
-                cand[idx] = dead
-                append!(afterdata, live.data)
-                afteridx[idx] = length(afterdata) ÷ live.w
-            end
-            for k = j:-1:i
-                op = p.ops[k]
-                op.dst == 0 || del(op.dst)
-                for x in op.args
-                    add(x)
-                end
-            end
-            j = i - 1
-        end
-        bcopy!(entry, b, live, 1)
-    end
-    return BLiveness(entry, cand, BitRows(afterdata, live.w), afteridx)
-end
-
-function bck_dead!(dead::Vector{Int}, st::BState, cnt::Vector{Int}, v::Int)
-    fs = firstsite(st.p)
-    t = bnext(st.L, v, fs)
-    while t != 0
-        if cnt[t] == 0 && st.p.sitedrop[t - fs + 1] && !(t in dead)
-            push!(dead, t)
-        end
-        t = bnext(st.L, v, t + 1)
-    end
-    nothing
-end
-
-mutable struct BPlacer
-    const st::BState
-    const lv::BLiveness
-    const own::BitRows  # one row each
-    const deep::BitRows
-    const E::BitRows
-    drops::Union{Nothing,Vector{BDrop}}
-end
-
-# Drop as many of the dead sites `cands` as possible. Live sites are in row `li` of `lr`.
-function bck_try_drop!(q::BPlacer, cands::Vector{Int}, lr::BitRows, li::Int, pos::Int)
-    (; st) = q
-    (; p, B) = st
-    fs = firstsite(p)
-    u = universe(p)
-    # objects that own buffers first, so that those can be dropped along with them
-    for pass = 1:2, s in cands
-        p.siteown[s - fs + 1] == (pass == 1) || continue
-        (btest(q.own, 1, s) && !btest(q.E, 1, s) && !btest(lr, li, s)) || continue
-        deep = p.siteown[s - fs + 1] && btest(q.deep, 1, s) && !bmeets(B, s, q.E, 1) &&
-               !bmeets(B, s, lr, li) && !bmeets(B, s, st.X, 1)
-        bck_apply_drop!(q, s, deep)
-        q.drops === nothing || push!(q.drops, BDrop(sitevar(p, s), deep, pos))
-    end
-    nothing
-end
-
-function bck_apply_drop!(q::BPlacer, s::Int, deep::Bool)
-    (; p, B) = q.st
-    bclr!(q.own, 1, s)
-    if deep
-        b = bnext(B, s, 1)
-        while b != 0
-            bclr!(q.own, 1, b)
-            b = bnext(B, s, b + 1)
-        end
-    end
-    for d = firstsite(p):universe(p)
-        btest(q.deep, 1, d) || continue
-        if d == s || btest(B, d, s) || (deep && (btest(B, s, d) || bmeets(B, d, B, s)))
-            bclr!(q.deep, 1, d)
-        end
-    end
-    nothing
-end
-
-function bck_place_block!(q::BPlacer, b::Int)
-    (; st, lv) = q
-    (; p) = st
-    fs = firstsite(p)
-    bcopy!(q.E, 1, st.Ein, b)
-    r = p.blocks[b]
-    j = first(r)
-    if st.returns[b]
-        cands = Int[]
-        s = bnext(q.own, 1, fs)
-        while s != 0
-            btest(lv.entry, b, s) || push!(cands, s)
-            s = bnext(q.own, 1, s + 1)
-        end
-        isempty(cands) || bck_try_drop!(q, cands, lv.entry, b, -b)
-    end
-    while j <= last(r)
-        op = p.ops[j]
-        if (op.kind === OP_ALLOC || (op.kind === OP_CALL && op.flag & R_FRESH != 0x00)) &&
-                p.sitedrop[p.siteof[op.dst] - fs + 1]
-            s = p.siteof[op.dst]
-            bset!(q.own, 1, s)
-            bset!(q.deep, 1, s)
-        end
-        bck_escape_op!(st, q.E, j)
-        if j == last(r) || p.ops[j+1].idx != op.idx
-            c = lv.cand[op.idx]
-            if !isempty(c) && st.returns[b] && op.kind !== OP_RET &&
-                    !isa(p.ir.stmts.stmt[op.idx], Union{GotoIfNot,GotoNode}) # then at the entry of the successors
-                bck_try_drop!(q, c, lv.after, lv.afteridx[op.idx], op.idx)
-            end
-        end
-        j += 1
-    end
-    nothing
-end
-
-function bck_place_drops(st::BState)
-    (; p) = st
-    drops = BDrop[]
-    any(p.sitedrop) || return drops
-    lv = bck_liveness(st)
-    lv === nothing && return drops
-    u = universe(p)
-    blocks = p.ir.cfg.blocks
-    nb = length(blocks)
-    ownout = BitRows(nb, u); deepout = BitRows(nb, u)
-    for b = 1:nb # optimistic, so that ownership survives loops
-        bfillrow!(ownout, b, typemax(UInt64)); bfillrow!(deepout, b, typemax(UInt64))
-    end
-    q = BPlacer(st, lv, BitRows(1, u), BitRows(1, u), BitRows(1, u), nothing)
-    for round = 1:16
-        ch = false
-        for b = 1:nb
-            st.reach[b] || continue
-            bck_place_entry!(q, ownout, deepout, b)
-            bck_place_block!(q, b)
-            ch |= bdiffers(ownout, b, q.own, 1) | bdiffers(deepout, b, q.deep, 1)
-            bcopy!(ownout, b, q.own, 1); bcopy!(deepout, b, q.deep, 1)
-        end
-        if !ch
-            q.drops = drops
-            for b = 1:nb
-                st.reach[b] || continue
-                bck_place_entry!(q, ownout, deepout, b)
-                bck_place_block!(q, b)
-            end
-            return drops
-        end
-    end
-    return drops
-end
-
-function bck_place_entry!(q::BPlacer, ownout::BitRows, deepout::BitRows, b::Int)
-    p = q.st.p
-    preds = p.ir.cfg.blocks[b].preds
-    if b == 1 || isempty(preds)
-        bfillrow!(q.own, 1, UInt64(0)); bfillrow!(q.deep, 1, UInt64(0))
-        return
-    end
-    bfillrow!(q.own, 1, typemax(UInt64)); bfillrow!(q.deep, 1, typemax(UInt64))
-    for pred in preds
-        pred == 0 && (bfillrow!(q.own, 1, UInt64(0)); continue)
-        q.st.reach[pred] || continue
-        band!(q.own, 1, ownout, pred); band!(q.deep, 1, deepout, pred)
-    end
-    # the unused bits of the row were set too
-    fs = firstsite(p)
-    for s = 1:(fs - 1)
-        bclr!(q.own, 1, s); bclr!(q.deep, 1, s)
-    end
-    for s = (universe(p) + 1):(q.own.w << 6)
-        bclr!(q.own, 1, s); bclr!(q.deep, 1, s)
-    end
-    nothing
-end
-
-###########
-# checker #
-###########
-
-# The validator. It shares no analysis code with the above: it takes the operations and the
-# certificate (the sets L, C, D, Cd, B, Ein) as claims, verifies that they satisfy every constraint of
-# the contract, computes liveness and ownership itself, and then examines each drop. What it
-# trusts is the extraction of the operations, the type facts in `BProgram` (`vbuf`, `sitebuf`,
-# `sitestr`, `sitedrop`) and the bit matrix primitives.
-
-chk_subset(a::BitRows, i::Int, b::BitRows, j::Int) = begin
-    @inbounds for k = 1:a.w
-        a.data[(i - 1) * a.w + k] & ~b.data[(j - 1) * b.w + k] == UInt64(0) || return false
-    end
-    true
-end
-function chk_each(f, r::BitRows, i::Int)
-    b = bnext(r, i, 1)
-    while b != 0
-        f(b) || return false
-        b = bnext(r, i, b + 1)
-    end
-    return true
-end
-
-function chk_buf(p::BProgram, D::BitRows, Cd::BitRows, B::BitRows, a::Int, x::Int)
-    p.vbuf[x] || return true
-    fs = 2 + p.nargs
-    return chk_each(D, x) do b
-        if b < fs
-            return btest(B, a, b)
-        elseif p.sitestr[b - fs + 1]
-            return btest(B, a, EXT)
-        end
-        return !(p.sitebuf[b - fs + 1] || btest(Cd, b, b)) || btest(B, a, b)
-    end
-end
-
-# Do the claimed flow-insensitive sets satisfy the constraints?
-function chk_sets(p::BProgram, L::BitRows, C::BitRows, D::BitRows, Cd::BitRows, B::BitRows)
-    btest(L, p.extv, EXT) && btest(D, p.extv, EXT) && btest(Cd, EXT, EXT) || return false
-    for i = 1:p.nargs
-        p.vref[i] || continue
-        btest(L, i, 1 + i) && btest(D, i, 1 + i) && btest(Cd, 1 + i, 1 + i) || return false
-    end
-    for v = 1:p.nvars
-        chk_each(b -> chk_subset(C, b, L, v), L, v) || return false
-    end
-    for b = 1:(1 + p.nargs + length(p.sites))
-        chk_each(c -> chk_subset(C, c, C, b), C, b) || return false
-    end
-    for op in p.ops
-        k = op.kind
-        if k === OP_ALLOC
-            s = p.siteof[op.dst]
-            btest(L, op.dst, s) && btest(D, op.dst, s) || return false
-            for x in op.args
-                chk_subset(L, x, C, s) && chk_subset(D, x, Cd, s) && chk_buf(p, D, Cd, B, s, x) || return false
-            end
-        elseif k === OP_COPY || k === OP_PHI || k === OP_LOAD
-            for x in op.args
-                chk_subset(L, x, L, op.dst) && chk_subset(D, x, D, op.dst) || return false
-                k === OP_LOAD || continue
-                chk_each(b -> chk_subset(Cd, b, D, op.dst), D, x) || return false
-            end
-        elseif k === OP_STORE
-            w = op.args[1]; x = op.args[2]
-            chk_each(b -> chk_subset(L, x, C, b), L, w) || return false
-            chk_each(b -> chk_subset(D, x, Cd, b) && chk_buf(p, D, Cd, B, b, x), D, w) || return false
-        elseif k === OP_CALL
-            fresh = op.flag & R_FRESH != 0x00
-            if op.dst != 0
-                s = fresh ? p.siteof[op.dst] : 0
-                for i = 1:length(op.args)
-                    op.aflags[i] & S_RET != 0x00 || continue
-                    x = op.args[i]
-                    if fresh
-                        chk_subset(L, x, C, s) && chk_subset(L, x, Cd, s) || return false
-                    else
-                        chk_subset(L, x, L, op.dst) && chk_subset(L, x, D, op.dst) || return false
-                    end
-                end
-                if fresh
-                    btest(L, op.dst, s) && btest(D, op.dst, s) && btest(Cd, s, s) || return false
-                    op.flag & R_EXT == 0x00 || (btest(C, s, EXT) && btest(Cd, s, EXT)) || return false
-                    op.flag & R_TAINT == 0x00 || btest(B, s, EXT) || return false
-                else
-                    op.flag & R_EXT == 0x00 || (btest(L, op.dst, EXT) && btest(D, op.dst, EXT)) || return false
-                end
-            end
-            for i = 1:length(op.args)
-                f = op.aflags[i]
-                f & (S_MUT | S_EXT | S_TAINT) == 0x00 && continue
-                chk_each(L, op.args[i]) do b
-                    return btest(Cd, b, b) &&
-                        (f & S_EXT == 0x00 || (btest(C, b, EXT) && btest(Cd, b, EXT))) &&
-                        (f & S_TAINT == 0x00 || btest(B, b, EXT))
-                end || return false
-            end
-        end
-    end
-    return true
-end
-
-# `E` after operation `op`. Argument loans are external whether or not they are in `E`.
-function chk_escape!(p::BProgram, L::BitRows, E::BitRows, op::BOp)
-    if op.kind === OP_ESCAPE
-        for x in op.args
-            bor!(E, 1, L, x)
-        end
-    elseif op.kind === OP_STORE
-        w = op.args[1]
-        local_only = !bisempty(L, w) && chk_each(b -> b > 1 + p.nargs && !btest(E, 1, b), L, w)
-        local_only || bor!(E, 1, L, op.args[2])
-    end
-    nothing
-end
-
-function chk_escapes(p::BProgram, L::BitRows, Cd::BitRows, Ein::BitRows, reach::Vector{Bool})
-    u = 1 + p.nargs + length(p.sites)
-    E = BitRows(1, u); S = BitRows(1, u)
-    for s = (2 + p.nargs):u
-        bset!(S, 1, s)
-    end
-    for b = 1:length(p.blocks)
-        reach[b] || continue
-        btest(Ein, b, EXT) || return false
-        bcopy!(E, 1, Ein, b)
-        for j in p.blocks[b]
-            chk_escape!(p, L, E, p.ops[j])
-        end
-        chk_each(s -> s < 2 + p.nargs || btest(Cd, s, EXT), E, 1) || return false
-        band!(E, 1, S, 1)
-        for s in p.ir.cfg.blocks[b].succs
-            s == 0 || chk_subset(E, 1, Ein, s) || return false
-        end
-    end
-    return true
-end
-
-# Live variables at the end of each block (operands of phi nodes are used on the edge)
-function chk_liveout(p::BProgram, reach::Vector{Bool})
-    nb = length(p.blocks)
-    livein = BitRows(nb, p.nvars) # before the phi nodes
-    liveout = BitRows(nb, p.nvars)
-    row = BitRows(1, p.nvars)
-    work = Int[b for b in 1:nb if reach[b]]
-    while !isempty(work)
-        b = pop!(work)
-        bcopy!(row, 1, liveout, b)
-        for j in reverse(p.blocks[b])
-            op = p.ops[j]
-            op.dst == 0 || bclr!(row, 1, op.dst)
-            op.kind === OP_PHI && continue
-            for x in op.args
-                bset!(row, 1, x)
-            end
-        end
-        bor!(livein, b, row, 1)
-        for pred in p.ir.cfg.blocks[b].preds
-            (pred == 0 || !reach[pred]) && continue
-            ch = bor!(liveout, pred, livein, b)
-            for j in p.blocks[b]
-                op = p.ops[j]
-                op.kind === OP_PHI || break
-                for k = 1:length(op.args)
-                    if op.edges[k] == pred && !btest(liveout, pred, op.args[k])
-                        bset!(liveout, pred, op.args[k])
-                        ch = true
-                    end
-                end
-            end
-            ch && !(pred in work) && push!(work, pred)
-        end
-    end
-    return liveout
-end
-
-"""
-    bck_check_drops(p, L, C, D, Cd, B, Ein, reach, drops) -> Vector{Bool} or nothing
-
-Validate `drops` against the certificate. Returns which drops are accepted, or `nothing` if the
-certificate itself is invalid, in which case nothing may be dropped.
-"""
-function bck_check_drops(p::BProgram, L::BitRows, C::BitRows, D::BitRows, Cd::BitRows, B::BitRows,
-                         Ein::BitRows, reach::Vector{Bool}, drops::Vector{BDrop})
-    chk_sets(p, L, C, D, Cd, B) || return nothing
-    reach[1] || return nothing
-    for b = 1:length(p.blocks), s in p.ir.cfg.blocks[b].succs # `reach` must be closed
-        reach[b] && s != 0 && !reach[s] && return nothing
-    end
-    chk_escapes(p, L, Cd, Ein, reach) || return nothing
-    u = 1 + p.nargs + length(p.sites)
-    nb = length(p.blocks)
-    ok = fill!(Vector{Bool}(undef, length(drops)), true)
-    byblock = Vector{Vector{Int}}(undef, nb) # drops of each block, in the order they are executed
-    for b = 1:nb
-        byblock[b] = Int[]
-    end
-    for i = 1:length(drops)
-        d = drops[i]
-        s = 1 <= d.site <= p.nvars ? p.siteof[d.site] : 0
-        if s == 0 || !p.sitedrop[s - 1 - p.nargs]
-            ok[i] = false
-            continue
-        end
-        b = d.pos < 0 ? -d.pos : block_for_inst(p.ir.cfg, d.pos)
-        if d.pos > 0 && isa(p.ir.stmts.stmt[d.pos], Union{ReturnNode,GotoNode,GotoIfNot,PhiNode})
-            ok[i] = false
-            continue
-        end
-        push!(byblock[b], i)
-    end
-    # the freed sets F
-    F = BitRows(length(drops), u)
-    for i = 1:length(drops)
-        ok[i] || continue
-        s = p.siteof[drops[i].site]
-        bset!(F, i, s)
-        drops[i].deep && bor!(F, i, B, s)
-    end
-    # liveness
-    liveout = chk_liveout(p, reach)
-    row = BitRows(1, p.nvars)
-    for b = 1:nb
-        (reach[b] && !isempty(byblock[b])) || continue
-        bcopy!(row, 1, liveout, b)
-        chk(pos) = for i in byblock[b]
-            if drops[i].pos == pos && ok[i]
-                ok[i] = chk_each(v -> !bmeets(L, v, F, i), row, 1)
-            end
-        end
-        last = 0
-        for j in reverse(p.blocks[b])
-            op = p.ops[j]
-            op.kind === OP_PHI && break
-            op.idx == last || chk(op.idx)
-            last = op.idx
-            op.dst == 0 || bclr!(row, 1, op.dst)
-            for x in op.args
-                bset!(row, 1, x)
-            end
-        end
-        chk(-b)
-        # a drop after a statement without operations was not looked at above
-        for i in byblock[b]
-            pos = drops[i].pos
-            pos < 0 && continue
-            any(j -> p.ops[j].idx == pos, p.blocks[b]) || (ok[i] = false)
-        end
-    end
-    # ownership, which depends on which drops are executed
-    ownout = BitRows(nb, u); deepout = BitRows(nb, u)
-    own = BitRows(1, u); deep = BitRows(1, u); E = BitRows(1, u); T = BitRows(1, u)
-    for s = (2 + p.nargs):u
-        bset!(T, 1, s)
-    end
-    while true
-        for b = 1:nb
-            bcopy!(ownout, b, T, 1); bcopy!(deepout, b, T, 1)
-        end
-        stable = false
-        rejected = false
-        while !rejected
-            final = stable
-            stable = true
-            for b = 1:nb
-                reach[b] || continue
-                bfillrow!(own, 1, UInt64(0)); bfillrow!(deep, 1, UInt64(0))
-                preds = p.ir.cfg.blocks[b].preds
-                if b != 1 && !isempty(preds) && !(0 in preds)
-                    bcopy!(own, 1, T, 1); bcopy!(deep, 1, T, 1)
-                    for pred in preds
-                        reach[pred] || continue
-                        band!(own, 1, ownout, pred); band!(deep, 1, deepout, pred)
-                    end
-                end
-                bcopy!(E, 1, Ein, b)
-                rejected |= final && !chk_drops_at!(ok, p, B, own, deep, E, F, drops, byblock[b], -b)
-                final || chk_apply_at!(ok, p, B, own, deep, F, drops, byblock[b], -b)
-                for j in p.blocks[b]
-                    op = p.ops[j]
-                    if op.kind === OP_ALLOC || (op.kind === OP_CALL && op.flag & R_FRESH != 0x00)
-                        bset!(own, 1, p.siteof[op.dst]); bset!(deep, 1, p.siteof[op.dst])
-                    end
-                    chk_escape!(p, L, E, op)
-                    if j == last(p.blocks[b]) || p.ops[j+1].idx != op.idx
-                        if final
-                            rejected |= !chk_drops_at!(ok, p, B, own, deep, E, F, drops, byblock[b], op.idx)
-                        else
-                            chk_apply_at!(ok, p, B, own, deep, F, drops, byblock[b], op.idx)
-                        end
-                    end
-                end
-                if !final && (bdiffers(ownout, b, own, 1) || bdiffers(deepout, b, deep, 1))
-                    stable = false
-                    bcopy!(ownout, b, own, 1); bcopy!(deepout, b, deep, 1)
-                end
-            end
-            final && !rejected && return ok
-        end
-        # Without the rejected drops the other ones see different ownership: start over. Each round
-        # rejects at least one drop.
-    end
-end
-
-function chk_apply_at!(ok::Vector{Bool}, p::BProgram, B::BitRows, own::BitRows, deep::BitRows,
-                       F::BitRows, drops::Vector{BDrop}, here::Vector{Int}, pos::Int)
-    for i in here
-        (drops[i].pos == pos && ok[i]) || continue
-        chk_consume!(p, B, own, deep, F, i)
-    end
-    nothing
-end
-
-function chk_consume!(p::BProgram, B::BitRows, own::BitRows, deep::BitRows, F::BitRows, i::Int)
-    chk_each(F, i) do s
-        bclr!(own, 1, s)
-        true
-    end
-    for d = (2 + p.nargs):(1 + p.nargs + length(p.sites))
-        (btest(F, i, d) || bmeets(B, d, F, i)) && bclr!(deep, 1, d)
-    end
-    nothing
-end
-
-function chk_drops_at!(ok::Vector{Bool}, p::BProgram, B::BitRows, own::BitRows, deep::BitRows, E::BitRows,
-                       F::BitRows, drops::Vector{BDrop}, here::Vector{Int}, pos::Int)
-    allok = true
-    for i in here
-        (drops[i].pos == pos && ok[i]) || continue
-        s = p.siteof[drops[i].site]
-        good = btest(own, 1, s) && (!drops[i].deep || btest(deep, 1, s)) &&
-            chk_each(b -> b > 1 + p.nargs && !btest(E, 1, b), F, i)
-        if good
-            chk_consume!(p, B, own, deep, F, i)
-        else
-            ok[i] = false
-            allok = false
-        end
-    end
-    return allok
-end
-
-function bck_validated_drops(st::BState, drops::Vector{BDrop})
-    isempty(drops) && return drops
-    ok = bck_check_drops(st.p, st.L, st.C, st.D, st.Cd, st.B, st.Ein, st.reach, drops)
-    if ok === nothing
-        BORROWCK_DEBUG[] && throw(ErrorException("borrowck: the certificate is invalid"))
-        return BDrop[]
-    end
-    all(ok) && return drops
-    BORROWCK_DEBUG[] && throw(ErrorException("borrowck: the checker rejected a drop"))
-    good = BDrop[]
-    for i = 1:length(drops)
-        ok[i] && push!(good, drops[i])
-    end
-    return good
-end
-
-#############
-# insertion #
-#############
-
-function bck_drop_expr(mi::MethodInstance, deep::Bool, ssa::SSAValue)
-    name = deep ? :jl_own_drop_deep : :jl_own_drop
-    return Expr(:foreigncall, Expr(:tuple, QuoteNode(name)), Nothing, Core.svec(Any), 0,
-                QuoteNode(Core.svec(mi.def, 1, :ccall)), ssa)
-end
-
-function bck_insert_drops!(p::BProgram, mi::MethodInstance, drops::Vector{BDrop})
-    ir = p.ir
-    isempty(drops) && return ir
-    for d in drops
-        ssa = SSAValue(d.site - p.nargs)
-        newinst = NewInstruction(bck_drop_expr(mi, d.deep, ssa), Nothing, NoCallInfo(), nothing,
-                                 IR_FLAG_NOTHROW | IR_FLAG_TERMINATES | IR_FLAG_NOUB | IR_FLAG_NORTCALL)
-        if d.pos > 0
-            insert_node!(ir, SSAValue(d.pos), newinst, #=attach_after=#true)
-        else
-            stmts = ir.cfg.blocks[-d.pos].stmts
-            at = 0
-            for i in stmts
-                stmt = ir.stmts.stmt[i]
-                if !(stmt isa PhiNode || stmt === nothing)
-                    at = i
-                    break
-                end
-            end
-            if at == 0
-                insert_node!(ir, SSAValue(last(stmts)), newinst, #=attach_after=#true)
-            else
-                insert_node!(ir, SSAValue(at), newinst)
-            end
-        end
-    end
-    return compact!(ir)
-end
-
-###############
-# annotations #
-###############
-
-const M_NONE   = 0x00
 const M_BORROW = 0x01
 const M_MUT    = 0x02
 const M_MOVE   = 0x03
-const M_STATIC = 0x04
+const M_FIN    = 0x04
 
-struct BorrowAnnotation
-    args::Vector{UInt8} # `M_*`
-    ret::Int            # 0: not stated, -1: fresh, -2: static, n: borrows from argument n
-    error::String       # why the annotation makes no sense, or ""
+const RET_NONE   = -1
+const RET_SHARED = 0
+const RET_NEW    = -2
+
+const V_EXCEPTION = -1 # the caught exception
+const V_GLOBAL    = -2 # a tracked value that is not in any region
+const V_WILDPTR   = -3 # a pointer that we know nothing about
+const V_SPLIT     = -4 # an immutable value that is represented by its parts, see `BckParts`
+
+mutable struct BckOp
+    kind::UInt8
+    idx::Int            # the statement
+    dst::Int            # 0 for none
+    args::Vector{Int}
+    fn                  # ::Union{Nothing,BckFn}
+    a::Int              # offset, or the number of the hint
+    b::Int              # length
+    w::Bool             # is it a write?
 end
 
-struct BorrowViolation
+mutable struct BckBlock
+    ops::Vector{BckOp}
+    succs::Vector{Int}
+    handler::Int
+    term::UInt8         # 0: goto, 1: ret, 2: throw
+    retv::Int
+    retidx::Int
+    usable::BitSet      # `U` at the start
+    live::BitSet
+    bb::Int             # set if this is the start of a basic block
+end
+BckBlock(handler::Int) = BckBlock(BckOp[], Int[], handler, 0x00, 0, 0, BitSet(), BitSet(), 0)
+
+struct BckViolation
     rule::Symbol
     msg::String
     idx::Int
+    other::Int          # another statement that has to do with it, or 0
 end
 
-function bck_meta(meta::Vector{Expr}, what::Symbol)
-    for m in meta
-        for a in m.args
-            a === what && return a
-            isexpr(a, what) && return a
+struct BckHint
+    id::Int
+    var::Int
+    after::Int          # the statement after which it goes, or 0
+    bb::Int             # else at the start of this basic block
+    fin::Bool
+end
+
+mutable struct BckFn
+    const name::String
+    const mi::Union{Nothing,MethodInstance}
+    const role::Symbol          # :call, :spawn or :fin
+    const status::Symbol        # :checked, :library, :model or :trusted
+    const reason::String
+    const argtypes::Vector{Any}
+    const isva::Bool
+    const annotated::Bool
+    const caller                # ::Union{Nothing,BckFn}
+    const calleridx::Int
+    ir::Union{Nothing,IRCode}
+    # variables
+    parent::Vector{Int}
+    pgroup::Vector{Int}         # of the root: the group of parameters it contains, or 0
+    shared::Vector{Bool}
+    token::Vector{Bool}
+    ptrk::Vector{Int}           # -1 if it is not a pointer
+    ptrn::Vector{Int}
+    ssa::Vector{Int}            # where it is defined, minus the number for arguments
+    params::Vector{Int}         # first the arguments, then the parts of those that are split
+    const parts::Vector{Any}    # for each argument, `nothing` or `BckParts`
+    const origin::Vector{Int}   # for each of `params`, the argument that it belongs to
+    const partnames::Vector{Symbol}     # of those after the arguments
+    const parttypes::Vector{Any}
+    const constants::IdDict{Any,Int}    # shared literals and global constants
+    vars::Vector{Int}           # for each statement
+    blocks::Vector{BckBlock}
+    # the signature
+    group::Vector{Int}          # for each parameter, the first one in the same region; 0 if it is not tracked
+    mode::Vector{UInt8}         # for each group, indexed by its first parameter
+    ret::Int                    # RET_NONE, RET_SHARED, RET_NEW or a group
+    created::Bool               # a new result was created in here
+    tainted::Bool               # not proven, here or in a callee
+    fins::Bool                  # a new result may have finalizers
+    waits::Bool                 # uses `recv`, `send`, `spawn`, `join`, or a `store` to a shared object
+    unsteady::Bool              # a model of a function that relies on its container not being changed while it iterates
+    violations::Vector{BckViolation}
+    lints::Vector{BckViolation}
+    hints::Vector{BckHint}
+    done::Bool
+    names::Vector{Symbol}
+end
+
+function BckFn(name::String, mi::Union{Nothing,MethodInstance}, role::Symbol, status::Symbol, reason::String,
+               argtypes::Vector{Any}, isva::Bool, annotated::Bool, caller, calleridx::Int)
+    n = length(argtypes)
+    fn = BckFn(name, mi, role, status, reason, argtypes, isva, annotated, caller, calleridx, nothing,
+        Int[], Int[], Bool[], Bool[], Int[], Int[], Int[], zeros_int(n), fill!(Vector{Any}(undef, n), nothing),
+        Int[i for i = 1:n], Symbol[], Any[], IdDict{Any,Int}(), Int[], BckBlock[],
+        zeros_int(n), fill!(Vector{UInt8}(undef, n), M_BORROW), RET_NONE, true, false, false, false, false,
+        BckViolation[], BckViolation[], BckHint[], false, Symbol[])
+    return fn
+end
+zeros_int(n::Int) = fill!(Vector{Int}(undef, n), 0)
+
+struct BckProgram{I<:AbstractInterpreter}
+    interp::I
+    fns::Vector{BckFn}
+    bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries
+    metas::IdDict{Method,Any}
+    constants::Vector{Any}      # shared values that are literals or global constants
+    trusted::Vector{Any}        # what the proof relies on: (name, signature type, reason)
+    views::Vector{Tuple{Any,BckFn,Int}}     # use of a view of a `Vector`, whose type is given
+    shrinks::Vector{Tuple{Any,Any}}         # calls that may shrink a `Vector`: (its type, function)
+end
+BckProgram(interp::AbstractInterpreter) =
+    BckProgram{typeof(interp)}(interp, BckFn[], IdDict{Any,Any}(), IdDict{Method,Any}(), Any[], Any[], Tuple{Any,BckFn,Int}[], Tuple{Any,Any}[])
+
+bck_str(@nospecialize(xs...)) = Base.string(xs...)::String
+
+function bck_newvar!(fn::BckFn, shared::Bool, ssa::Int; token::Bool=false, ptrk::Int=-1, ptrn::Int=0)
+    push!(fn.parent, length(fn.parent) + 1)
+    push!(fn.pgroup, 0)
+    push!(fn.shared, shared)
+    push!(fn.token, token)
+    push!(fn.ptrk, ptrk)
+    push!(fn.ptrn, ptrn)
+    push!(fn.ssa, ssa)
+    return length(fn.parent)
+end
+
+function bck_find(fn::BckFn, v::Int)
+    p = fn.parent
+    while p[v] != v
+        p[v] = p[p[v]]
+        v = p[v]
+    end
+    return v
+end
+bck_region(fn::BckFn, v::Int) = fn.shared[v] ? 0 : bck_find(fn, v)
+
+function bck_violation!(fn::BckFn, rule::Symbol, idx::Int, msg::String, other::Int=0)
+    for v in fn.violations
+        v.rule === rule && v.idx == idx && v.msg == msg && return nothing
+    end
+    push!(fn.violations, BckViolation(rule, msg, idx, other))
+    fn.tainted = true
+    return nothing
+end
+
+# Returns whether anything changed
+function bck_union!(fn::BckFn, a::Int, b::Int, idx::Int)
+    (fn.shared[a] || fn.shared[b]) && return false
+    a = bck_find(fn, a); b = bck_find(fn, b)
+    a == b && return false
+    ga, gb = fn.pgroup[a], fn.pgroup[b]
+    if ga != 0 && gb != 0 && fn.annotated
+        bck_violation!(fn, :signature, idx, bck_str("this links ", bck_argname(fn, ga), " with ", bck_argname(fn, gb),
+            ", but the signature keeps them apart; declare `", bck_argname(fn, ga, false), "=into(", bck_argname(fn, gb, false),
+            ")` or `", bck_argname(fn, gb, false), "=into(", bck_argname(fn, ga, false), ")`"))
+    end
+    # the group with the smaller number survives
+    if gb != 0 && (ga == 0 || gb < ga)
+        a, b = b, a
+    end
+    fn.parent[b] = a
+    return true
+end
+
+### immutable values as a set of variables
+#
+# A closure that captures `a` and `b` refers to both, so one variable for it would link their regions for the whole
+# method. An immutable value has no identity: a tuple, closure or generator that is only taken apart, called, or passed
+# on, is represented by the variables of its fields instead, and a function that gets it has a parameter for each of them.
+# Where it is needed as a whole, one variable is made of its parts with a `copy`.
+
+struct BckParts
+    type            # the type of the value
+    fields::Vector{Any}     # for each field, a variable (0 if it holds no reference) or `BckParts`
+end
+
+function bck_splittable(@nospecialize t)
+    isa(t, DataType) && isconcretetype(t) && !ismutabletype(t) && bck_kind(t) === BCK_TRACKED || return false
+    n = t.name
+    (n === Tuple.name || n === Base.Generator.body.body.name || n === Base.Iterators.Filter.body.body.name ||
+        Base.startswith(Base.String(n.name), "#")) || return false
+    return 1 <= fieldcount(t) <= 16 && bck_count_parts(t) >= 2
+end
+function bck_count_parts(@nospecialize(t), depth::Int=0)
+    c = 0
+    for i = 1:fieldcount(t)
+        ft = fieldtype(t, i)
+        bck_kind(ft) === BCK_PLAIN && continue
+        c += depth < 4 && bck_splittable(ft) ? bck_count_parts(ft, depth + 1) : 1
+    end
+    return c
+end
+
+bck_each_part(f, x::BckParts) = (for y in x.fields; bck_each_part(f, y); end; nothing)
+bck_each_part(f, v::Int) = (v == 0 || f(v); nothing)
+
+# Parameters for the parts of argument `i`
+function bck_split_param!(fn::BckFn, i::Int, @nospecialize(t))
+    fields = Any[]
+    for k = 1:fieldcount(t)
+        ft = fieldtype(t, k)
+        kind = bck_kind(ft)
+        if kind === BCK_PLAIN
+            push!(fields, 0)
+        elseif bck_splittable(ft)
+            push!(fields, bck_split_param!(fn, i, ft))
+        else
+            j = length(fn.params) + 1
+            v = bck_newvar!(fn, kind === BCK_SHARED, -j)
+            push!(fn.params, v)
+            push!(fn.origin, i)
+            push!(fn.partnames, fieldname(t, k) isa Symbol ? fieldname(t, k)::Symbol : Symbol(""))
+            push!(fn.parttypes, ft)
+            push!(fn.group, kind === BCK_SHARED ? 0 : j)
+            push!(fn.mode, M_BORROW)
+            push!(fields, v)
+        end
+    end
+    return BckParts(t, fields)
+end
+
+### signatures of methods
+
+struct BckMeta
+    parts::Vector{Any}      # name, mode, name, mode, ... as written by `@own`
+    names::Vector{Symbol}
+end
+
+function bck_method_meta(prog::BckProgram, m::Method)
+    r = get(prog.metas, m, missing)
+    r === missing || return r
+    r = nothing
+    if isdefined(m, :source)
+        src = isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+        for stmt in src.code
+            if isexpr(stmt, :meta) && length(stmt.args) >= 1 && stmt.args[1] === :own
+                r = BckMeta(stmt.args[2:end], src.slotnames)
+                break
+            end
+        end
+    end
+    prog.metas[m] = r
+    return r
+end
+
+# Apply `@own` to the parameters: sets `group`, `mode` and `ret`
+function bck_apply_meta!(fn::BckFn, meta::BckMeta, @nospecialize(rt))
+    parts = meta.parts
+    n = length(fn.argtypes)
+    line = 0
+    argnum(@nospecialize name) = begin
+        name === :self && return 1
+        for i = 1:min(n, length(meta.names))
+            meta.names[i] === name && return i
+        end
+        return 0
+    end
+    into = zeros_int(n)
+    ret = RET_NEW
+    for k = 1:2:(length(parts) - 1)
+        name, mode = parts[k], parts[k+1]
+        isa(name, QuoteNode) && (name = name.value)
+        isa(mode, QuoteNode) && (mode = mode.value)
+        if name === :trusted
+            continue
+        elseif name === :ret
+            if mode === :static
+                ret = RET_SHARED
+            elseif mode !== :fresh
+                ret = argnum(mode)
+                ret == 0 && (bck_violation!(fn, :signature, 0, bck_str("`ret=:", mode, "` names no argument of the method")); ret = RET_NEW)
+            end
+            continue
+        end
+        i = argnum(name)
+        if i == 0
+            bck_violation!(fn, :signature, 0, bck_str("`", name, "` is not an argument of the method"))
+        elseif mode === :borrow || mode === :mut || mode === :move
+            fn.mode[i] = mode === :borrow ? M_BORROW : mode === :mut ? M_MUT : M_MOVE
+        else
+            s = Base.String(mode::Symbol)
+            j = Base.startswith(s, "into ") ? argnum(Symbol(s[6:end])) : 0
+            j == 0 && (bck_violation!(fn, :signature, 0, bck_str("`", name, "=", mode, "` is not a mode, or names no argument")); continue)
+            into[i] = j
+        end
+    end
+    # `into`: merge the groups, the stronger mode wins
+    for i = 1:n
+        into[i] == 0 && continue
+        gi, gj = fn.group[i], fn.group[into[i]]
+        (gi == 0 || gj == 0 || gi == gj) && continue
+        lo, hi = min(gi, gj), max(gi, gj)
+        fn.mode[lo] = max(fn.mode[lo], fn.mode[hi], M_MUT)
+        for k = 1:n
+            fn.group[k] == hi && (fn.group[k] = lo)
+        end
+    end
+    k = bck_kind(rt)
+    if k === BCK_PLAIN
+        fn.ret = RET_NONE
+    elseif k === BCK_SHARED
+        fn.ret = RET_SHARED
+    elseif ret > 0
+        # all arguments of this name may be plain or shared, then the result is as well
+        fn.ret = fn.group[ret] == 0 ? RET_NEW : fn.group[ret]
+    elseif ret == RET_SHARED
+        bck_violation!(fn, :signature, 0, bck_str("the result of type `", rt, "` is not immutable, so `ret=:static` cannot be true"))
+        fn.ret = RET_NEW
+    else
+        fn.ret = RET_NEW
+    end
+    return nothing
+end
+
+bck_trusted_reason(meta::BckMeta) = begin
+    for k = 1:2:(length(meta.parts) - 1)
+        name = meta.parts[k]
+        (name === :trusted || (isa(name, QuoteNode) && name.value === :trusted)) || continue
+        r = meta.parts[k+1]
+        return bck_str(isa(r, QuoteNode) ? r.value : r)
+    end
+    return ""
+end
+
+### callees
+
+function bck_param_types(mi::MethodInstance)
+    m = mi.def::Method
+    ps = (unwrap_unionall(mi.specTypes)::DataType).parameters
+    n = Int(m.nargs)
+    ts = Vector{Any}(undef, n)
+    for i = 1:n
+        if i == n && m.isva
+            rest = Any[ps[k] for k = n:length(ps)]
+            ts[i] = rewrap_unionall(Tuple{rest...}, mi.specTypes)
+        else
+            p = i <= length(ps) ? ps[i] : ps[end]
+            ts[i] = rewrap_unionall(unwrapva(p), mi.specTypes)
+        end
+    end
+    return ts
+end
+
+function bck_is_ctor(m::Method)
+    t = unwrap_unionall(m.sig)
+    isa(t, DataType) && length(t.parameters) >= 1 || return false
+    p = unwrap_unionall(t.parameters[1])
+    isa(p, TypeVar) && (p = p.ub)
+    return isa(p, Type) && p <: Type
+end
+
+# Closures, anonymous functions and the methods that lowering generates for keyword and default arguments
+function bck_is_generated(m::Method)
+    s = Base.String(m.name)
+    Base.startswith(s, "#") && return true
+    t = unwrap_unionall(m.sig)
+    if isa(t, DataType) && length(t.parameters) >= 1
+        p = unwrap_unionall(t.parameters[1])
+        p === typeof(Core.kwcall) && return true
+        isa(p, DataType) && Base.startswith(Base.String(p.name.name), "#") && !issingletontype(p) && return true
+    end
+    return false
+end
+
+# A method that lowering made for default arguments does not get the signature
+function bck_is_default(prog::BckProgram, m::Method)
+    t = unwrap_unionall(m.sig)::DataType
+    r = findall(rewrap_unionall(Tuple{t.parameters[1],Vararg{Any}}, m.sig), method_table(prog.interp); limit=-1)
+    r === nothing && return false
+    for match in r
+        o = match.method
+        o !== m && o.file === m.file && o.line == m.line && o.nargs > m.nargs && bck_method_meta(prog, o) !== nothing && return true
+    end
+    return false
+end
+
+bck_fn_name(prog::BckProgram, @nospecialize(sig), role::Symbol) = begin
+    s = bck_str(sig)
+    role === :call || (s = bck_str(role, "_", s))
+    s = bck_str(Base.join(Base.split(s), "_"))
+    return bck_str(s, "#", length(prog.fns) + 1)
+end
+
+function bck_init_params!(fn::BckFn, split::BitSet=BitSet())
+    for i = 1:length(fn.argtypes)
+        t = widenconst(fn.argtypes[i])
+        if i in split
+            fn.parts[i] = bck_split_param!(fn, i, t)
+            continue
+        end
+        k = bck_kind(t)
+        if t !== Bottom && t <: Ptr
+            # `N`: a `Ptr{T}` argument is good for one `T`
+            u = unwrap_unionall(t)
+            T = isa(u, DataType) ? u.parameters[1] : Any
+            nb = isa(T, DataType) && isbitstype(T) ? Core.sizeof(T) : 0
+            fn.params[i] = bck_newvar!(fn, false, -i; ptrk=0, ptrn=nb)
+            fn.group[i] = i
+        elseif k !== BCK_PLAIN
+            fn.params[i] = bck_newvar!(fn, k === BCK_SHARED, -i)
+            fn.group[i] = k === BCK_SHARED ? 0 : i
+        end
+    end
+end
+
+# After the groups are known
+function bck_link_params!(fn::BckFn)
+    for i = 1:length(fn.params)
+        g = fn.group[i]
+        g == 0 && continue
+        g == i || (fn.parent[bck_find(fn, fn.params[i])] = bck_find(fn, fn.params[g]))
+    end
+    for i = 1:length(fn.params)
+        g = fn.group[i]
+        g == i && (fn.pgroup[bck_find(fn, fn.params[i])] = g)
+    end
+    return nothing
+end
+
+function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller, idx::Int; model::Bool=false, split::BitSet=BitSet())
+    byrole = get(prog.bykey, mi, nothing)
+    if byrole === nothing
+        byrole = prog.bykey[mi] = IdDict{Any,Any}()
+    end
+    key = role
+    if !isempty(split)
+        key = Symbol(role, "_split_", Base.join(split, "_"))
+    end
+    r = get(byrole::IdDict{Any,Any}, key, nothing)
+    r === nothing || return r::BckFn
+    m = mi.def::Method
+    meta = bck_method_meta(prog, m)
+    status = model ? :model : meta !== nothing ? :checked : bck_is_base(m.module) ? :library : :checked
+    reason = ""
+    if meta !== nothing
+        reason = bck_trusted_reason(meta)
+        reason == "" || (status = :trusted)
+    end
+    annotated = meta !== nothing && role === :call
+    # The real functions behind these models allocate the result or check the length only once. (`foreach` does not.)
+    unsteady = m.module === Base && (m.name === :_model_map || m.name === :_model_sum || m.name === :_model_test ||
+                                     m.name === :_model_filter || m.name === :_model_sort!) && m.nargs >= 3
+    fn = BckFn(bck_fn_name(prog, mi.specTypes, role), mi, role, status, reason, bck_param_types(mi), m.isva,
+               annotated, caller, idx)
+    fn.unsteady = unsteady
+    byrole[key] = fn
+    push!(prog.fns, fn)
+    bck_init_params!(fn, split)
+    if role !== :call
+        for i = 1:length(fn.mode)
+            fn.mode[i] = role === :spawn ? M_MOVE : M_FIN
+        end
+    end
+    if meta === nothing && status === :checked && !model && role === :call && !bck_is_generated(m) && !bck_is_ctor(m) && !bck_is_default(prog, m)
+        bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` has no signature; define it with `@borrowck` or `@own`"))
+    end
+    if status === :trusted
+        rt = bck_return_type(prog, mi)
+        bck_apply_meta!(fn, meta::BckMeta, rt)
+        bck_link_params!(fn)
+        fn.fins = fn.ret == RET_NEW && bck_is_finalized(rt)
+        fn.done = true
+        push!(prog.trusted, (bck_str(m.name), mi.specTypes, reason))
+    end
+    return fn
+end
+
+function bck_return_type(prog::BckProgram, mi::MethodInstance)
+    frame = typeinf_frame(prog.interp, mi, false)
+    frame === nothing && return Any
+    return widenconst(ignorelimited(frame.result.result))
+end
+
+# An entry of the table that covers these argument types. The first one wins.
+function bck_table_entry(prog::BckProgram, @nospecialize(f), argtypes::Vector{Any})
+    key = isa(f, Type) ? unwrap_unionall(f) : f
+    isa(key, DataType) && (key = key.name)
+    entries = get(BCK_TRUSTED, key, nothing)
+    entries === nothing && return nothing
+    sig = Tuple{argtypes[2:end]...}
+    for e in entries
+        (isa(f, Type) ? Tuple{argtypes...} : sig) <: e.sig || continue
+        # Nobody else may have defined a method for these types
+        full = Tuple{argtypes...}
+        r = findall(full, method_table(prog.interp); limit=16)
+        r === nothing && return nothing
+        for m in r
+            bck_is_base(m.method.module) || return nothing
+        end
+        return e
+    end
+    return nothing
+end
+
+function bck_table_fn!(prog::BckProgram, e::BckTrusted, argtypes::Vector{Any}, @nospecialize(rt), caller, idx::Int)
+    k = bck_kind(rt)
+    byrole = get(prog.bykey, e, nothing)
+    byrole === nothing && (byrole = prog.bykey[e] = IdDict{Any,Any}())
+    key = Tuple{argtypes..., k === BCK_PLAIN ? Nothing : k === BCK_SHARED ? String : Any}
+    fn = get(byrole::IdDict{Any,Any}, key, nothing)
+    fn === nothing || return fn::BckFn
+    fn = BckFn(bck_fn_name(prog, Tuple{argtypes...}, :call), nothing, :call, :trusted, e.reason, copy(argtypes), false, true, caller, idx)
+    byrole[key] = fn
+    push!(prog.fns, fn)
+    push!(prog.trusted, (bck_str(bck_callee_name(argtypes[1])), Tuple{argtypes...}, e.reason))
+    bck_init_params!(fn)
+    n = length(argtypes)
+    modes = e.modes
+    linked = 0
+    modeof(i::Int) = isempty(modes) ? :borrow : modes[min(i - 1, length(modes))]
+    for i = 2:n
+        fn.group[i] == 0 && continue
+        m = modeof(i)
+        if m === :link
+            linked == 0 ? (linked = i) : (fn.group[i] = linked)
+        elseif isa(m, Int)
+            j = m > 0 ? m : -m
+            if m > 0 || bck_elements_tracked(argtypes[j+1])
+                # argument `i` goes into the region of argument `j`
+                j + 1 == i && continue
+                if fn.group[j+1] != 0
+                    g = fn.group[j+1]
+                    lo, hi = min(g, i), max(g, i)
+                    fn.mode[lo] = max(fn.mode[lo], fn.mode[hi], modeof(j + 1) === :mut ? M_MUT : M_BORROW)
+                    for q = 1:n
+                        fn.group[q] == hi && (fn.group[q] = lo)
+                    end
+                end
+            end
+        else
+            g = fn.group[i]
+            fn.mode[g] = max(fn.mode[g], m === :borrow ? M_BORROW : m === :mut ? M_MUT : M_MOVE)
+        end
+    end
+    r = e.ret
+    if k === BCK_PLAIN
+        fn.ret = RET_NONE
+    elseif k === BCK_SHARED
+        fn.ret = RET_SHARED
+    elseif r === :link
+        fn.ret = linked == 0 ? RET_NEW : linked
+    elseif isa(r, Int)
+        j = r > 0 ? r : -r
+        fn.ret = j < n && (r > 0 || bck_elements_tracked(argtypes[j+1])) && fn.group[j+1] != 0 ? fn.group[j+1] : RET_NEW
+    else
+        fn.ret = RET_NEW
+    end
+    fn.fins = fn.ret == RET_NEW && bck_is_finalized(rt)
+    bck_link_params!(fn)
+    fn.done = true
+    return fn
+end
+
+bck_is_finalized(@nospecialize t) = (t = unwrap_unionall(widenconst(t)); isa(t, DataType) && contains_is(BCK_FINALIZED, t.name))
+
+bck_callee_name(@nospecialize ft) = begin
+    f = singleton_type(ft)
+    f === nothing && isa(ft, DataType) && isType(ft) && (f = type_parameter(ft))
+    return f === nothing ? widenconst(ft) : f
+end
+
+### extraction
+
+mutable struct BckExtract{P<:BckProgram}
+    const prog::P
+    const fn::BckFn
+    const ir::IRCode
+    const vars::Vector{Int}     # for each statement
+    const start::Vector{Int}    # for each basic block
+    const handlers::Any
+    const wild::IdDict{Int,String}      # why a pointer is not usable
+    const globals::IdDict{Int,Any}
+    const upsilons::IdDict{Int,Vector{Int}}
+    const preserves::Vector{Tuple{Int,Any,Int}} # statement, value, token
+    const parts::IdDict{Int,BckParts}   # statements whose value is split
+    domtree::Union{Nothing,DomTree}
+    cur::Int
+    idx::Int
+end
+
+bck_cur(st::BckExtract) = st.fn.blocks[st.cur]
+function bck_newblock!(st::BckExtract, handler::Int)
+    push!(st.fn.blocks, BckBlock(handler))
+    return length(st.fn.blocks)
+end
+
+const NO_ARGS = Int[]
+function bck_emit!(st::BckExtract, kind::UInt8, dst::Int, args::Vector{Int}; fn=nothing, a::Int=0, b::Int=0, w::Bool=false)
+    op = BckOp(kind, st.idx, dst, args, fn, a, b, w)
+    push!(bck_cur(st).ops, op)
+    return nothing
+end
+
+function bck_bad!(st::BckExtract, rule::Symbol, msg::String, args::Vector{Any}=Any[], dst::Int=st.vars[st.idx])
+    bck_violation!(st.fn, rule, st.idx, msg)
+    vs = Int[]
+    for x in args
+        bck_variables!(vs, st, x)
+    end
+    dst > 0 && push!(vs, dst)
+    dst > 0 && bck_emit!(st, OP_ALLOC, dst, NO_ARGS)
+    isempty(vs) || bck_emit!(st, OP_TAINT, 0, vs)
+    return nothing
+end
+
+function bck_constvar(st::BckExtract, @nospecialize val)
+    # A tracked value that is a literal, or a global constant, can be reached by everyone
+    k = bck_kind(Core.Typeof(val))
+    k === BCK_PLAIN && return 0
+    k === BCK_TRACKED && return V_GLOBAL
+    fn = st.fn
+    v = get(fn.constants, val, 0)
+    v == 0 || return v
+    # The same value is the same object in all functions
+    n = 0
+    for i = 1:length(st.prog.constants)
+        st.prog.constants[i] === val && (n = i)
+    end
+    n == 0 && (push!(st.prog.constants, val); n = length(st.prog.constants))
+    v = fn.constants[val] = bck_newvar!(fn, true, 0)
+    push!(fn.blocks[1].ops, BckOp(OP_GLOBAL, 0, v, NO_ARGS, nothing, n, 0, false))
+    return v
+end
+
+# The parts of a value that is split, or nothing
+function bck_parts(st::BckExtract, @nospecialize x)
+    isa(x, SSAValue) && return get(st.parts, x.id, nothing)
+    isa(x, Argument) && return st.fn.parts[x.n]::Union{Nothing,BckParts}
+    return nothing
+end
+
+# The variables that represent an operand
+function bck_variables!(vs::Vector{Int}, st::BckExtract, @nospecialize x)
+    p = bck_parts(st, x)
+    if p !== nothing
+        bck_each_part(v -> push!(vs, v), p)
+    else
+        v = bck_lookup(st, x)
+        v > 0 && push!(vs, v)
+    end
+    return vs
+end
+
+# The variable for an operand, 0 if it holds no reference, or one of the `V_` constants
+function bck_lookup(st::BckExtract, @nospecialize x)
+    if isa(x, SSAValue)
+        haskey(st.parts, x.id) && return V_SPLIT
+        return st.vars[x.id]
+    elseif isa(x, Argument)
+        st.fn.parts[x.n] === nothing || return V_SPLIT
+        return st.fn.params[x.n]
+    elseif isa(x, GlobalRef)
+        t = argextype(x, st.ir)
+        isa(t, Const) && return bck_constvar(st, t.val)
+        return bck_kind(t) === BCK_PLAIN && issingletontype(widenconst(t)) ? 0 : V_GLOBAL
+    elseif isa(x, QuoteNode)
+        return bck_constvar(st, x.value)
+    elseif isa(x, Expr) || isa(x, SlotNumber)
+        return 0
+    else
+        return bck_constvar(st, x)
+    end
+end
+
+# The same for an operand that is used. Reports what may not be used.
+function bck_use!(st::BckExtract, @nospecialize x)
+    v = bck_lookup(st, x)
+    v >= 0 && return v
+    if v == V_SPLIT
+        vs = bck_variables!(Int[], st, x)
+        t = bck_newvar!(st.fn, false, isa(x, SSAValue) ? x.id : -(x::Argument).n)
+        bck_copy!(st, t, vs)
+        return t
+    end
+    if v == V_EXCEPTION
+        bck_violation!(st.fn, :unsupported, st.idx, "the caught exception is used; it may refer to anything")
+    elseif v == V_GLOBAL
+        what = isa(x, SSAValue) ? get(st.globals, x.id, x) : x
+        isa(what, GlobalRef) && (what = bck_str("the global `", what.name, "`"))
+        isa(what, Union{Bool,String}) || (what = "a literal in the code")
+        bck_violation!(st.fn, :shared_state, st.idx,
+            bck_str(what, " is used, but it is neither constant and immutable nor synchronized, and every task can reach it"))
+    else
+        return V_WILDPTR
+    end
+    return 0
+end
+
+function bck_uses!(st::BckExtract, args::Vector{Any}, from::Int=1, to::Int=length(args))
+    vs = Int[]
+    for i = from:to
+        v = bck_use!(st, args[i])
+        v > 0 && st.fn.ptrk[v] == -1 && push!(vs, v)
+    end
+    return vs
+end
+
+bck_type(st::BckExtract, @nospecialize x) = argextype(x, st.ir)
+
+# `dst` refers to a new object that is independent of all others
+bck_fresh!(st::BckExtract, dst::Int) = (dst > 0 && bck_emit!(st, OP_ALLOC, dst, NO_ARGS); nothing)
+
+# `dst` is one of `vs`, or an immutable value that consists of them
+function bck_copy!(st::BckExtract, dst::Int, vs::Vector{Int})
+    dst > 0 || return nothing
+    if isempty(vs)
+        bck_emit!(st, OP_ALLOC, dst, NO_ARGS)
+    else
+        bck_emit!(st, OP_COPY, dst, vs)
+    end
+    return nothing
+end
+
+function bck_reads!(st::BckExtract, args::Vector{Any}, from::Int, dst::Int)
+    for i = from:length(args)
+        bck_lookup(st, args[i]) == V_EXCEPTION && continue # its type may be asked for
+        v = bck_use!(st, args[i])
+        v > 0 && st.fn.ptrk[v] == -1 && bck_emit!(st, OP_READ, 0, Int[v])
+    end
+    bck_fresh!(st, dst)
+end
+
+# Is this `boundscheck` argument on? `Expr(:boundscheck)` is, unless a caller has `@inbounds`, which is a violation there.
+function bck_checked(st::BckExtract, @nospecialize x)
+    x === true && return true
+    while isa(x, SSAValue)
+        s = st.ir[x][:stmt]
+        isexpr(s, :boundscheck) && return isempty(s.args) || s.args[1] !== false
+        isa(s, PhiNode) && return false
+        isa(s, SSAValue) || isa(s, Bool) || return false
+        x = s
+    end
+    return x === true
+end
+
+function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=nothing, @nospecialize(givenrt=Any))
+    fn.done = true
+    mi = fn.mi::MethodInstance
+    m = mi.def::Method
+    if isdefined(m, :generator)
+        bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` is a generated function"))
+        return bck_giveup!(fn)
+    end
+    if isdefined(m, :ccallable) || !isdefined(m, :source)
+        bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` has no Julia code"))
+        return bck_giveup!(fn)
+    end
+    ir, rt = given, givenrt
+    if ir === nothing
+        ir, rt = typeinf_ircode(prog.interp, mi, "CC: COMPACT_1")
+        if ir === nothing
+            bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` cannot be inferred"))
+            return bck_giveup!(fn)
+        end
+    end
+    fn.ir = ir
+    meta = fn.annotated ? bck_method_meta(prog, m)::BckMeta : nothing
+    if meta === nothing
+        k = bck_kind(rt)
+        fn.ret = k === BCK_PLAIN ? RET_NONE : k === BCK_SHARED ? RET_SHARED : RET_NEW
+    else
+        bck_apply_meta!(fn, meta, rt)
+    end
+    bck_link_params!(fn)
+
+    n = length(ir.stmts)
+    nb = length(ir.cfg.blocks)
+    st = BckExtract(prog, fn, ir, zeros_int(n), zeros_int(nb), compute_trycatch(ir), IdDict{Int,String}(),
+        IdDict{Int,Any}(), IdDict{Int,Vector{Int}}(), Tuple{Int,Any,Int}[],
+        IdDict{Int,BckParts}(), nothing, 1, 0)
+    fn.vars = st.vars
+    push!(fn.blocks, BckBlock(0)) # defines the constants
+    for b = 1:nb
+        st.start[b] = bck_newblock!(st, 0)
+        fn.blocks[st.start[b]].bb = b
+    end
+    push!(fn.blocks[1].succs, st.start[1])
+    # a variable for each statement that may hold a reference
+    for idx = 1:n
+        stmt = ir.stmts[idx][:stmt]
+        t = widenconst(ir.stmts[idx][:type])
+        if stmt === nothing || isa(stmt, Union{GotoNode,GotoIfNot,ReturnNode,EnterNode,UpsilonNode})
+            continue
+        elseif isexpr(stmt, :the_exception)
+            st.vars[idx] = V_EXCEPTION
+        elseif isa(stmt, GlobalRef)
+            st.vars[idx] = bck_lookup(st, stmt)
+            st.globals[idx] = stmt
+        elseif isa(stmt, QuoteNode)
+            st.vars[idx] = bck_lookup(st, stmt)
+        elseif isa(stmt, SSAValue) || isa(stmt, Argument)
+            st.vars[idx] = bck_lookup(st, stmt)
+        elseif isa(stmt, PiNode) && bck_lookup(st, stmt.val) < 0
+            st.vars[idx] = bck_lookup(st, stmt.val)
+        elseif t !== Bottom && t <: Ptr
+            st.vars[idx] = V_WILDPTR
+            st.wild[idx] = "the pointer has no known origin"
+        elseif isa(stmt, Expr) && (stmt.head === :gc_preserve_begin || stmt.head === :enter)
+        else
+            k = bck_kind(t)
+            k === BCK_PLAIN || (st.vars[idx] = bck_newvar!(fn, k === BCK_SHARED, idx))
+            if isa(stmt, PhiCNode)
+                for u in stmt.values
+                    isa(u, SSAValue) && push!(get!(Vector{Int}, st.upsilons, u.id), idx)
+                end
+            end
+        end
+    end
+    # A result that nobody uses needs no variable. (Inference gives it the type `Any`.)
+    used = falses(n)
+    for idx = 1:n, u in userefs(ir.stmts[idx][:stmt])
+        x = u[]
+        isa(x, SSAValue) && (used[x.id] = true)
+    end
+    for idx = 1:n
+        used[idx] || !isexpr(ir.stmts[idx][:stmt], :call) || (st.vars[idx] = 0)
+    end
+    for b = 1:nb
+        bck_extract_block!(st, b)
+    end
+    # A few operations fix regions that are not changed any more
+    bck_ret_regions!(fn)
+    return nothing
+end
+
+# Nothing is known about this function. It is only used in programs that are not proven.
+function bck_giveup!(fn::BckFn)
+    bck_link_params!(fn)
+    push!(fn.blocks, BckBlock(0))
+    fn.blocks[1].term = 0x02
+    fn.ret == RET_NONE && fn.role === :call && (fn.ret = RET_NEW)
+    return nothing
+end
+
+function bck_ret_regions!(fn::BckFn)
+    fn.ret == RET_NEW && !fn.annotated || return
+    first_ = 0
+    for b in fn.blocks
+        (b.term == 0x01 && b.retv > 0 && !fn.shared[b.retv]) || continue
+        first_ == 0 ? (first_ = b.retv) : bck_union!(fn, first_, b.retv, b.retidx)
+    end
+end
+
+function bck_handler(st::BckExtract, idx::Int)
+    h = st.handlers === nothing ? nothing : gethandler(st.handlers, idx)
+    h === nothing && return 0
+    dest = (st.ir.stmts[h.enter_idx][:stmt]::EnterNode).catch_dest
+    return dest == 0 ? 0 : st.start[dest]
+end
+
+function bck_extract_block!(st::BckExtract, bb::Int)
+    ir = st.ir
+    fn = st.fn
+    range = ir.cfg.blocks[bb].stmts
+    st.cur = st.start[bb]
+    bck_cur(st).handler = isempty(range) ? 0 : bck_handler(st, first(range))
+    for idx in range
+        st.idx = idx
+        h = bck_handler(st, idx)
+        if h != bck_cur(st).handler
+            nxt = bck_newblock!(st, h)
+            push!(bck_cur(st).succs, nxt)
+            st.cur = nxt
+        end
+        stmt = ir.stmts[idx][:stmt]
+        if isa(stmt, GotoNode)
+            bck_edge!(st, bb, stmt.label)
+            return
+        elseif isa(stmt, GotoIfNot)
+            c = bck_use!(st, stmt.cond)
+            c > 0 && bck_emit!(st, OP_READ, 0, Int[c])
+            if stmt.dest != bb + 1
+                bck_branch!(st, bb, Int[bb + 1, stmt.dest])
+            else
+                bck_edge!(st, bb, bb + 1)
+            end
+            return
+        elseif isa(stmt, ReturnNode)
+            b = bck_cur(st)
+            b.retidx = idx
+            if isdefined(stmt, :val)
+                b.term = 0x01
+                v = bck_use!(st, stmt.val)
+                bck_return!(st, v)
+            else
+                b.term = 0x02
+            end
+            return
+        elseif isa(stmt, EnterNode)
+            isdefined(stmt, :scope) && bck_bad!(st, :unsupported, "dynamic scopes are not supported", Any[stmt.scope])
+            if stmt.catch_dest != 0
+                # What the handler gets from inside of the block has to exist from its first operation on
+                for q in ir.cfg.blocks[stmt.catch_dest].stmts
+                    isa(ir.stmts[q][:stmt], PhiCNode) && bck_fresh!(st, st.vars[q])
+                end
+            end
+        else
+            bck_statement!(st, idx, stmt)
+        end
+    end
+    bb < length(ir.cfg.blocks) ? bck_edge!(st, bb, bb + 1) : (bck_cur(st).term = 0x02)
+    return
+end
+
+function bck_return!(st::BckExtract, v::Int)
+    fn = st.fn
+    b = bck_cur(st)
+    fn.ret == RET_NONE && return
+    v == V_WILDPTR && (v = 0)
+    if v == 0
+        v = bck_newvar!(fn, true, st.idx)
+        bck_emit!(st, OP_ALLOC, v, NO_ARGS)
+    end
+    if fn.ret == RET_SHARED && !fn.shared[v]
+        t = bck_newvar!(fn, true, st.idx)
+        bck_emit!(st, OP_COPY, t, Int[v])
+        v = t
+    end
+    b.retv = v
+    return
+end
+
+# The assignments of the phi nodes of `to`, at the end of the current block
+function bck_phi_copies!(st::BckExtract, from::Int, to::Int)
+    ir = st.ir
+    fn = st.fn
+    dsts = Int[]; srcs = Int[]
+    for idx in ir.cfg.blocks[to].stmts
+        stmt = ir.stmts[idx][:stmt]
+        isa(stmt, PhiNode) || (stmt === nothing && continue; break)
+        d = st.vars[idx]
+        d > 0 || continue
+        st.idx = idx
+        v = 0
+        for k = 1:length(stmt.edges)
+            stmt.edges[k] == from && isassigned(stmt.values, k) && (v = bck_use!(st, stmt.values[k]))
+        end
+        v == V_WILDPTR && (v = 0)
+        push!(dsts, d); push!(srcs, v)
+    end
+    parallel = false
+    for s in srcs, d in dsts
+        s == d && (parallel = true)
+    end
+    if parallel
+        for k = 1:length(srcs)
+            srcs[k] == 0 && continue
+            t = bck_newvar!(fn, fn.shared[srcs[k]], fn.ssa[srcs[k]])
+            bck_emit!(st, OP_COPY, t, Int[srcs[k]])
+            srcs[k] = t
+        end
+    end
+    for k = 1:length(srcs)
+        bck_copy!(st, dsts[k], srcs[k] == 0 ? NO_ARGS : Int[srcs[k]])
+    end
+    return !isempty(dsts)
+end
+
+function bck_edge!(st::BckExtract, from::Int, to::Int)
+    bck_phi_copies!(st, from, to)
+    push!(bck_cur(st).succs, st.start[to])
+    return
+end
+
+function bck_branch!(st::BckExtract, from::Int, tos::Vector{Int})
+    src = st.cur
+    for to in tos
+        h = bck_handler(st, first(st.ir.cfg.blocks[to].stmts))
+        e = bck_newblock!(st, h)
+        st.cur = e
+        push!(st.fn.blocks[src].succs, e)
+        bck_edge!(st, from, to)
+    end
+    return
+end
+
+function bck_statement!(st::BckExtract, idx::Int, @nospecialize(stmt))
+    dst = st.vars[idx]
+    if isa(stmt, GlobalRef)
+        # Pure functions do not count as a use, but the global can change
+        t = bck_type(st, stmt)
+        isa(t, Const) || issingletontype(widenconst(t)) ||
+            bck_violation!(st.fn, :shared_state, idx, bck_str("the global `", stmt.name, "` is not constant"))
+        return
+    elseif isa(stmt, Union{SSAValue,Argument}) || isa(stmt, PiNode) && bck_parts(st, stmt.val) !== nothing
+        p = bck_parts(st, isa(stmt, PiNode) ? stmt.val : stmt)
+        p === nothing || (st.parts[idx] = p)
+        return
+    elseif stmt === nothing || isa(stmt, Union{PhiNode,PhiCNode,QuoteNode})
+        return
+    elseif isa(stmt, PiNode)
+        dst > 0 || return
+        v = bck_use!(st, stmt.val)
+        v == V_WILDPTR && return
+        if v > 0 && st.fn.ptrk[v] != -1
+            st.vars[idx] = v
+            return
+        end
+        bck_copy!(st, dst, v > 0 ? Int[v] : NO_ARGS)
+    elseif isa(stmt, UpsilonNode)
+        for q in get(st.upsilons, idx, NO_ARGS)
+            d = st.vars[q]
+            d > 0 || continue
+            v = isdefined(stmt, :val) ? bck_use!(st, stmt.val) : 0
+            bck_copy!(st, d, v > 0 ? Int[v] : NO_ARGS)
+        end
+    elseif isa(stmt, Expr)
+        bck_expr!(st, idx, stmt, dst)
+    else
+        bck_fresh!(st, dst) # a literal
+    end
+    return
+end
+
+function bck_expr!(st::BckExtract, idx::Int, stmt::Expr, dst::Int)
+    head, args = stmt.head, stmt.args
+    ir = st.ir
+    if head === :call
+        bck_call!(st, idx, args, ir.stmts[idx][:info], dst)
+    elseif head === :new
+        t = widenconst(bck_type(st, args[1]))
+        T = isType(t) ? type_parameter(t) : Any
+        bck_new!(st, T, args, dst)
+    elseif head === :splatnew
+        vs = bck_uses!(st, args, 2)
+        T = ir.stmts[idx][:type]
+        bck_may_create(st, unwrap_unionall(widenconst(T))) ||
+            return bck_bad!(st, :unsupported, bck_str("a `", T, "` is created without its constructor"), args)
+        if ismutabletype(unwrap_unionall(widenconst(T)))
+            dst > 0 && bck_emit!(st, OP_ALLOC, dst, vs)
+        else
+            bck_copy!(st, dst, vs)
+        end
+    elseif head === :gc_preserve_begin
+        for a in args
+            v = bck_use!(st, a)
+            (v > 0 && st.fn.ptrk[v] == -1) || continue
+            k = bck_newvar!(st.fn, st.fn.shared[v], idx; token=true)
+            bck_emit!(st, OP_PRES, k, Int[v])
+            push!(st.preserves, (idx, bck_base(st, a), k))
+        end
+    elseif head === :gc_preserve_end
+        tok = args[1]
+        for (i, _, k) in st.preserves
+            isa(tok, SSAValue) && i == tok.id && bck_emit!(st, OP_UNPRES, 0, Int[k])
+        end
+    elseif head === :isdefined || head === :throw_undef_if_not || head === :static_parameter ||
+           head === :boundscheck || head === :leave || head === :pop_exception || head === :loopinfo ||
+           head === :meta || head === :inbounds || head === :code_coverage_effect || head === :aliasscope ||
+           head === :popaliasscope || head === :latestworld
+        bck_fresh!(st, dst)
+    elseif head === :foreigncall
+        name = args[1]
+        isa(name, QuoteNode) && (name = name.value)
+        isexpr(name, :tuple) && (name = name.args[1])
+        isa(name, QuoteNode) && (name = name.value)
+        bck_bad!(st, :unsupported, bck_str("`ccall` of `", name, "` is not checked; wrap it in a function with `@own trusted=:reason`"),
+                 args[6:end])
+    elseif head === :cfunction
+        bck_bad!(st, :unsupported, "`@cfunction` is not supported")
+    elseif head === :new_opaque_closure
+        bck_bad!(st, :unsupported, "opaque closures are not supported", args)
+    else
+        bck_bad!(st, :unsupported, bck_str("`", head, "` expressions are not supported"), args)
+    end
+    return
+end
+
+# Represent the immutable value of type `T` with the fields `args[2:end]` by its parts, if that makes sense
+function bck_split!(st::BckExtract, @nospecialize(T), args::Vector{Any}, dst::Int)
+    (dst > 0 && dst == st.vars[st.idx] && !st.fn.shared[dst] && bck_splittable(T)) || return false
+    length(args) - 1 <= fieldcount(T) || return false
+    fields = Any[]
+    for i = 1:fieldcount(T)
+        x = i < length(args) ? args[i+1] : nothing
+        p = i < length(args) ? bck_parts(st, x) : nothing
+        if p !== nothing
+            push!(fields, p)
+        else
+            v = i < length(args) ? bck_use!(st, x) : 0
+            push!(fields, v > 0 && st.fn.ptrk[v] == -1 ? v : 0)
+        end
+    end
+    st.parts[st.idx] = BckParts(T, fields)
+    return true
+end
+
+function bck_new!(st::BckExtract, @nospecialize(T), args::Vector{Any}, dst::Int)
+    bck_split!(st, T, args, dst) && return
+    vs = bck_uses!(st, args, 2)
+    U = unwrap_unionall(T)
+    if dst <= 0
+        isa(U, DataType) && contains_is(BCK_SYNC, U.name) || return
+        dst = bck_newvar!(st.fn, true, st.idx)
+    end
+    if !isa(U, DataType) || isabstracttype(U)
+        return bck_bad!(st, :unsupported, "the type of a new object is not known", args)
+    end
+    if bck_has_pointer(U)
+        return bck_bad!(st, :unsupported, bck_str("a `", T, "` is created. It has a pointer, so only functions with `@own trusted=:reason` may do that"), args)
+    end
+    if !bck_may_create(st, U)
+        return bck_bad!(st, :unsupported, bck_str("a `", T, "` is created without its constructor"), args)
+    end
+    if contains_is(BCK_SYNC, U.name) && !isempty(vs)
+        return bck_bad!(st, :unsupported, bck_str("a `", T, "` is created without its constructor"), args)
+    end
+    if st.fn.shared[dst]
+        # a shared object cannot refer to a tracked one
+        for v in vs
+            st.fn.shared[v] || return bck_bad!(st, :unsupported, bck_str("a tracked value is stored in a new `", T, "`, which tasks can share"), args)
+        end
+    end
+    if ismutabletype(U)
+        bck_emit!(st, OP_ALLOC, dst, vs)
+    else
+        bck_copy!(st, dst, vs)
+    end
+    return
+end
+
+# A mutable object with a pointer in it belongs to the trusted functions that use this pointer. Only they create and change
+# such objects, so that they can rely on what they put there. (This does not help for types that are plain bits: anybody
+# can make these, for example by reading memory that is not initialized.)
+function bck_has_pointer(@nospecialize U)
+    U = unwrap_unionall(U)
+    isa(U, DataType) && !isabstracttype(U) && !bck_is_base(U.name.module) || return false
+    (isbitstype(U) || Base.startswith(Base.String(U.name.name), "#")) && return false
+    for t in U.types
+        isa(t, Type) && t !== Bottom && t <: Ptr && return true
+    end
+    return false
+end
+
+# Types of Base have invariants, so only their constructors may create objects
+function bck_may_create(st::BckExtract, @nospecialize U)
+    isa(U, DataType) || return false
+    U.name === Tuple.name && return true
+    bck_has_pointer(U) && return false
+    m = (st.fn.mi::MethodInstance).def::Method
+    return !contains_is(BCK_GUARDED, U.name) && (!bck_is_base(U.name.module) || bck_is_base(m.module))
+end
+
+# The value behind a `PiNode`
+function bck_base(st::BckExtract, @nospecialize x)
+    while isa(x, SSAValue)
+        s = st.ir[x][:stmt]
+        if isa(s, PiNode)
+            x = s.val
+        elseif isa(s, SSAValue) || isa(s, Argument)
+            x = s
+        else
+            break
+        end
+    end
+    return x
+end
+
+### field and memory access
+
+function bck_object_type(st::BckExtract, @nospecialize x)
+    t = unwrap_unionall(widenconst(bck_type(st, x)))
+    return isa(t, DataType) && !isabstracttype(t) ? t : nothing
+end
+
+function bck_getfield!(st::BckExtract, args::Vector{Any}, dst::Int)
+    # getfield(x, name, [order], [boundscheck])
+    x = args[2]
+    bck_lookup(st, x) == V_EXCEPTION && return bck_bad!(st, :unsupported, "the caught exception is used; it may refer to anything")
+    fc = length(args) >= 3 ? bck_type(st, args[3]) : Any
+    for i = 4:length(args)
+        t = bck_type(st, args[i])
+        if (widenconst(t) === Bool) && !isa(fc, Const) && !bck_checked(st, args[i])
+            bck_violation!(st.fn, :bounds, st.idx, "a field or tuple element is accessed without a bounds check")
+        end
+    end
+    xt = widenconst(bck_type(st, x))
+    p = bck_parts(st, x)
+    if p !== nothing && isa(fc, Const)
+        f = try_compute_fieldidx(p.type, fc.val)
+        if f !== nothing
+            y = p.fields[f]
+            if isa(y, BckParts)
+                st.parts[st.idx] = y
+            elseif dst > 0
+                if y > 0 && st.fn.shared[y] == st.fn.shared[dst]
+                    st.vars[st.idx] = y
+                else
+                    bck_copy!(st, dst, y > 0 ? Int[y] : NO_ARGS)
+                end
+            end
+            return
+        end
+    end
+    if xt === Module
+        isa(bck_type(st, SSAValue(st.idx)), Const) || return bck_bad!(st, :shared_state, "a global that is not constant is read")
+        return bck_fresh!(st, dst)
+    end
+    v = bck_use!(st, x)
+    v > 0 || return bck_fresh!(st, dst)
+    st.fn.ptrk[v] == -1 || return bck_fresh!(st, dst)
+    ts = uniontypes(unwrap_unionall(xt))
+    for t in ts
+        t = unwrap_unionall(t)
+        isa(t, DataType) && !isabstracttype(t) || return bck_bad!(st, :unsupported, "a field of an object of unknown type is accessed", args)
+        bck_kind(t) === BCK_PLAIN && continue
+        if contains_is(BCK_GUARDED, t.name) && !(bck_is_array(t) || bck_is_memoryref(t) || t <: Base.SubArray)
+            f = isa(fc, Const) ? try_compute_fieldidx(t, fc.val) : nothing
+            f !== nothing && bck_kind(fieldtype(t, f)) !== BCK_TRACKED && !(fieldtype(t, f) <: Ptr) ||
+                return bck_bad!(st, :unsupported, bck_str("a field of a `", t, "` is used, on which functions of Base rely"), args)
+        end
+        t === Task && return bck_bad!(st, :unsupported, "a field of a task is read; use `fetch`, `wait` or `istaskdone`", args)
+        if st.fn.shared[v] && ismutabletype(t) && t !== String
+            f = isa(fc, Const) ? try_compute_fieldidx(t, fc.val) : nothing
+            f === nothing && return bck_bad!(st, :unsupported, bck_str("an unknown field of a `", t, "` is accessed, which tasks can share"), args)
+            if !isfieldatomic(t, f) && !isconst(t, f)
+                return bck_bad!(st, :unsupported, bck_str("the field `", fieldname(t, f), "` of a `", t, "` is accessed without synchronization"), args)
+            end
+        end
+    end
+    if dst > 0
+        if st.fn.shared[v] && !st.fn.shared[dst]
+            return bck_bad!(st, :unsupported, "a tracked value is taken out of an object that tasks can share", args)
+        end
+        bck_emit!(st, OP_LOAD, dst, Int[v])
+    else
+        bck_emit!(st, OP_READ, 0, Int[v])
+    end
+    return
+end
+
+# The effect of writing the value `w` to a location in `x`
+function bck_write_effect!(st::BckExtract, @nospecialize(x), @nospecialize(w), atomic::Bool, args::Vector{Any})
+    v = bck_use!(st, x)
+    v > 0 || return
+    q = bck_use!(st, w)
+    q > 0 && st.fn.ptrk[q] != -1 && (q = 0) # it is plain data once it is in memory
+    if st.fn.shared[v]
+        atomic || return bck_bad!(st, :shared_state, "an object that tasks can share is changed without synchronization", args, 0)
+        q > 0 && !st.fn.shared[q] && return bck_bad!(st, :unsupported, "a tracked value is stored in an object that tasks can share", args, 0)
+        q > 0 ? bck_emit!(st, OP_STORE, 0, Int[v, q]) : bck_emit!(st, OP_READ, 0, Int[v])
+    elseif q > 0
+        bck_emit!(st, OP_STORE, 0, Int[v, q])
+    else
+        bck_emit!(st, OP_WRITE, 0, Int[v])
+    end
+    return
+end
+
+function bck_setfield!(st::BckExtract, args::Vector{Any}, dst::Int)
+    x, w = args[2], args[4]
+    t = bck_object_type(st, x)
+    fc = bck_type(st, args[3])
+    f = t !== nothing && isa(fc, Const) ? try_compute_fieldidx(t, fc.val) : nothing
+    if f === nothing
+        return bck_bad!(st, :unsupported, "an unknown field, or one of an object of unknown type, is changed", args)
+    end
+    contains_is(BCK_GUARDED, (t::DataType).name) &&
+        return bck_bad!(st, :unsupported, bck_str("a field of a `", t, "` is changed, on which functions of Base rely"), args)
+    bck_has_pointer(t) &&
+        return bck_bad!(st, :unsupported, bck_str("a field of a `", t, "` is changed. It has a pointer, so only functions with `@own trusted=:reason` may do that"), args)
+    t === Task && fieldname(t, f) !== :sticky && return bck_bad!(st, :unsupported, "a field of a task is changed", args)
+    bck_write_effect!(st, x, w, isfieldatomic(t, f), args)
+    if dst > 0
+        q = bck_use!(st, w)
+        bck_copy!(st, dst, q > 0 ? Int[q] : NO_ARGS)
+    end
+    return
+end
+
+### builtins
+
+const BCK_BAD_INTRINSICS = Any[Intrinsics.pointerref, Intrinsics.pointerset, Intrinsics.atomic_pointerref,
+    Intrinsics.atomic_pointerset, Intrinsics.atomic_pointerswap, Intrinsics.atomic_pointermodify,
+    Intrinsics.atomic_pointerreplace, Intrinsics.llvmcall, Intrinsics.cglobal]
+
+function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{Any}, @nospecialize(info::CallInfo), dst::Int)
+    if isa(f, IntrinsicFunction)
+        if contains_is(BCK_BAD_INTRINSICS, f)
+            return bck_bad!(st, :unsupported, bck_str("`", f, "` is not supported"), args)
+        elseif f === Intrinsics.bitcast && length(args) == 3
+            v = bck_lookup(st, args[3])
+            t = widenconst(st.ir.stmts[idx][:type])
+            v > 0 && st.fn.ptrk[v] != -1 && t !== Bottom && t <: Ptr && bck_cast!(st, idx, args[3])
+        end
+        return bck_fresh!(st, dst)
+    elseif f === Core.getfield
+        return bck_getfield!(st, args, dst)
+    elseif f === Core.setfield! && length(args) >= 4
+        return bck_setfield!(st, args, dst)
+    elseif f === Core.tuple
+        bck_split!(st, widenconst(st.ir.stmts[idx][:type]), args, dst) && return
+        return bck_copy!(st, dst, bck_uses!(st, args, 2))
+    elseif f === typeassert || f === compilerbarrier
+        x = args[f === typeassert ? 2 : 3]
+        if bck_lookup(st, x) == V_EXCEPTION
+            return bck_bad!(st, :unsupported, "the caught exception is used; it may refer to anything")
+        end
+        return bck_copy!(st, dst, bck_uses!(st, Any[x]))
+    elseif f === ifelse && length(args) == 4
+        return bck_copy!(st, dst, bck_uses!(st, args, 3))
+    elseif f === (===) || f === isa || f === typeof || f === isdefined || f === nfields || f === Core.sizeof ||
+           f === donotdelete || f === throw || f === memoryrefoffset || f === fieldtype || f === apply_type || f === (<:) ||
+           f === Core.throw_methoderror || f === memoryref_isassigned || f === Core._typevar || f === Core.isdefinedglobal
+        if f === memoryref_isassigned && !bck_checked(st, args[end])
+            bck_violation!(st.fn, :bounds, idx, "an element is accessed without a bounds check")
+        end
+        return bck_reads!(st, args, 2, dst)
+    elseif f === getglobal
+        isa(st.ir.stmts[idx][:type], Const) || return bck_bad!(st, :shared_state, "a global that is not constant is read")
+        c = bck_constvar(st, (st.ir.stmts[idx][:type]::Const).val)
+        c == V_GLOBAL && (st.vars[idx] = V_GLOBAL)
+        return c == V_GLOBAL ? nothing : bck_fresh!(st, dst)
+    elseif f === setglobal! || f === Core.swapglobal! || f === Core.modifyglobal! || f === Core.replaceglobal! || f === Core.setglobalonce!
+        return bck_bad!(st, :shared_state, "a global is changed", args)
+    elseif f === Core.memorynew
+        return dst > 0 ? bck_emit!(st, OP_ALLOC, dst, NO_ARGS) : nothing
+    elseif f === memoryrefnew
+        if length(args) >= 4 && !bck_checked(st, args[4])
+            bck_violation!(st.fn, :bounds, idx, "a reference to an element is made without a bounds check")
+        end
+        return bck_copy!(st, dst, bck_uses!(st, args, 2, 2))
+    elseif f === memoryrefget && length(args) == 4
+        bck_checked(st, args[4]) || bck_violation!(st.fn, :bounds, idx, "an element is read without a bounds check")
+        v = bck_use!(st, args[2])
+        v > 0 || return bck_fresh!(st, dst)
+        return dst > 0 ? bck_emit!(st, OP_LOAD, dst, Int[v]) : bck_emit!(st, OP_READ, 0, Int[v])
+    elseif f === memoryrefset! && length(args) == 5
+        bck_checked(st, args[5]) || bck_violation!(st.fn, :bounds, idx, "an element is changed without a bounds check")
+        bck_write_effect!(st, args[2], args[3], false, args)
+        return dst > 0 ? bck_copy!(st, dst, bck_uses!(st, args, 3, 3)) : nothing
+    elseif f === Core._apply_iterate
+        return bck_apply!(st, idx, args, info, dst)
+    elseif f === Core.invoke
+        if isa(info, InvokeCallInfo)
+            return bck_match_call!(st, idx, args[2:2] => args[4:end], info.match, info.edge, dst)
+        end
+    elseif f === Core._task || f === Core.finalizer
+        return bck_bad!(st, :unsupported, bck_str("`", f, "` is only supported through its wrapper in Base"), args)
+    end
+    return bck_bad!(st, :unsupported, bck_str("the builtin `", f, "` is not supported"), args)
+end
+
+### calls
+
+bck_inbounds(st::BckExtract, idx::Int) = has_flag(st.ir.stmts[idx][:flag], IR_FLAG_INBOUNDS)
+
+function bck_call!(st::BckExtract, idx::Int, args::Vector{Any}, @nospecialize(info::CallInfo), dst::Int)
+    ft = bck_type(st, args[1])
+    f = singleton_type(ft)
+    f === nothing && isa(ft, Const) && (f = ft.val)
+    if isa(f, Union{Builtin,IntrinsicFunction})
+        return bck_builtin!(st, idx, f, args, info, dst)
+    end
+    isa(info, MethodResultPure) && (info = info.info)
+    argtypes = Any[widenconst(bck_type(st, a)) for a in args]
+    f === nothing && isType(argtypes[1]) && (f = type_parameter(argtypes[1]))
+    if f !== nothing
+        # their constructors do nothing else
+        if (f === Base.Generator && length(args) == 3 || f === Base.Iterators.Filter && length(args) == 3) &&
+                bck_split!(st, widenconst(st.ir.stmts[idx][:type]), args, dst)
+            return
+        end
+        if f === getindex && length(args) == 3 && (p = bck_parts(st, args[2]); p !== nothing && (p::BckParts).type <: Tuple)
+            i = bck_type(st, args[3])
+            isa(i, Const) && isa(i.val, Int) && 1 <= i.val <= fieldcount((bck_parts(st, args[2])::BckParts).type) &&
+                return bck_getfield!(st, args, dst)
+        end
+        if f === (!==)
+            bck_reads!(st, args, 2, dst)
+            return
+        end
+        if isa(f, Type) && f <: Ptr && length(args) == 2 && argtypes[2] <: Ptr # Ptr{T}(p)
+            return bck_cast!(st, idx, args[2])
+        end
+        s = get(BCK_SPECIAL, f, nothing)
+        s === nothing || (bck_special!(st, idx, s, f, args, argtypes, info, dst) && return)
+    end
+    return bck_generic!(st, idx, f, args, argtypes, info, dst)
+end
+
+function bck_generic!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{Any}, argtypes::Vector{Any},
+                      @nospecialize(info::CallInfo), dst::Int)
+    prog = st.prog
+    if f !== nothing
+        e = bck_table_entry(prog, f, argtypes)
+        if e !== nothing
+            bck_inbounds(st, idx) && bck_violation!(st.fn, :bounds, idx,
+                bck_str("`@inbounds` turns off the bounds check of `", f, "`, and nothing else shows that the index is valid"))
+            return bck_trusted_call!(st, idx, e, args, argtypes, dst)
+        end
+    end
+    n = isa(info, NoCallInfo) ? nothing : nsplit(info)
+    if n === nothing || n == 0
+        return bck_bad!(st, :unsupported, bck_str("dynamic dispatch: the method of `", f === nothing ? argtypes[1] : f,
+            "` for (", Base.join(argtypes[2:end], ", "), ") is only known at run time"), args)
+    end
+    matches = Tuple{MethodMatch,Union{Nothing,CodeInstance}}[]
+    k = 0
+    for i = 1:n
+        for match in getsplit(info, i)
+            k += 1
+            push!(matches, (match, getedge(info, k)))
+        end
+    end
+    isempty(matches) && return # throws a `MethodError`
+    if length(matches) == 1
+        return bck_match_call!(st, idx, args[1:1] => args[2:end], matches[1][1], matches[1][2], dst)
+    end
+    h = bck_cur(st).handler
+    src = st.cur
+    join = bck_newblock!(st, h)
+    for (match, edge) in matches
+        b = bck_newblock!(st, h)
+        push!(st.fn.blocks[src].succs, b)
+        st.cur = b
+        bck_match_call!(st, idx, args[1:1] => args[2:end], match, edge, dst)
+        push!(bck_cur(st).succs, join)
+    end
+    st.cur = join
+    touched = Int[]
+    for a in args
+        bck_variables!(touched, st, a)
+    end
+    isempty(touched) || bck_emit!(st, OP_TOUCH, 0, touched)
+    return
+end
+
+# Calls that cannot touch anything tracked, and are not part of the program
+function bck_is_pure(st::BckExtract, idx::Int, match::MethodMatch, edge::Union{Nothing,CodeInstance})
+    bck_is_base(match.method.module) || return false
+    edge === nothing && return false
+    isdefined(edge, :rettype) && bck_kind(edge.rettype) === BCK_TRACKED && return false
+    e = decode_effects(edge.ipo_purity_bits)
+    is_inaccessiblememonly(e) || return false
+    (is_noub(e) || (e.noub === NOUB_IF_NOINBOUNDS && !bck_inbounds(st, idx))) || return false
+    t = unwrap_unionall(match.spec_types)::DataType
+    for p in t.parameters
+        bck_kind(p) === BCK_TRACKED && return false
+        q = isvarargtype(p) ? unwrapva(p) : p
+        isa(q, Type) && q !== Bottom && q <: Ptr && return false
+        bck_base_types(p) || return false
+    end
+    return true
+end
+
+function bck_match_call!(st::BckExtract, idx::Int, call::Pair, match::MethodMatch, edge, dst::Int)
+    prog = st.prog
+    if bck_is_pure(st, idx, match, edge)
+        return bck_fresh!(st, dst)
+    end
+    args = Any[call.first..., call.second...]
+    # One case of a union split may be in the table
+    ps = (unwrap_unionall(match.spec_types)::DataType).parameters
+    if !isempty(ps) && !isvarargtype(ps[end]) && length(ps) == length(args) && !isa(match.spec_types, UnionAll)
+        f = singleton_type(bck_type(st, args[1]))
+        types = Any[ps...]
+        e = f === nothing ? nothing : bck_table_entry(prog, f, types)
+        e === nothing || return bck_trusted_call!(st, idx, e, args, types, dst)
+    end
+    bck_inbounds(st, idx) && bck_violation!(st.fn, :bounds, idx,
+        bck_str("`@inbounds` may turn off bounds checks in `", match.method.name, "`"))
+    mi = specialize_method(match)
+    return bck_emit_call!(st, idx, OP_CALL, bck_callee!(prog, mi, :call, st.fn, idx; split=bck_split_args(st, mi, args)), args, dst)
+end
+
+function bck_trusted_call!(st::BckExtract, idx::Int, e::BckTrusted, args::Vector{Any}, argtypes::Vector{Any}, dst::Int)
+    prog = st.prog
+    if e.model !== nothing
+        push!(prog.trusted, (bck_str(bck_callee_name(argtypes[1])), Tuple{argtypes...}, bck_str("does what `Base.", e.model, "` does")))
+        mt = Any[argtypes...]
+        mt[1] = Core.Typeof(e.model)
+        r = findall(Tuple{mt...}, method_table(prog.interp); limit=1)
+        (r === nothing || length(r) != 1) && return bck_bad!(st, :unsupported, bck_str("no model of `", bck_callee_name(argtypes[1]), "` for these types"), args)
+        mi = specialize_method(r[1])
+        callee = bck_callee!(prog, mi, :call, st.fn, idx; model=true, split=bck_split_args(st, mi, args))
+        return bck_emit_call!(st, idx, OP_CALL, callee, args, dst)
+    end
+    f = singleton_type(argtypes[1])
+    for t in argtypes
+        t <: Base.SubArray || continue
+        u = unwrap_unionall(t)
+        P = isa(u, DataType) ? u.parameters[3] : Any
+        P <: Base.Matrix || push!(prog.views, (P, st.fn, idx))
+    end
+    contains_is(BCK_SHRINK, f) && push!(prog.shrinks, (argtypes[2], f))
+    if f === iterate && length(argtypes) == 3 && !(argtypes[2] <: Union{AbstractArray,Base.AbstractString}) && !bck_is_state(st, args[2], args[3])
+        return bck_bad!(st, :unsupported, "the state for `iterate` does not come from `iterate` of the same object", args)
+    end
+    rt = dst == 0 ? Nothing : dst > 0 && st.fn.shared[dst] ? String : dst > 0 ? Any : Nothing
+    fn = bck_table_fn!(prog, e, argtypes, rt, st.fn, idx)
+    return bck_emit_call!(st, idx, OP_CALL, fn, args, dst)
+end
+
+# Some iterators do not check the position that they are given. Is it a result of `iterate` for the same object `c`?
+# For dictionaries and sets, any of them will do.
+function bck_is_state(st::BckExtract, @nospecialize(c), @nospecialize(x))
+    ir = st.ir
+    c = bck_base(st, c)
+    same = widenconst(bck_type(st, c)) <: Base.SplitIterator
+    # `c` can be a new object each time that its statement is executed. A value whose definition is strictly dominated by
+    # that statement is newer than the object.
+    same && !(isa(c, Argument) || isa(c, SSAValue)) && return false
+    cb = isa(c, SSAValue) ? block_for_inst(ir, c.id) : 0
+    same && cb != 0 && st.domtree === nothing && (st.domtree = construct_domtree(ir))
+    x = bck_base(st, x)
+    isa(x, SSAValue) || return false
+    s = ir[x][:stmt]
+    if isa(s, PhiNode)
+        return false
+    end
+    isexpr(s, :call) && length(s.args) >= 3 || return false
+    f = singleton_type(bck_type(st, s.args[1]))
+    (f === Core.getfield || f === getindex || f === getproperty) || return false
+    i = bck_type(st, s.args[3])
+    isa(i, Const) && i.val === 2 || return false
+    todo = Any[bck_base(st, s.args[2])]
+    seen = BitSet()
+    while !isempty(todo)
+        y = pop!(todo)
+        isa(y, SSAValue) || return false
+        y.id in seen && continue
+        push!(seen, y.id)
+        s = ir[y][:stmt]
+        if isa(s, PhiNode)
+            if same && cb != 0
+                pb = block_for_inst(ir, y.id)
+                (pb != cb && dominates(st.domtree::DomTree, cb, pb)) || return false
+            end
+            for k = 1:length(s.values)
+                isassigned(s.values, k) || continue
+                push!(todo, bck_base(st, s.values[k]))
+            end
+        else
+            isexpr(s, :call) && length(s.args) >= 2 && singleton_type(bck_type(st, s.args[1])) === iterate || return false
+            if same
+                bck_base(st, s.args[2]) === c || return false
+            else
+                t = widenconst(bck_type(st, s.args[2]))
+                t <: Union{Base.AbstractDict,Base.AbstractSet} || t <: Base.ValueIterator || return false
+            end
+        end
+    end
+    return true
+end
+
+# The arguments that are passed in parts
+function bck_split_args(st::BckExtract, mi::MethodInstance, args::Vector{Any})
+    split = BitSet()
+    m = mi.def::Method
+    bck_method_meta(st.prog, m) === nothing || return split # signatures are about whole arguments
+    ts = nothing
+    for i = 1:min(length(args), Int(m.nargs) - m.isva)
+        p = bck_parts(st, args[i])
+        p === nothing && continue
+        ts === nothing && (ts = bck_param_types(mi))
+        ts[i] === p.type && push!(split, i)
+    end
+    return split
+end
+
+# The variables that are passed for the parameters of `fn`
+function bck_arguments!(st::BckExtract, idx::Int, fn::BckFn, args::Vector{Any})
+    n = length(fn.argtypes)
+    vs = zeros_int(length(fn.params))
+    given = Int[]
+    for (i, a) in enumerate(args)
+        push!(given, i <= n && fn.parts[i] !== nothing ? 0 : bck_use!(st, a))
+    end
+    k = n
+    for i = 1:n
+        fn.parts[i] === nothing && continue
+        bck_pair_parts!(vs, st, fn, k, fn.parts[i]::BckParts, bck_parts(st, args[i])::BckParts)
+        bck_each_part(_ -> (k += 1), fn.parts[i]::BckParts)
+    end
+    if fn.isva && !(fn.mi === nothing)
+        rest = Int[]
+        for i = n:length(given)
+            v = given[i]
+            v > 0 && st.fn.ptrk[v] == -1 && push!(rest, v)
+        end
+        resize!(given, min(length(given), n - 1))
+        while length(given) < n - 1
+            push!(given, 0)
+        end
+        if isempty(rest)
+            push!(given, 0)
+        else
+            sh = bck_kind(fn.argtypes[n]) !== BCK_TRACKED
+            t = bck_newvar!(st.fn, sh, idx)
+            bck_emit!(st, OP_COPY, t, rest)
+            push!(given, t)
+        end
+    end
+    for i = 1:n
+        p = fn.params[i]
+        p == 0 && continue
+        v = i <= length(given) ? given[i] : 0
+        if fn.ptrk[p] != -1
+            if v <= 0 || st.fn.ptrk[v] == -1
+                a = i <= length(args) ? args[i] : nothing
+                why = isa(a, SSAValue) ? get(st.wild, a.id, "it has no known origin") : "it has no known origin"
+                bck_violation!(st.fn, :dangling_pointer, idx, bck_str("a pointer is passed on, but ", why))
+                return nothing
+            end
+            vs[i] = v
+            continue
+        end
+        v == V_WILDPTR && (v = 0)
+        v > 0 && st.fn.ptrk[v] != -1 && (v = 0)
+        if v == 0
+            vs[i] = 0
+        elseif fn.shared[p] && !st.fn.shared[v]
+            t = bck_newvar!(st.fn, true, idx)
+            bck_emit!(st, OP_COPY, t, Int[v])
+            vs[i] = t
+        else
+            vs[i] = v
+        end
+    end
+    return vs
+end
+
+# The parameters `k+1`, `k+2`, ... are the parts in `p`, and `x` has the variables for them
+function bck_pair_parts!(vs::Vector{Int}, st::BckExtract, fn::BckFn, k::Int, p::BckParts, x::BckParts)
+    for i = 1:length(p.fields)
+        a, b = p.fields[i], x.fields[i]
+        if isa(a, BckParts)
+            if !isa(b, BckParts)
+                # the caller has one variable for all of them
+                bck_each_part(a) do q
+                    k += 1
+                    vs[k] = bck_part_of!(st, b::Int, fn.shared[q])
+                end
+                continue
+            end
+            bck_pair_parts!(vs, st, fn, k, a, b)
+            bck_each_part(_ -> (k += 1), a)
+        elseif a != 0
+            k += 1
+            if isa(b, BckParts)
+                t = bck_newvar!(st.fn, fn.shared[a], st.idx)
+                w = Int[]
+                bck_each_part(v -> push!(w, v), b)
+                bck_copy!(st, t, w)
+                vs[k] = t
+            else
+                vs[k] = b > 0 && fn.shared[a] && !st.fn.shared[b] ? bck_part_of!(st, b, true) : b
+            end
+        end
+    end
+    return
+end
+function bck_part_of!(st::BckExtract, v::Int, shared::Bool)
+    v > 0 || return 0
+    t = bck_newvar!(st.fn, shared, st.idx)
+    bck_emit!(st, OP_COPY, t, Int[v])
+    return t
+end
+
+function bck_emit_call!(st::BckExtract, idx::Int, kind::UInt8, fn::BckFn, args::Vector{Any}, dst::Int)
+    vs = bck_arguments!(st, idx, fn, args)
+    if vs === nothing
+        return bck_bad!(st, :unsupported, "this call is not checked", args)
+    end
+    bck_emit!(st, kind, max(dst, 0), vs; fn)
+    return
+end
+
+# f(xs...)
+function bck_apply!(st::BckExtract, idx::Int, args::Vector{Any}, @nospecialize(info::CallInfo), dst::Int)
+    f = singleton_type(bck_type(st, args[3]))
+    (isa(info, ApplyCallInfo) || isa(info, UnionSplitApplyCallInfo) || isa(f, Builtin)) || return bck_bad!(st, :unsupported, "a call with `...` cannot be resolved", args)
+    # The operands, with an entry for each element of a tuple
+    types = Any[widenconst(bck_type(st, args[3]))]
+    vals = Any[args[3]]
+    for i = 4:length(args)
+        t = widenconst(bck_type(st, args[i]))
+        (isa(t, DataType) && t.name === Tuple.name && !isvatuple(t)) ||
+            return bck_bad!(st, :unsupported, bck_str("`...` of a `", t, "` is not supported"), args)
+        v = bck_use!(st, args[i])
+        for p in t.parameters
+            push!(types, p)
+            if bck_kind(p) === BCK_PLAIN || v <= 0
+                push!(vals, nothing)
+            else
+                d = bck_newvar!(st.fn, bck_kind(p) === BCK_SHARED, idx)
+                bck_emit!(st, OP_LOAD, d, Int[v])
+                push!(vals, BckVar(d))
+            end
+        end
+    end
+    if isa(f, Builtin)
+        f === Core.tuple || return bck_bad!(st, :unsupported, bck_str("`", f, "(xs...)` is not supported"), args)
+        vs = Int[]
+        for v in vals
+            isa(v, BckVar) && push!(vs, v.v)
+        end
+        return bck_copy!(st, dst, vs)
+    end
+    e = f === nothing ? nothing : bck_table_entry(st.prog, f, types)
+    if e !== nothing
+        bck_inbounds(st, idx) && bck_violation!(st.fn, :bounds, idx, bck_str("`@inbounds` turns off the bounds check of `", f, "`"))
+        return bck_trusted_call!(st, idx, e, vals, types, dst)
+    end
+    if isa(info, UnionSplitApplyCallInfo)
+        length(info.infos) == 1 || return bck_bad!(st, :unsupported, "a call with `...` cannot be resolved", args)
+        info = info.infos[1]
+    end
+    call = info.call
+    isa(call, MethodResultPure) && (call = call.info)
+    ns = isa(call, NoCallInfo) ? nothing : nsplit(call)
+    (ns === 1 && length(getsplit(call, 1)) == 1) || return bck_bad!(st, :unsupported, "a call with `...` has several possible methods", args)
+    return bck_match_call!(st, idx, vals[1:1] => vals[2:end], getsplit(call, 1)[1], getedge(call, 1), dst)
+end
+
+# An operand that is a variable already
+struct BckVar
+    v::Int
+end
+bck_lookup(::BckExtract, x::BckVar) = x.v
+bck_type(::BckExtract, ::BckVar) = Any
+
+### functions with an operation of their own
+
+function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), args::Vector{Any}, argtypes::Vector{Any},
+                      @nospecialize(info::CallInfo), dst::Int)
+    na = length(args) - 1
+    if what === :getproperty
+        (na == 2 && bck_default_method(info)) || return false
+        isa(bck_type(st, args[3]), Const) || return false
+        bck_getfield!(st, args, dst)
+        return true
+    elseif what === :setproperty
+        if na == 3 && argtypes[2] === Task && argtypes[4] === Bool # it has a method of its own
+            fc = bck_type(st, args[3])
+            isa(fc, Const) && fc.val === :sticky || return false
+            bck_write_effect!(st, args[2], nothing, false, args)
+            return true
+        end
+        (na == 3 && bck_default_method(info)) || return false
+        t = bck_object_type(st, args[2])
+        fc = bck_type(st, args[3])
+        (t !== nothing && isa(fc, Const)) || return false
+        i = try_compute_fieldidx(t, fc.val)
+        i === nothing && return false
+        ft = fieldtype(widenconst(bck_type(st, args[2])), i)
+        if argtypes[4] <: ft
+            bck_setfield!(st, args, dst)
+        else
+            # setfield!(x, f, convert(ft, v))
+            r = findall(Tuple{typeof(convert),Type{ft},argtypes[4]}, method_table(st.prog.interp); limit=1)
+            (r === nothing || length(r) != 1) && return false
+            k = bck_kind(ft)
+            tmp = k === BCK_PLAIN ? 0 : bck_newvar!(st.fn, k === BCK_SHARED, idx)
+            if !(bck_is_base(r[1].method.module) && bck_base_types(argtypes[4]) && bck_base_types(ft) && bck_kind(argtypes[4]) === BCK_PLAIN)
+                bck_emit_call!(st, idx, OP_CALL, bck_callee!(st.prog, specialize_method(r[1]), :call, st.fn, idx), Any[convert, ft, args[4]], tmp)
+            else
+                bck_fresh!(st, tmp)
+            end
+            bck_write_effect!(st, args[2], tmp == 0 ? nothing : BckVar(tmp), false, args)
+            dst > 0 && bck_copy!(st, dst, bck_uses!(st, args, 4, 4))
+        end
+        return true
+    elseif what === :rethrow
+        na == 0 || return false
+        return true
+    elseif what === :number # in models
+        argtypes[2] <: Base._BNum || bck_bad!(st, :unsupported, bck_str("a function that has to return a number returns a `", argtypes[2], "`"), args)
+        return true
+    elseif what === :key # in models
+        argtypes[2] <: Base._BSort || bck_bad!(st, :unsupported, bck_str("the comparison of keys of type `", argtypes[2], "` may run any code"), args)
+        return true
+    elseif what === :cast # convert(Ptr{T}, p) or reinterpret(Ptr{T}, p)
+        (na == 2 && argtypes[3] <: Ptr && widenconst(st.ir.stmts[idx][:type]) <: Ptr) || return false
+        bck_cast!(st, idx, args[3])
+        return true
+    elseif what === :unchecked # the guard of `@own`
+        return true
+    elseif what === :pointer
+        bck_pointer!(st, idx, f, args, argtypes, dst)
+        return true
+    elseif what === :unsafe_load || what === :unsafe_store
+        return bck_deref!(st, idx, what === :unsafe_store, args, argtypes, dst)
+    elseif what === :finalizer
+        na == 2 || return false
+        bck_finalizer!(st, idx, args, argtypes, dst)
+        return true
+    elseif what === :Task
+        na == 1 || return false
+        r = findall(Tuple{argtypes[2]}, method_table(st.prog.interp); limit=1)
+        if r === nothing || length(r) != 1
+            bck_bad!(st, :unsupported, "the code of the task is not known", args)
+            return true
+        end
+        bck_inbounds(st, idx) && bck_violation!(st.fn, :bounds, idx, "`@inbounds` around a task")
+        mi = specialize_method(r[1])
+        fn = bck_callee!(st.prog, mi, :spawn, st.fn, idx; split=bck_split_args(st, mi, args[2:2]))
+        d = dst > 0 ? dst : bck_newvar!(st.fn, false, idx)
+        bck_emit_call!(st, idx, OP_SPAWN, fn, args[2:2], d)
+        return true
+    elseif what === :fetch
+        (na == 1 && argtypes[2] <: Task) || return false
+        v = bck_use!(st, args[2])
+        d = dst > 0 ? dst : bck_newvar!(st.fn, false, idx)
+        bck_emit!(st, OP_JOIN, d, Int[v])
+        return true
+    elseif what === :send # f(channel, x)
+        (na == 2 && bck_kind(argtypes[2]) === BCK_SHARED && bck_channel_types(argtypes[2], argtypes[3])) || return false
+        l = bck_use!(st, args[2])
+        x = bck_use!(st, args[3])
+        # `put!` returns the value, but it belongs to somebody else then
+        bck_copy!(st, dst, x > 0 ? Int[x] : NO_ARGS)
+        if x > 0 && st.fn.ptrk[x] == -1
+            bck_emit!(st, OP_SEND, 0, Int[l, x])
+        else
+            bck_emit!(st, OP_READ, 0, Int[l])
+        end
+        return true
+    elseif what === :recv
+        ((na == 1 || na == 2) && bck_kind(argtypes[2]) === BCK_SHARED && bck_channel_types(argtypes[2], Bottom)) || return false
+        l = bck_use!(st, args[2])
+        dst > 0 ? bck_emit!(st, OP_RECV, dst, Int[l]) : bck_emit!(st, OP_READ, 0, Int[l])
+        return true
+    elseif what === :newlocked # Locked(x)
+        na == 1 || return false
+        x = bck_use!(st, args[2])
+        dst > 0 || (dst = bck_newvar!(st.fn, true, idx))
+        bck_emit!(st, OP_ALLOC, dst, NO_ARGS)
+        x > 0 && bck_emit!(st, OP_SEND, 0, Int[dst, x])
+        return true
+    elseif what === :drop
+        na == 1 || return false
+        x = bck_use!(st, args[2])
+        x > 0 && !st.fn.shared[x] && bck_emit!(st, OP_RELEASE, 0, Int[x])
+        return true
+    end
+    return false
+end
+
+function bck_channel_types(@nospecialize(c), @nospecialize(x))
+    u = unwrap_unionall(c)
+    isa(u, DataType) && length(u.parameters) >= 1 || return false
+    T = u.parameters[1]
+    return isa(T, Type) && x <: T
+end
+
+# Is this the method of `getproperty` or `setproperty!` for all types?
+function bck_default_method(@nospecialize info::CallInfo)
+    n = isa(info, NoCallInfo) ? nothing : nsplit(info)
+    n === nothing && return false
+    for i = 1:n
+        for match in getsplit(info, i)
+            bck_is_base(match.method.module) || return false
+            t = unwrap_unionall(match.method.sig)::DataType
+            (t.parameters[2] === Any || t.parameters[2] === Tuple) || return false
+        end
+    end
+    return true
+end
+
+function bck_pointer!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{Any}, argtypes::Vector{Any}, dst::Int)
+    a = f === unsafe_convert ? 3 : 2
+    if length(args) < a || !(widenconst(st.ir.stmts[idx][:type]) <: Ptr)
+        return bck_bad!(st, :unsupported, "this conversion to a pointer is not supported", args)
+    end
+    v = bck_use!(st, args[a])
+    v == V_WILDPTR && return
+    v == 0 && return
+    if st.fn.ptrk[v] != -1
+        bck_cast!(st, idx, args[a]) # a pointer from a pointer
+        return
+    end
+    # which preserve region protects it?
+    st.domtree === nothing && (st.domtree = construct_domtree(st.ir))
+    base = bck_base(st, args[a])
+    k = 0
+    for (i, x, t) in st.preserves
+        x === base || continue
+        b1, b2 = block_for_inst(st.ir, i), block_for_inst(st.ir, idx)
+        (b1 == b2 ? i < idx : dominates(st.domtree, b1, b2)) && (k = t)
+    end
+    if k == 0
+        st.wild[idx] = "its object is not in a `GC.@preserve` around it"
+        bck_emit!(st, OP_READ, 0, Int[v])
+        return
+    end
+    # how many bytes are known to be valid?
+    n = 0
+    at = unwrap_unionall(argtypes[a])
+    if f === Base.pointer_from_objref || (f === Base.unsafe_convert && at <: Ref)
+        if isa(at, DataType) && isconcretetype(at) && !(bck_is_array(at) || bck_is_memory(at) || at === String)
+            allplain = datatype_pointerfree(at)
+            n = allplain ? Core.sizeof(at) : 0
+        end
+    elseif length(args) == 3 && a == 2 && get(BCK_SPECIAL, f, nothing) === :pointer && isa(bck_type(st, args[3]), Const) &&
+           isdefined(Base, :checked_pointer) && f === getfield(Base, :checked_pointer)
+        c = (bck_type(st, args[3])::Const).val
+        rt = unwrap_unionall(widenconst(st.ir.stmts[idx][:type]))::DataType
+        T = rt.parameters[1]
+        isa(c, Int) && 0 < c < 1099511627776 && isa(T, DataType) && isbitstype(T) && (n = c * Core.sizeof(T))
+    end
+    p = bck_newvar!(st.fn, st.fn.shared[v], idx; ptrk=k, ptrn=n)
+    st.vars[idx] = p
+    bck_emit!(st, OP_PTR, p, Int[k])
+    return
+end
+
+# Is every pattern of bits a value of this type? Not for `Bool`, and not for pointers.
+function bck_any_bits(@nospecialize(T), depth::Int=0)
+    isa(T, DataType) && isconcretetype(T) && depth < 8 || return false
+    T <: Base._BNum && return T !== Bool
+    (!bck_is_base(T.name.module) || T.name === Tuple.name || T.name === Base.RefValue.body.name) && fieldcount(T) > 0 || return false
+    for i = 1:fieldcount(T)
+        (isfieldatomic(T, i) || !bck_any_bits(fieldtype(T, i), depth + 1)) && return false
+    end
+    return true
+end
+
+# The pointer `x` with another element type
+function bck_cast!(st::BckExtract, idx::Int, @nospecialize x)
+    v = bck_lookup(st, x)
+    (v > 0 && st.fn.ptrk[v] != -1) || return nothing # `st.vars[idx]` stays a pointer that nothing is known about
+    elty(@nospecialize t) = (u = unwrap_unionall(widenconst(t)); isa(u, DataType) && u.name === Ptr.body.name ? u.parameters[1] : Union{})
+    from, to = elty(bck_type(st, x)), elty(st.ir.stmts[idx][:type])
+    if from === Nothing
+        # the object that it points to
+        s = st.fn.ssa[v]
+        stmt = s > 0 ? st.ir.stmts[s][:stmt] : nothing
+        isexpr(stmt, :call, 2) && singleton_type(bck_type(st, stmt.args[1])) === Base.pointer_from_objref &&
+            (from = widenconst(bck_type(st, stmt.args[2])))
+    end
+    if to === from || to === Nothing || (bck_any_bits(from) && bck_any_bits(to))
+        st.vars[idx] = v
+    else
+        st.wild[idx] = bck_str("a cast from `", from, "` to `", to, "` may create values that are not valid; only casts between numbers are supported")
+    end
+    return nothing
+end
+
+function bck_deref!(st::BckExtract, idx::Int, w::Bool, args::Vector{Any}, argtypes::Vector{Any}, dst::Int)
+    pt = unwrap_unionall(argtypes[2])
+    (isa(pt, DataType) && pt.name === Ptr.body.name) || return false
+    T = pt.parameters[1]
+    if !(isa(T, DataType) && isbitstype(T)) || dst > 0
+        bck_bad!(st, :unsupported, "only plain data can be accessed through a pointer", args)
+        return true
+    end
+    iarg = w ? 4 : 3
+    i = length(args) >= iarg ? bck_type(st, args[iarg]) : Const(1)
+    p = bck_lookup(st, args[2])
+    if p <= 0 || st.fn.ptrk[p] == -1
+        a = args[2]
+        why = isa(a, SSAValue) ? get(st.wild, a.id, "the pointer has no known origin") : "the pointer has no known origin"
+        bck_violation!(st.fn, :dangling_pointer, idx, bck_str("the pointer may be dangling: ", why))
+        return true
+    end
+    if w
+        x = argtypes[3]
+        if !(x <: T || (bck_base_types(x) && bck_base_types(T) && bck_kind(x) === BCK_PLAIN))
+            bck_bad!(st, :unsupported, "a value is converted by code that is not known", args)
+            return true
+        end
+    end
+    if !(isa(i, Const) && isa(i.val, Int) && 0 < i.val < 1099511627776)
+        bck_violation!(st.fn, :bounds, idx, "the offset of an access through a pointer is not a literal")
+        return true
+    end
+    off = (i.val - 1) * Core.sizeof(T)
+    bck_emit!(st, OP_PACC, 0, Int[p]; a=off, b=Core.sizeof(T), w)
+    return true
+end
+
+function bck_finalizer!(st::BckExtract, idx::Int, args::Vector{Any}, argtypes::Vector{Any}, dst::Int)
+    x = bck_use!(st, args[3])
+    f = argtypes[2]
+    if f <: Ptr || !issingletontype(f)
+        return bck_bad!(st, :finalizer, "a finalizer has to be a Julia function that captures nothing", args)
+    end
+    if x <= 0 || st.fn.shared[x]
+        return bck_bad!(st, :finalizer, bck_str("a `", argtypes[3], "` counts as shared, and tasks could still use it when the finalizer runs"), args)
+    end
+    r = findall(Tuple{f,argtypes[3]}, method_table(st.prog.interp); limit=1)
+    if r === nothing || length(r) != 1
+        return bck_bad!(st, :unsupported, "the method of the finalizer is not known", args)
+    end
+    fn = bck_callee!(st.prog, specialize_method(r[1]), :fin, st.fn, idx)
+    bck_emit!(st, OP_FIN, 0, Int[x]; fn)
+    dst > 0 && bck_copy!(st, dst, Int[x])
+    return
+end
+
+###############################
+# 3. Regions and signatures   #
+###############################
+
+# Apply the equalities between regions that the rules demand. Returns whether any region changed.
+function bck_unify!(fn::BckFn)
+    changed = false
+    for b in fn.blocks, op in b.ops
+        k = op.kind
+        if k === OP_ALLOC || k === OP_COPY || k === OP_LOAD || k === OP_JOIN || k === OP_PRES || k === OP_PTR
+            for a in op.args
+                op.dst > 0 && (changed |= bck_union!(fn, op.dst, a, op.idx))
+            end
+        elseif k === OP_STORE
+            changed |= bck_union!(fn, op.args[1], op.args[2], op.idx)
+        elseif k === OP_CALL || k === OP_SPAWN
+            callee = op.fn::BckFn
+            for i = 1:length(op.args)
+                g = callee.group[i]
+                (g == 0 || op.args[i] == 0) && continue
+                for j = 1:i-1
+                    callee.group[j] == g && op.args[j] != 0 && (changed |= bck_union!(fn, op.args[j], op.args[i], op.idx))
+                end
+                k === OP_CALL && callee.ret == g && op.dst > 0 && (changed |= bck_union!(fn, op.dst, op.args[i], op.idx))
+            end
+            # Two parts of one argument that the caller has in one region: the callee has to accept that
+            n = length(callee.argtypes)
+            for i = n+2:length(op.args), j = n+1:i-1
+                callee.origin[i] == callee.origin[j] || continue
+                gi, gj = callee.group[i], callee.group[j]
+                (gi == 0 || gj == 0 || gi == gj || op.args[i] == 0 || op.args[j] == 0) && continue
+                (callee.mode[gi] === M_BORROW && callee.mode[gj] === M_BORROW) && continue
+                bck_region(fn, op.args[i]) == bck_region(fn, op.args[j]) || continue
+                if bck_union!(callee, callee.params[i], callee.params[j], 0)
+                    bck_signature!(callee)
+                    changed = true
+                end
+            end
+        end
+    end
+    return changed
+end
+
+function bck_raise!(fn::BckFn, v::Int, mode::UInt8)
+    fn.annotated && return false
+    fn.shared[v] && return false
+    g = fn.pgroup[bck_find(fn, v)]
+    (g == 0 || fn.role !== :call || fn.mode[g] >= mode) && return false
+    fn.mode[g] = mode
+    return true
+end
+
+# Update the signature of an inferred function, and what is known about its result. Returns whether it changed.
+function bck_signature!(fn::BckFn, bad::BitSet=BitSet(), fins::BitSet=BitSet())
+    # `bad`: regions that were not created here, or seen by something unknown. `fins`: regions with finalizers.
+    changed = false
+    if !fn.annotated
+        for i = 1:length(fn.params)
+            fn.group[i] == 0 && continue
+            g = fn.pgroup[bck_find(fn, fn.params[i])]
+            if g != fn.group[i]
+                fn.mode[g] = max(fn.mode[g], fn.mode[fn.group[i]])
+                fn.group[i] = g
+                changed = true
+            end
+        end
+    end
+    waits = fn.waits; tainted = fn.tainted
+    for b in fn.blocks, op in b.ops
+        k = op.kind
+        if k === OP_STORE || k === OP_WRITE || k === OP_FIN || (k === OP_PACC && op.w)
+            changed |= bck_raise!(fn, op.args[1], M_MUT)
+            k === OP_FIN && push!(fins, bck_region(fn, op.args[1]))
+            k === OP_STORE && fn.shared[op.args[1]] && (waits = true)
+            k === OP_FIN && (tainted |= (op.fn::BckFn).tainted)
+        elseif k === OP_SEND
+            changed |= bck_raise!(fn, op.args[2], M_MOVE)
+            waits = true
+        elseif k === OP_RELEASE
+            changed |= bck_raise!(fn, op.args[1], M_MOVE)
+        elseif k === OP_CALL || k === OP_SPAWN
+            callee = op.fn::BckFn
+            for i = 1:length(op.args)
+                g = callee.group[i]
+                (g == 0 || op.args[i] == 0) && continue
+                callee.mode[g] >= M_MUT && callee.mode[g] <= M_MOVE && (changed |= bck_raise!(fn, op.args[i], callee.mode[g]))
+                callee.tainted && push!(bad, bck_region(fn, op.args[i]))
+            end
+            waits |= callee.waits | (k === OP_SPAWN)
+            tainted |= callee.tainted
+            if op.dst > 0
+                r = bck_region(fn, op.dst)
+                (k === OP_SPAWN || (callee.ret == RET_NEW && !callee.created) || callee.tainted) && push!(bad, r)
+                k === OP_CALL && callee.fins && callee.ret == RET_NEW && push!(fins, r)
+            end
+        elseif k === OP_JOIN || k === OP_RECV
+            push!(bad, bck_region(fn, op.dst))
+            waits = true
+        elseif k === OP_TAINT
+            for a in op.args
+                push!(bad, bck_region(fn, a))
+            end
+        end
+    end
+    created = true; hasfins = false
+    for b in fn.blocks
+        (b.term == 0x01 && b.retv > 0) || continue
+        r = bck_region(fn, b.retv)
+        r == 0 && continue
+        g = fn.pgroup[r]
+        (g != 0 || r in bad) && (created = false)
+        r in fins && (hasfins = true)
+        if !fn.annotated && g != 0 && fn.ret != g
+            fn.ret = g
+            changed = true
+        end
+    end
+    if waits != fn.waits || tainted != fn.tainted || created != fn.created || hasfins != fn.fins
+        fn.waits = waits; fn.tainted = tainted; fn.created = created; fn.fins = hasfins
+        changed = true
+    end
+    return changed
+end
+
+# Extract everything that can be reached, then find the finest regions and the weakest signatures
+function bck_solve!(prog::BckProgram)
+    i = 1
+    while i <= length(prog.fns)
+        fn = prog.fns[i]
+        fn.done || bck_extract!(prog, fn)
+        i += 1
+    end
+    changed = true
+    while changed
+        changed = false
+        for i = length(prog.fns):-1:1
+            fn = prog.fns[i]
+            fn.status === :trusted && continue
+            while bck_unify!(fn); changed = true; end
+            changed |= bck_signature!(fn)
+        end
+    end
+    return
+end
+
+####################################
+# 4. Usable variables, and rules   #
+####################################
+
+# Remove what `op` kills from `U`
+function bck_kill!(fn::BckFn, op::BckOp, U::BitSet)
+    k = op.kind
+    if k === OP_STORE
+        bck_kill_region!(fn, U, bck_region(fn, op.args[1]), true)
+    elseif k === OP_CALL || k === OP_SPAWN
+        callee = op.fn::BckFn
+        for i = 1:length(op.args)
+            g = callee.group[i]
+            (g == 0 || op.args[i] == 0) && continue
+            m = callee.mode[g]
+            m === M_MUT && bck_kill_region!(fn, U, bck_region(fn, op.args[i]), true)
+            m === M_MOVE && bck_kill_region!(fn, U, bck_region(fn, op.args[i]), false)
+        end
+    elseif k === OP_SEND
+        bck_kill_region!(fn, U, bck_region(fn, op.args[2]), false)
+    elseif k === OP_RELEASE
+        for a in op.args
+            bck_kill_region!(fn, U, bck_region(fn, a), false)
+        end
+    elseif k === OP_UNPRES || k === OP_PRES
+        t = k === OP_PRES ? op.dst : op.args[1]
+        delete!(U, t)
+        for v in copy(U)
+            fn.ptrk[v] == t && delete!(U, v)
+        end
+    end
+    return U
+end
+
+function bck_kill_region!(fn::BckFn, U::BitSet, r::Int, onlyptrs::Bool)
+    r == 0 && return
+    for v in copy(U)
+        bck_region(fn, v) == r && (!onlyptrs || fn.ptrk[v] != -1) && delete!(U, v)
+    end
+    return
+end
+
+function bck_kills(fn::BckFn, op::BckOp, v::Int)
+    U = BitSet((v,))
+    bck_kill!(fn, op, U)
+    return !(v in U)
+end
+
+function bck_flow!(fn::BckFn)
+    n = length(fn.blocks)
+    all_ = BitSet(1:length(fn.parent))
+    for b in fn.blocks
+        b.usable = copy(all_)
+    end
+    entry = BitSet()
+    for p in fn.params
+        p == 0 || push!(entry, p)
+    end
+    fn.blocks[1].usable = entry
+    inhandler(v::Int) = !fn.token[v] && fn.ptrk[v] <= 0
+    work = BitSet(1:n)
+    while !isempty(work)
+        i = popfirst!(work)
+        b = fn.blocks[i]
+        U = copy(b.usable)
+        meet!(j::Int, X::BitSet, h::Bool) = begin
+            t = fn.blocks[j].usable
+            old = length(t)
+            for v in copy(t)
+                (v in X && (!h || inhandler(v))) || delete!(t, v)
+            end
+            length(t) == old || push!(work, j)
+        end
+        for op in b.ops
+            bck_kill!(fn, op, U)
+            b.handler != 0 && op.kind < OP_TOUCH && meet!(b.handler, U, true)
+            op.dst > 0 && push!(U, op.dst)
+        end
+        b.handler != 0 && b.term == 0x02 && meet!(b.handler, U, true)
+        for s in b.succs
+            meet!(s, U, false)
+        end
+    end
+    return
+end
+
+# The names of arguments and variables, for messages
+function bck_argname(fn::BckFn, i::Int, quoted::Bool=true)
+    mi = fn.mi
+    s = "?"
+    n = length(fn.argtypes)
+    if i > n
+        s = bck_str(fn.partnames[i-n])
+        s == "" && return bck_argname(fn, fn.origin[i], quoted)
+    elseif mi !== nothing
+        names = _uncompressed_ir(mi.def::Method).slotnames
+        i <= length(names) && (s = bck_str(names[i]))
+        i == 1 && (s == "#self#") && (s = "self")
+    end
+    return quoted ? bck_str("`", s, "`") : s
+end
+
+# Statements keep the number of the statement they come from as their location. This finds the variable that was
+# assigned there.
+function bck_names!(prog::BckProgram, fn::BckFn)
+    isempty(fn.names) || return
+    ir = fn.ir
+    (ir === nothing || fn.mi === nothing) && return
+    n = length(ir.stmts)
+    resize!(fn.names, n)
+    fill!(fn.names, Symbol(""))
+    frame = typeinf_frame(prog.interp, fn.mi, false)
+    frame === nothing && return
+    src = frame.src
+    for idx = 1:n
+        pc = Int(ir.debuginfo.codelocs[3idx-2])
+        1 <= pc <= length(src.code) || continue
+        s = src.code[pc]
+        if isexpr(s, :(=)) && isa(s.args[1], SlotNumber)
+            fn.names[idx] = src.slotnames[s.args[1].id]
+        else
+            # x = %pc
+            for q = pc+1:min(pc + 3, length(src.code))
+                s = src.code[q]
+                if isexpr(s, :(=)) && isa(s.args[1], SlotNumber) && s.args[2] === SSAValue(pc)
+                    fn.names[idx] = src.slotnames[s.args[1].id]
+                    break
+                end
+            end
+        end
+    end
+    return
+end
+
+function bck_varname(prog::BckProgram, fn::BckFn, v::Int)
+    s = v > 0 ? fn.ssa[v] : 0
+    s < 0 && return bck_argname(fn, -s)
+    if s > 0
+        bck_names!(prog, fn)
+        if s <= length(fn.names)
+            nm = fn.names[s]
+            nm === Symbol("") || Base.startswith(Base.String(nm), "#") || return bck_str("`", nm, "`")
+        end
+        # a phi node, or an operand that was copied: use another name for the same thing
+        for b in fn.blocks, op in b.ops
+            if op.dst == v && op.kind === OP_COPY && length(op.args) == 1 && fn.ssa[op.args[1]] != s && fn.ssa[op.args[1]] != 0
+                a = fn.ssa[op.args[1]]
+                a < 0 && return bck_argname(fn, -a)
+                a <= length(fn.names) && fn.names[a] !== Symbol("") && return bck_str("`", fn.names[a], "`")
+            end
+        end
+    end
+    return "a value"
+end
+
+# The operation that made `v` unusable at operation `j` of block `i`: search backwards
+function bck_blame(fn::BckFn, i::Int, j::Int, v::Int)
+    preds = Vector{Int}[Int[] for _ = 1:length(fn.blocks)]
+    for (k, b) in enumerate(fn.blocks)
+        for s in b.succs; push!(preds[s], k); end
+        b.handler == 0 || push!(preds[b.handler], k)
+    end
+    seen = falses(length(fn.blocks))
+    work = Tuple{Int,Int}[(i, j - 1)]
+    while !isempty(work)
+        b, k = popfirst!(work)
+        ops = fn.blocks[b].ops
+        k < 0 && (k = length(ops))
+        while k >= 1
+            bck_kills(fn, ops[k], v) && return ops[k]
+            ops[k].dst == v && break
+            k -= 1
+        end
+        k >= 1 && continue
+        for p in preds[b]
+            seen[p] && continue
+            seen[p] = true
+            push!(work, (p, -1))
         end
     end
     return nothing
 end
 
-"""
-    bck_annotation(meta, slotnames, nargs) -> BorrowAnnotation or nothing
-
-Decode the ownership signature in the `meta` of a method body: `Expr(:meta, :own, name, mode, name, mode, ...)`,
-which is what `@own` emits, or `Expr(:meta, Expr(:own, name, mode, ...))`, which JuliaLowering does not accept.
-"""
-function bck_annotation(meta::Vector{Expr}, slotnames::Vector{Symbol}, nargs::Int)
-    parts = nothing
-    for m in meta
-        for k = 1:length(m.args)
-            a = m.args[k]
-            isa(a, QuoteNode) && (a = a.value)
-            if k == 1 && a === :own
-                parts = m.args[2:end]
-            elseif isexpr(a, :own)
-                parts = a.args
+function bck_unusable!(prog::BckProgram, fn::BckFn, i::Int, j::Int, idx::Int, v::Int)
+    op = bck_blame(fn, i, j, v)
+    name = bck_varname(prog, fn, v)
+    if fn.ptrk[v] != -1 || fn.token[v]
+        obj = "the object"
+        kt = fn.ptrk[v] > 0 ? fn.ptrk[v] : fn.token[v] ? v : 0
+        if kt > 0
+            for b in fn.blocks, o in b.ops
+                o.kind === OP_PRES && o.dst == kt && (obj = bck_varname(prog, fn, o.args[1]))
             end
         end
+        why = op === nothing ? "is not valid here; pointers cannot be used in a handler" :
+            op.kind === OP_UNPRES ? bck_str("is used after the end of the `GC.@preserve` that keeps ", obj, " alive") :
+            op.kind === OP_CALL ? bck_str("is used after ", obj, " was passed to `", bck_op_callee(op), "`, which may change it and replace its memory") :
+            bck_str("is used after ", obj, " was changed or given away")
+        bck_violation!(fn, :dangling_pointer, idx, bck_str("the pointer ", name == "a value" ? "" : bck_str(name, " "), why), op === nothing ? 0 : op.idx)
+        return
     end
-    parts === nothing && return nothing
-    args = fill!(Vector{UInt8}(undef, nargs), M_NONE)
-    ret = 0
-    err = ""
-    unq(@nospecialize x) = x isa QuoteNode ? x.value : x
-    argnum(@nospecialize name) = begin
-        for i = 1:nargs
-            slotnames[i] === name && return i
-        end
-        return 0
+    if op === nothing
+        bck_violation!(fn, :unsupported, idx, bck_str(name, " may not be assigned here"))
+        return
     end
-    isodd(length(parts)) && (err = "malformed @own signature")
-    for k = 1:2:(length(parts) - 1)
-        name = unq(parts[k])
-        mode = unq(parts[k+1])
-        if name === :ret
-            if mode === :fresh
-                ret = -1
-            elseif mode === :static
-                ret = -2
-            else
-                ret = argnum(mode)
-                ret == 0 && (err = "@own: `ret` names no argument")
-            end
-        else
-            i = argnum(name)
-            m = mode === :borrow ? M_BORROW : mode === :mut ? M_MUT : mode === :move ? M_MOVE :
-                mode === :static ? M_STATIC : M_NONE
-            if i == 0
-                err = "@own names no argument of the method"
-            elseif m === M_NONE
-                err = "@own: unknown mode"
-            else
-                args[i] = m
-            end
+    how = op.kind === OP_SPAWN ? "was moved to a task" : op.kind === OP_SEND ? "was given to another owner" :
+        op.kind === OP_RELEASE ? "was dropped" : op.kind === OP_CALL ? bck_str("was moved to `", bck_op_callee(op), "`") : "was given away"
+    # was it something else in the same region?
+    rel = ""
+    for a in op.args
+        if a > 0 && a != v && bck_region(fn, a) == bck_region(fn, v)
+            n2 = bck_varname(prog, fn, a)
+            n2 != name && n2 != "a value" && (rel = bck_str(", together with ", n2, ", which may refer to it"))
         end
     end
-    return BorrowAnnotation(args, ret, err)
+    bck_violation!(fn, :use_after_move, idx, bck_str(name, " is used after it ", how, rel), op.idx)
+    return
 end
 
-# What a caller within the same recursive cycle may assume while the cycle is checked
-function bck_assumption(a::BorrowAnnotation)
-    n = length(a.args)
-    flags = Vector{UInt8}(undef, n)
-    for i = 1:n
-        m = a.args[i]
-        f = m === M_BORROW ? 0x00 : m === M_MUT ? S_MUT : m === M_MOVE ? S_ESC | S_MOVE : S_ESC
-        # `:fresh` promises nothing about what the new object refers to
-        if a.ret == 0 || a.ret == -1 || a.ret == i
-            f |= S_RET
-        end
-        flags[i] = f
-    end
-    res = a.ret == 0 || a.ret == -2 ? R_EXT : a.ret == -1 ? R_FRESH | R_EXT : 0x00
-    return BorrowSummary(flags, res)
-end
+bck_op_callee(op::BckOp) = (f = op.fn::BckFn; f.mi === nothing ? bck_callee_name(f.argtypes[1]) : (f.mi.def::Method).name)
 
-# Does the body, as summarized, keep the promises of its signature? Must imply that `s` is at least as
-# strong as `bck_assumption(a)`.
-function bck_check_annotation(a::BorrowAnnotation, s::Union{Nothing,BorrowSummary}, vs::Vector{BorrowViolation})
-    if a.error != ""
-        push!(vs, BorrowViolation(:own_signature, a.error, 0))
-        return false
-    end
-    if s === nothing
-        push!(vs, BorrowViolation(:own_signature,
-            "@own: the body cannot be checked, because it has an exception handler or is too large", 0))
-        return false
-    end
-    n = length(vs)
-    for i = 1:length(a.args)
-        m = a.args[i]
-        f = s.args[i]
-        if m === M_BORROW || m === M_MUT
-            f & S_ESC == 0x00 || push!(vs, BorrowViolation(:own_signature,
-                m === M_BORROW ? "@own: a `:borrow` argument escapes" : "@own: a `:mut` argument escapes", i))
-            f & (S_EXT | S_TAINT) == 0x00 || push!(vs, BorrowViolation(:own_signature,
-                "@own: a reference that is not fresh is stored into a `:borrow` or `:mut` argument", i))
-        end
-        if m === M_BORROW
-            f & S_MUT == 0x00 || push!(vs, BorrowViolation(:own_signature,
-                "@own: a reference is stored into a `:borrow` argument", i))
-        end
-        if a.ret == -2 || (a.ret > 0 && a.ret != i)
-            f & S_RET == 0x00 || push!(vs, BorrowViolation(:own_signature,
-                "@own: the result may borrow from an argument that `ret` does not name", i))
-        end
-    end
-    if a.ret == -1
-        s.res & R_FRESH != 0x00 && s.res & R_TAINT == 0x00 || push!(vs, BorrowViolation(:own_signature,
-            "@own: the result is not a fresh, uniquely owned object", 0))
-    elseif a.ret > 0
-        s.res & (R_EXT | R_FRESH) == 0x00 || push!(vs, BorrowViolation(:own_signature,
-            "@own: the result may be something other than a borrow of the argument named by `ret`", 0))
-    end
-    return length(vs) == n
-end
-
-# The summary to publish: what was inferred, but callers lose `:move` and `:static` arguments as stated.
-function bck_publish(a::BorrowAnnotation, s::BorrowSummary)
-    flags = copy(s.args)
-    for i = 1:length(flags)
-        a.args[i] === M_MOVE && (flags[i] |= S_ESC | S_MOVE)
-        a.args[i] === M_STATIC && (flags[i] |= S_ESC)
-    end
-    return BorrowSummary(flags, s.res)
-end
-
-###############
-# strict mode #
-###############
-
-# `ops` that use variable `v` after statement `idx`, for messages
-function bck_later_use(p::BProgram, v::Int, idx::Int)
-    best = 0
-    for j = 1:length(p.ops)
-        op = p.ops[j]
-        v in op.args || continue
-        if op.idx > idx
-            return j
-        elseif best == 0
-            best = j
-        end
-    end
-    return best
-end
-
-# Call `f(j, live)` for every op with the row of the variables that are live after it.
-function bck_each_live(@specialize(f), p::BProgram, reach::Vector{Bool})
-    liveout = chk_liveout(p, reach)
-    row = BitRows(1, p.nvars)
-    for b = 1:length(p.blocks)
-        reach[b] || continue
-        bcopy!(row, 1, liveout, b)
-        for j in reverse(p.blocks[b])
-            op = p.ops[j]
-            f(j, row)
-            op.dst == 0 || bclr!(row, 1, op.dst)
-            op.kind === OP_PHI && continue
-            for x in op.args
-                bset!(row, 1, x)
-            end
-        end
-    end
-    nothing
-end
-
-function bck_strict(st::BState)
-    vs = BorrowViolation[]
-    p = st.p
-    bck_strict_dead!(vs, st)
-    bck_strict_exclusive!(vs, st)
-    bck_strict_escape!(vs, st)
-    return vs
-end
-
-# No use of a value after it was moved or dropped, and only owned values can be dropped.
-function bck_strict_dead!(vs::Vector{BorrowViolation}, st::BState)
-    (; p, L, D) = st
-    any(m -> m.kind === :move || m.kind === :drop!, p.markers) || return
-    fs = firstsite(p)
-    E = BitRows(1, universe(p))
-    for m in p.markers
-        m.kind === :drop! || continue
-        b = bck_block_of(p, m.idx)
-        st.reach[b] || continue
-        bcopy!(E, 1, st.Ein, b)
-        for j in p.blocks[b]
-            p.ops[j].idx > m.idx && break
-            bck_escape_op!(st, E, j)
-        end
-        owned = !bisempty(D, m.var)
-        s = bnext(D, m.var, 1)
-        while s != 0
-            owned &= s >= fs && !btest(E, 1, s) && p.sitedrop[s - fs + 1]
-            s = bnext(D, m.var, s + 1)
-        end
-        owned || push!(vs, BorrowViolation(:drop_not_owned,
-            "`drop!` of a value that this function does not exclusively own", m.idx))
-    end
-    for m in p.markers
-        m.kind === :move || m.kind === :drop! || continue
-        # What aliases `x`, other than through the new owner? That one may well make it reachable
-        # from a global, which can still be used.
-        cut = m.kind === :move ? bck_cut_loans(st, m) : L
-        cut === nothing && continue
-        bck_each_live(p, st.reach) do j, live
-            op = p.ops[j]
-            # look at the state after the last op of the statement
-            m.idx == op.idx && (j == length(p.ops) || p.ops[j+1].idx != op.idx) || return
-            v = bnext(live, 1, 1)
-            while v != 0
-                if v != m.dst && v != p.extv && (bck_meets_local(cut, v, D, m.var, 2) ||
-                        # moving a container moves the allocations of this function that are in it
-                        (m.kind === :move && bck_meets_local(cut, v, L, m.var, fs)))
-                    u = bck_later_use(p, v, m.idx)
-                    uop = u == 0 ? op : p.ops[u]
-                    if m.kind === :move
-                        push!(vs, BorrowViolation(:use_after_move, "value used after it was moved", uop.idx))
-                    elseif uop.kind === OP_RET
-                        push!(vs, BorrowViolation(:return_of_dropped,
-                            "returning a value, or a borrow of a value, that was dropped", uop.idx))
-                    elseif any(n -> n.kind === :drop! && n.idx == uop.idx, p.markers)
-                        push!(vs, BorrowViolation(:double_drop, "value dropped twice", uop.idx))
-                    else
-                        push!(vs, BorrowViolation(:use_after_drop, "value used after it was dropped", uop.idx))
-                    end
-                    return
-                end
-                v = bnext(live, 1, v + 1)
-            end
-        end
-    end
-    nothing
-end
-
-# Do the loans of `v` include a site that `x` may directly be?
-function bck_meets_local(L::BitRows, v::Int, D::BitRows, x::Int, fs::Int)
-    s = bnext(D, x, fs)
-    while s != 0
-        btest(L, v, s) && return true
-        s = bnext(D, x, s + 1)
+function bck_need!(prog::BckProgram, fn::BckFn, v::Int, mode::UInt8, idx::Int, what::String)
+    r = bck_region(fn, v)
+    r == 0 && return true
+    g = fn.pgroup[r]
+    g == 0 && return true
+    m = fn.mode[g]
+    m === M_FIN && mode === M_MUT && return true
+    m !== M_FIN && m >= mode && return true
+    arg = bck_argname(fn, g)
+    if m === M_FIN
+        bck_violation!(fn, :finalizer, idx, bck_str(what, " ", arg, ", which is being finalized"))
+    elseif mode === M_MUT
+        bck_violation!(fn, :read_only, idx, bck_str(what, " something in the region of ", arg, ", which is borrowed read-only; declare `",
+            bck_argname(fn, g, false), "=:mut`"))
+    else
+        bck_violation!(fn, :not_owned, idx, bck_str(what, " something in the region of ", arg, ", which belongs to the caller; declare `",
+            bck_argname(fn, g, false), "=:move`"))
     end
     return false
 end
 
-# The loans if the result of the statement of marker `m` was unrelated to its operand
-function bck_cut_loans(st::BState, m::BMarker)
-    p = st.p
-    ops = BOp[]
-    for op in p.ops
-        if op.idx != m.idx
-            push!(ops, op)
-        elseif m.dst != 0 && op.dst == m.dst
-            push!(ops, BOp(OP_COPY, 0x00, op.idx, op.dst, Int[p.extv], NO_FLAGS, NO_EDGES))
-        elseif op.kind === OP_ESCAPE
-            push!(ops, BOp(OP_USE, 0x00, op.idx, 0, op.args, NO_FLAGS, NO_EDGES))
-        elseif op.kind === OP_CALL
-            vs = Int[]; fl = UInt8[]
-            for i = 1:length(op.args)
-                op.args[i] == m.var && continue
-                push!(vs, op.args[i]); push!(fl, op.aflags[i])
+bck_isfin(fn::BckFn, v::Int) = (r = bck_region(fn, v); r != 0 && fn.pgroup[r] != 0 && fn.mode[fn.pgroup[r]] === M_FIN)
+
+function bck_check!(prog::BckProgram, fn::BckFn)
+    bck_flow!(fn)
+    for (i, b) in enumerate(fn.blocks)
+        U = copy(b.usable)
+        for (j, op) in enumerate(b.ops)
+            k = op.kind
+            if k < OP_TOUCH
+                if k !== OP_UNPRES
+                    for a in op.args
+                        a == 0 || a in U || bck_unusable!(prog, fn, i, j, op.idx, a)
+                    end
+                end
+                bck_check_op!(prog, fn, op)
             end
-            push!(ops, BOp(op.kind, op.flag, op.idx, op.dst, vs, fl, op.edges))
+            bck_kill!(fn, op, U)
+            op.dst > 0 && push!(U, op.dst)
+            fn.annotated || fn.role !== :call || bck_check_finalizable!(fn, op)
+        end
+        if b.term == 0x01 && b.retv > 0
+            v = b.retv
+            v in U || bck_unusable!(prog, fn, i, length(b.ops) + 1, b.retidx, v)
+            r = bck_region(fn, v)
+            r == 0 && continue
+            g = fn.pgroup[r]
+            if fn.ret == RET_NEW
+                if g != 0 && fn.mode[g] !== M_MOVE
+                    bck_violation!(fn, :signature, b.retidx, bck_str("the result may refer to ", bck_argname(fn, g),
+                        ", but the signature promises a fresh one; declare `ret=:", bck_argname(fn, g, false), "`, or return a copy"))
+                end
+            elseif fn.ret > 0 && fn.ret != g
+                bck_violation!(fn, :signature, b.retidx, bck_str("the result is not in the region of ", bck_argname(fn, fn.ret), ", as the signature says"))
+            end
+        end
+    end
+    return
+end
+
+# The ordinary optimization of finalizers (`try_resolve_finalizer!`) is not used in annotated methods, because it may
+# run a finalizer too early. So objects with finalizers must not live and die in other methods.
+function bck_check_finalizable!(fn::BckFn, op::BckOp)
+    v = op.kind === OP_FIN ? op.args[1] : op.kind === OP_CALL && (op.fn::BckFn).fins ? op.dst : 0
+    if op.kind === OP_CALL && (op.fn::BckFn).fins && v == 0
+        # nobody uses it
+    elseif v == 0
+        return
+    end
+    mi = fn.mi
+    if v != 0 && fn.ret == RET_NEW && mi !== nothing && bck_is_ctor(mi.def::Method)
+        for b in fn.blocks
+            b.term == 0x01 && b.retv > 0 && bck_region(fn, b.retv) == bck_region(fn, v) && return
+        end
+    end
+    bck_violation!(fn, :unsupported, op.idx,
+        "an object with a finalizer is created in a method without `@borrowck` or `@own`, which is not a constructor")
+    return
+end
+
+# How many references to tracked objects can a value of type `t` have in itself?
+function bck_count_refs(@nospecialize(t), depth::Int=0)
+    bck_kind(t) === BCK_TRACKED || return 0
+    (isa(t, DataType) && isconcretetype(t) && depth < 8) || return 2
+    (ismutabletype(t) || bck_is_memoryref(t)) && return 1
+    c = 0
+    for i = 1:fieldcount(t)
+        c += bck_count_refs(fieldtype(t, i), depth + 1)
+    end
+    return c
+end
+
+# `callee(f, xs)` calls `f` while it iterates over `xs`, and relies on `xs` not to change: `collect` computes the length of
+# the result once and does not check it later. What is changed must not be `xs`, or a part of it. `xs` itself can also call
+# functions (`Iterators.Filter`, `Generator`). These may change something that only they refer to.
+function bck_check_steady!(prog::BckProgram, fn::BckFn, op::BckOp, callee::BckFn)
+    na = length(callee.argtypes)
+    for i = 2:length(op.args)
+        v = op.args[i]
+        g = callee.group[i]
+        (g == 0 || v == 0 || callee.mode[g] === M_BORROW) && continue
+        r = bck_region(fn, v)
+        r == 0 && continue
+        iterated = callee.origin[i] == na # the last argument is `xs`
+        bad = iterated && bck_count_refs(i > na ? callee.parttypes[i-na] : widenconst(callee.argtypes[i])) > 1
+        for j = 2:length(op.args)
+            (j == i || op.args[j] == 0 || !(iterated || callee.origin[j] == na)) && continue
+            bck_region(fn, op.args[j]) == r && (bad = true; v = op.args[j])
+        end
+        bad || continue
+        name = bck_varname(prog, fn, v)
+        bck_violation!(fn, :aliased_arguments, op.idx, bck_str("a function that is called for each element may change ",
+            name == "a value" ? "what is iterated over" : name, ", but the loop relies on it not to change"))
+        return
+    end
+    return
+end
+
+function bck_check_op!(prog::BckProgram, fn::BckFn, op::BckOp)
+    k = op.kind
+    idx = op.idx
+    if k === OP_ALLOC || k === OP_JOIN || k === OP_RECV || k === OP_PRES
+        x = k === OP_PRES ? op.args[1] : op.dst
+        bck_isfin(fn, x) && bck_violation!(fn, :finalizer, idx, "a finalizer uses its object for something else than its plain data")
+    elseif k === OP_LOAD
+        bck_isfin(fn, op.args[1]) && !fn.shared[op.dst] &&
+            bck_violation!(fn, :finalizer, idx, "a finalizer uses a tracked value that its object refers to; it may be in use elsewhere, or finalized already")
+    elseif k === OP_STORE || k === OP_FIN
+        if bck_isfin(fn, op.args[1])
+            bck_violation!(fn, :finalizer, idx, "a finalizer stores a reference in its object")
         else
-            push!(ops, op)
+            bck_need!(prog, fn, op.args[1], M_MUT, idx, k === OP_FIN ? "this registers a finalizer for" : "this changes")
         end
-    end
-    p2 = BProgram(p.ir, p.nargs, p.nstmts, p.extv, p.nvars, ops, p.blocks, p.vref, p.vbuf, p.sites,
-                  p.siteof, p.sitedrop, p.sitebuf, p.sitestr, p.siteown, p.markers)
-    cut = BState(p2)
-    cut === nothing && return nothing
-    bck_loans!(cut)
-    return cut.L
-end
-
-# The variables that hold what came through the borrow of marker `m`
-function bck_derived(st::BState, m::BMarker)
-    p = st.p
-    der = fill!(Vector{Bool}(undef, p.nvars), false)
-    m.dst == 0 || (der[m.dst] = true)
-    ch = true
-    while ch
-        ch = false
-        for op in p.ops
-            if op.kind === OP_STORE && der[op.args[2]]
-                # so does whatever it is stored in
-                for v = 1:p.nvars
-                    if !der[v] && bmeets(st.D, v, st.D, op.args[1])
-                        der[v] = ch = true
-                    end
-                end
-            end
-            (op.dst == 0 || der[op.dst]) && continue
-            if any(x -> der[x], op.args) && bmeets(st.L, op.dst, st.D, m.var)
-                der[op.dst] = ch = true
-            end
+        if k === OP_FIN && !isempty((op.fn::BckFn).params) && (op.fn::BckFn).params[1] != 0
+            bck_violation!(fn, :unsupported, idx, "a finalizer that captures references")
         end
-    end
-    return der
-end
-
-# While the result of `borrow_mut(x)` is live, `x` is only used through it, and no other borrow of `x` is live.
-function bck_strict_exclusive!(vs::Vector{BorrowViolation}, st::BState)
-    p = st.p
-    for m in p.markers
-        m.kind === :borrow_mut || continue
-        # loans of everything that does not come through this borrow
-        cut = bck_cut_loans(st, m)
-        cut === nothing && continue
-        # everything that does
-        der = bck_derived(st, m)
-        # other borrows of the same value, apart from those that this one was derived from or that are
-        # derived from it
-        others = fill!(Vector{Bool}(undef, p.nvars), false)
-        for n in p.markers
-            (n.kind === :borrow || n.kind === :borrow_mut) && n.idx != m.idx && !der[n.var] &&
-                bmeets(st.D, n.var, st.D, m.var) || continue
-            nder = bck_derived(st, n)
-            nder[m.var] && continue
-            for v = 1:p.nvars
-                others[v] |= nder[v] && !der[v]
+        if k === OP_FIN && (op.fn::BckFn).waits
+            bck_violation!(fn, :finalizer, idx, bck_str("the finalizer `", bck_op_callee(op),
+                "` waits for a task, uses a channel or lock, or stores a reference in a shared object"))
+        end
+    elseif k === OP_WRITE
+        bck_need!(prog, fn, op.args[1], M_MUT, idx, "this changes")
+    elseif k === OP_SEND
+        bck_need!(prog, fn, op.args[2], M_MOVE, idx, "this gives away")
+    elseif k === OP_RELEASE
+        for a in op.args
+            bck_need!(prog, fn, a, M_MOVE, idx, "this drops")
+        end
+    elseif k === OP_PACC
+        p = op.args[1]
+        op.w && bck_need!(prog, fn, p, M_MUT, idx, "this changes")
+        if op.w && fn.shared[p]
+            bck_violation!(fn, :shared_state, idx, "this writes to an immutable object through a pointer")
+        end
+        if op.a + op.b > fn.ptrn[p]
+            bck_violation!(fn, :bounds, idx, bck_str("this accesses bytes ", op.a, " to ", op.a + op.b - 1, ", but ", fn.ptrn[p],
+                " bytes are known to be valid; use `checked_pointer(a, n)` with a literal `n`"))
+        end
+    elseif k === OP_CALL || k === OP_SPAWN
+        callee = op.fn::BckFn
+        n = length(op.args)
+        callee.unsteady && bck_check_steady!(prog, fn, op, callee)
+        for i = 1:n
+            v = op.args[i]
+            g = callee.group[i]
+            (g == 0 || v == 0) && continue
+            bck_isfin(fn, v) && (bck_violation!(fn, :finalizer, idx, bck_str("a finalizer passes its object to `", bck_op_callee(op), "`")); continue)
+            m = callee.mode[g]
+            m === M_MUT && bck_need!(prog, fn, v, M_MUT, idx, bck_str("`", bck_op_callee(op), "` changes"))
+            m === M_MOVE && bck_need!(prog, fn, v, M_MOVE, idx, k === OP_SPAWN ? "the task takes" : bck_str("`", bck_op_callee(op), "` takes"))
+            if callee.ptrk[callee.params[i]] != -1 && fn.ptrk[v] != -1 && callee.ptrn[callee.params[i]] > fn.ptrn[v]
+                bck_violation!(fn, :bounds, idx, "the pointer is not known to have as many valid bytes as the callee needs; use `checked_pointer`")
+            end
+            r = bck_region(fn, v)
+            if r == 0
+                fn.ptrk[v] != -1 && m !== M_BORROW &&
+                    bck_violation!(fn, :shared_state, idx, bck_str("`", bck_op_callee(op), "` writes to an immutable object through a pointer"))
+                continue
+            end
+            for j = 1:i-1
+                g2 = callee.group[j]
+                (g2 == 0 || g2 == g || op.args[j] == 0 || bck_region(fn, op.args[j]) != r) && continue
+                (m === M_BORROW && callee.mode[g2] === M_BORROW) && continue
+                bck_violation!(fn, :aliased_arguments, idx, bck_str(bck_varname(prog, fn, op.args[j]), " and ", bck_varname(prog, fn, v),
+                    " are passed to `", bck_op_callee(op), "`, but they may refer to the same objects, and the function changes ",
+                    "or takes one of them"))
             end
         end
-        found = 0
-        bck_each_live(p, st.reach) do j, live
-            op = p.ops[j]
-            op.idx == m.idx && return
-            op.kind === OP_PHI && return
-            held = false
-            v = bnext(live, 1, 1)
-            other = false
-            while v != 0
-                der[v] && v != op.dst && (held = true)
-                others[v] && v != op.dst && (other = true)
-                v = bnext(live, 1, v + 1)
+        if k === OP_CALL && op.dst > 0 && callee.ret == RET_NONE && !fn.shared[op.dst] && callee.status === :model
+            bck_violation!(fn, :unsupported, idx, "the model of this function returns no reference, but the function does")
+        end
+    end
+    return
+end
+
+# `borrow_mut` is a lint: while its result is in use, nothing else in the region should be.
+function bck_lint!(prog::BckProgram, fn::BckFn, @nospecialize(marker))
+    for b in fn.blocks, (j, op) in enumerate(b.ops)
+        (op.kind === OP_CALL && op.dst > 0 && (c = op.fn::BckFn; c.mi === nothing && singleton_type(c.argtypes[1]) === marker)) || continue
+        r = bck_region(fn, op.dst)
+        r == 0 && continue
+        derived = BitSet((op.dst,))
+        for q = j+1:length(b.ops)
+            o = b.ops[q]
+            uses = false
+            for a in o.args
+                a == 0 && continue
+                a in derived && o.dst > 0 && push!(derived, o.dst)
+                bck_region(fn, a) == r && !(a in derived) && (uses = true)
             end
-            held || return
-            other && (found = op.idx)
-            for x in op.args
-                if bck_meets_local(cut, x, st.D, m.var, 2)
-                    found = op.idx
+            uses || continue
+            for q2 = q:length(b.ops), a in b.ops[q2].args
+                if a in derived
+                    push!(fn.lints, BckViolation(:exclusive_borrow, bck_str("the object is used while the exclusive borrow ",
+                        bck_varname(prog, fn, op.dst), " of it is still needed"), o.idx, op.idx))
+                    @goto next
                 end
             end
         end
-        found == 0 || push!(vs, BorrowViolation(:aliased_mut,
-            "value used while a mutable borrow of it is live", found))
+        @label next
     end
-    nothing
+    return
 end
 
-# Every allocation of the function is dropped, returned or moved, but not leaked to unknown code.
-function bck_strict_escape!(vs::Vector{BorrowViolation}, st::BState)
-    (; p, L) = st
-    fs = firstsite(p); u = universe(p)
-    u < fs && return
-    nb = length(p.blocks)
-    moved = BitRows(1, u); movedout = BitRows(nb, u); E = BitRows(1, u); new = BitRows(1, u)
-    for b = 1:nb
-        bfillrow!(movedout, b, typemax(UInt64))
+########################
+# 5. The certificate   #
+########################
+
+function bck_op_uses!(live::BitSet, op::BckOp)
+    op.dst > 0 && delete!(live, op.dst)
+    for a in op.args
+        a > 0 && push!(live, a)
     end
-    for final in (false, true)
-        ch = true
-        while ch
-            ch = false
-            for b = 1:nb
-                st.reach[b] || continue
-                preds = p.ir.cfg.blocks[b].preds
-                bfillrow!(moved, 1, b == 1 || isempty(preds) ? UInt64(0) : typemax(UInt64))
-                for pred in preds
-                    pred != 0 && st.reach[pred] && band!(moved, 1, movedout, pred)
-                end
-                bcopy!(E, 1, st.Ein, b)
-                for j in p.blocks[b]
-                    op = p.ops[j]
-                    if op.dst != 0 && p.siteof[op.dst] != 0
-                        bclr!(moved, 1, p.siteof[op.dst])
-                    end
-                    for m in p.markers # these come before the escape that a `:move` argument implies
-                        m.kind === :move && m.idx == op.idx && bor!(moved, 1, L, m.var)
-                    end
-                    if final && st.returns[b]
-                        bcopy!(new, 1, E, 1)
-                        bck_escape_op!(st, new, j)
-                        s = bnext(new, 1, fs)
-                        while s != 0
-                            if !btest(E, 1, s) && !btest(moved, 1, s) && sitevar(p, s) != p.nargs + op.idx
-                                push!(vs, BorrowViolation(:escape,
-                                    "an owned allocation escapes to unknown memory without being returned or moved",
-                                    op.idx))
-                                break
-                            end
-                            s = bnext(new, 1, s + 1)
-                        end
-                    end
-                    bck_escape_op!(st, E, j)
-                end
-                if bdiffers(movedout, b, moved, 1)
-                    bcopy!(movedout, b, moved, 1)
-                    ch = true
-                end
+    return live
+end
+
+function bck_liveness!(fn::BckFn)
+    for b in fn.blocks
+        empty!(b.live)
+    end
+    changed = true
+    while changed
+        changed = false
+        for i = length(fn.blocks):-1:1
+            b = fn.blocks[i]
+            L = bck_live_out(fn, b)
+            for j = length(b.ops):-1:1
+                bck_op_uses!(L, b.ops[j])
+                b.handler == 0 || union!(L, fn.blocks[b.handler].live)
             end
-            final && break
+            if length(L) != length(b.live)
+                b.live = L
+                changed = true
+            end
         end
     end
-    nothing
+    return
 end
 
-##########
-# driver #
-##########
-
-mutable struct BFrame
-    const mi::MethodInstance
-    const src::CodeInfo
-    const result::Union{Nothing,InferenceResult}
-    const opt::Union{Nothing,OptimizationState} # where to store the changed IR
-    ir::IRCode
-    const strict::Bool
-    const annot::Union{Nothing,BorrowAnnotation}
-    st::Union{Nothing,BState}
-    summary::Union{Nothing,BorrowSummary}
-    violations::Vector{BorrowViolation}
-    done::Bool
+function bck_live_out(fn::BckFn, b::BckBlock)
+    L = BitSet()
+    for s in b.succs
+        union!(L, fn.blocks[s].live)
+    end
+    b.term == 0x01 && b.retv > 0 && push!(L, b.retv)
+    b.handler == 0 || union!(L, fn.blocks[b.handler].live)
+    return L
 end
 
-function BFrame(mi::MethodInstance, src::CodeInfo, ir::IRCode, result=nothing, opt=nothing)
-    nargs = Int(src.nargs)
-    return BFrame(mi, src, result, opt, ir, bck_meta(ir.meta, :borrowck) !== nothing,
-                  bck_annotation(ir.meta, src.slotnames, nargs), nothing, nothing, BorrowViolation[], false)
+function bck_write(io, prog::BckProgram, entry::BckFn; stage::String="typed", fns::Vector{BckFn}=prog.fns)
+    p(@nospecialize(xs...)) = Base.println(io, xs...)
+    p("borrowck 2")
+    p("stage ", stage)
+    p("entry ", entry.name)
+    for fn in fns
+        fn.role === :fin && !(fn.status === :trusted) && isempty(fn.blocks) && continue
+        bck_write_fn(io, prog, fn)
+    end
+    p("end")
+    return nothing
 end
 
-bck_frame_ci(fr::BFrame) =
-    (r = fr.result; r isa InferenceResult && isdefined(r, :ci) ? r.ci : nothing)
-
-struct BLookup
-    known::IdDict{CodeInstance,BorrowSummary}
-end
-function (lk::BLookup)(ci::CodeInstance)
-    s = get(lk.known, ci, nothing)
-    s === nothing || return s
-    return bck_cached_summary(ci)
-end
-
-function bck_analyze(fr::BFrame, lookup::BLookup)
-    p = bck_extract(fr.ir, Int(fr.src.nargs), lookup)
-    p === nothing && return nothing
-    st = BState(p)
-    st === nothing && return nothing
-    return bck_solve!(st)
-end
-
-function bck_analyze!(fr::BFrame, lookup::BLookup)
-    fr.st = st = bck_analyze(fr, lookup)
-    fr.summary = st === nothing ? nothing : bck_summarize(st)
-    empty!(fr.violations)
-    a = fr.annot
-    if a !== nothing
-        if bck_check_annotation(a, fr.summary, fr.violations)
-            fr.summary = bck_publish(a, fr.summary::BorrowSummary)
+function bck_write_fn(io, prog::BckProgram, fn::BckFn)
+    p(@nospecialize(xs...)) = Base.println(io, xs...)
+    list(xs) = Base.join(xs, " ")
+    region(v::Int) = bck_region(fn, v)
+    p("fn ", fn.name, " ", fn.status, fn.status === :trusted ? bck_str(" ", Base.join(Base.split(fn.reason), "_")) : "")
+    modename(m::UInt8) = m === M_BORROW ? "borrow" : m === M_MUT ? "mut" : m === M_MOVE ? "move" : "fin"
+    for i = 1:length(fn.params)
+        fn.group[i] == i && p("region ", region(fn.params[i]), " ", modename(fn.mode[i]))
+    end
+    # only variables that occur
+    used = BitSet()
+    for v in fn.params
+        v == 0 || push!(used, v)
+    end
+    if fn.status !== :trusted
+        bck_liveness!(fn)
+        for b in fn.blocks
+            for op in b.ops
+                op.dst > 0 && push!(used, op.dst)
+                for a in op.args
+                    a > 0 && push!(used, a)
+                end
+            end
+            b.retv > 0 && push!(used, b.retv)
+        end
+    end
+    for v in used
+        p("var ", v, " ", region(v), fn.token[v] ? " token" : fn.ptrk[v] == -1 ? "" : bck_str(" ptr ", fn.ptrk[v], " ", fn.ptrn[v]))
+    end
+    arg(v::Int) = v == 0 ? "_" : bck_str(v)
+    params = fn.params
+    if fn.role === :fin && length(params) == 2 && params[1] == 0
+        params = params[2:2] # a finalizer has one parameter in the format: leave out the function itself
+    end
+    p(list(Any["params", (arg(v) for v in params)...]))
+    p("ret ", fn.ret == RET_NONE ? "none" : fn.ret == RET_NEW ? "new" : fn.ret == RET_SHARED ? "0" : bck_str(region(fn.params[fn.ret])))
+    if fn.status === :trusted
+        p("end")
+        return
+    end
+    for v in fn.violations
+        p("unsupported ", v.rule, " ", Base.replace(v.msg, '\n' => ' '))
+    end
+    for (i, b) in enumerate(fn.blocks)
+        p("block ", i, b.handler == 0 ? "" : bck_str(" handler ", b.handler))
+        U = i == 1 ? b.usable : intersect(b.usable, b.live)
+        p(list(Any["in", U...]))
+        for op in b.ops
+            bck_write_op(p, list, arg, fn, op)
+        end
+        if b.term == 0x01
+            p(b.retv > 0 ? bck_str("ret ", b.retv) : "ret")
+        elseif b.term == 0x02
+            p("throw")
         else
-            fr.summary = nothing # no summary: everything escapes
+            p(list(Any["goto", b.succs...]))
         end
     end
-    nothing
+    p("end")
+    return
+end
+
+function bck_write_op(p, list, arg, fn::BckFn, op::BckOp)
+    k = op.kind
+    a = op.args
+    if k === OP_ALLOC;       p(list(Any["alloc", op.dst, a...]))
+    elseif k === OP_COPY;    p(list(Any["copy", op.dst, a...]))
+    elseif k === OP_GLOBAL;  p("global ", op.dst, " c", op.a)
+    elseif k === OP_LOAD;    p("load ", op.dst, " ", a[1])
+    elseif k === OP_STORE;   p("store ", a[1], " ", a[2])
+    elseif k === OP_READ;    p("read ", a[1])
+    elseif k === OP_WRITE;   p("write ", a[1])
+    elseif k === OP_JOIN;    p("join ", op.dst, " ", a[1])
+    elseif k === OP_SEND;    p("send ", a[1], " ", a[2])
+    elseif k === OP_RECV;    p("recv ", op.dst, " ", a[1])
+    elseif k === OP_PRES;    p("pres ", op.dst, " ", a[1])
+    elseif k === OP_PTR;     p("ptr ", op.dst, " ", a[1])
+    elseif k === OP_PACC;    p("pacc ", a[1], " ", op.a, " ", op.b, op.w ? " w" : " r")
+    elseif k === OP_UNPRES;  p("unpres ", a[1])
+    elseif k === OP_FIN;     p("fin ", a[1], " ", (op.fn::BckFn).name)
+    elseif k === OP_RELEASE; p(list(Any["release", op.a, a...]))
+    elseif k === OP_SPAWN || k === OP_CALL
+        callee = op.fn::BckFn
+        d = op.dst
+        none = k === OP_CALL && callee.ret == RET_NONE
+        vs = Any[callee.params[i] == 0 ? "_" : arg(a[i]) for i = 1:length(a)]
+        p(list(Any[k === OP_CALL ? "call" : "spawn", none || d == 0 ? "_" : d, callee.name, vs...]))
+        # this case of a union split returns plain data
+        none && d > 0 && p("alloc ", d)
+    end
+    return
+end
+
+###################
+# The interpreter #
+###################
+
+# Infers what the checker needs to see. The results of the native interpreter are used where there are any, but
+# nothing is added to them: the checker runs in the middle of the native interpreter's work.
+struct BckCodeCache
+    own::IdDict{MethodInstance,CodeInstance}
+    native::InternalCodeCache
+end
+get(c::BckCodeCache, mi::MethodInstance, default) = (r = get(c.own, mi, nothing); r === nothing ? get(c.native, mi, default) : r)
+haskey(c::BckCodeCache, mi::MethodInstance) = get(c, mi, nothing) !== nothing
+getindex(c::BckCodeCache, mi::MethodInstance) = get(c, mi, nothing)::CodeInstance
+setindex!(c::BckCodeCache, ci::CodeInstance, mi::MethodInstance) = (c.own[mi] = ci; c)
+
+struct BorrowInterpreter <: AbstractInterpreter
+    world::UInt
+    method_table::CachedMethodTable{InternalMethodTable}
+    inf_cache::InferenceCache
+    codes::IdDict{MethodInstance,CodeInstance}
+    inf_params::InferenceParams
+    opt_params::OptimizationParams
+end
+BorrowInterpreter(world::UInt) = BorrowInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(),
+    IdDict{MethodInstance,CodeInstance}(), InferenceParams(), OptimizationParams())
+InferenceParams(interp::BorrowInterpreter) = interp.inf_params
+OptimizationParams(interp::BorrowInterpreter) = interp.opt_params
+get_inference_world(interp::BorrowInterpreter) = interp.world
+get_inference_cache(interp::BorrowInterpreter) = interp.inf_cache
+cache_owner(::BorrowInterpreter) = :borrowck
+method_table(interp::BorrowInterpreter) = interp.method_table
+may_optimize(::BorrowInterpreter) = false
+# The ordinary heuristic asks whether the optimizer could inline the method, which is not known here
+const_prop_methodinstance_heuristic(::BorrowInterpreter, ::Union{InferenceResult,Nothing}, ::MethodInstance, ::ArgInfo, ::AbsIntState) = true
+may_compress(::BorrowInterpreter) = false
+code_cache(interp::BorrowInterpreter) = BckCodeCache(interp.codes, InternalCodeCache(nothing, WorldRange(interp.world)))
+code_cache(interp::BorrowInterpreter, wr::WorldRange) = BckCodeCache(interp.codes, InternalCodeCache(nothing, wr))
+
+#################
+# 6. Hints      #
+#################
+
+# Is `t` an array or memory whose buffer can be released?
+function bck_has_buffer(@nospecialize t)
+    t = widenconst(t)
+    isa(t, DataType) && isconcretetype(t) || return false
+    bck_is_array(t) || (bck_is_memory(t) && t.parameters[1] === :not_atomic) || return false
+    T = bck_is_array(t) ? t.parameters[1] : t.parameters[2]
+    return isa(T, DataType) && isbitstype(T) && Core.sizeof(T) > 0
 end
 
 """
-    borrowck_frames!(frames::Vector{BFrame}, cycle::Bool)
+    bck_place_hints!(prog, fn)
 
-Check the bodies in `frames`, attach a summary to each, insert drops, and replace the bodies of
-`@borrowck` methods that are in violation. If `cycle`, the frames may call each other recursively.
+Find where regions die that were created in `fn`, and put a `release` there. Only paths that return are considered.
 """
-function borrowck_frames!(frames::Vector{BFrame}, cycle::Bool)
-    known = IdDict{CodeInstance,BorrowSummary}()
-    if cycle
-        # Assume the signatures of the annotated methods, and commit if all bodies keep them. The
-        # summaries that are then inferred are at least as strong. This is an induction over the
-        # depth of the recursion.
-        assumed = IdDict{CodeInstance,BorrowSummary}()
-        for fr in frames
-            ci = bck_frame_ci(fr)
-            a = fr.annot
-            (a === nothing || ci === nothing || a.error != "") && continue
-            assumed[ci] = bck_assumption(a)
-        end
-        if !isempty(assumed)
-            allok = true
-            for fr in frames
-                fr.annot === nothing && continue
-                bck_analyze!(fr, BLookup(assumed))
-                if !isempty(fr.violations)
-                    allok = false
-                    break
-                end
-            end
-            for fr in frames
-                fr.annot === nothing && continue
-                if allok
-                    fr.done = true
-                    ci = bck_frame_ci(fr); s = fr.summary
-                    ci === nothing || s === nothing || (known[ci] = s)
-                else
-                    fr.st = nothing
-                    fr.summary = nothing
-                    empty!(fr.violations)
-                end
-            end
-        end
-    end
-    # Everything else is processed in order, using only facts that are already established.
-    lookup = BLookup(known)
-    for fr in frames
-        fr.done && continue
-        bck_analyze!(fr, lookup)
-        fr.done = true
-        ci = bck_frame_ci(fr); s = fr.summary
-        ci === nothing || s === nothing || (known[ci] = s)
-    end
-    for fr in frames
-        st = fr.st
-        if fr.strict && bck_reject_if_violated!(fr)
+function bck_place_hints!(prog::BckProgram, fn::BckFn)
+    (fn.annotated && fn.status === :checked && fn.role === :call && isempty(fn.violations)) || return
+    ir = fn.ir::IRCode
+    bad = BitSet(); fins = BitSet()
+    bck_signature!(fn, bad, fins)
+    # what there is to clear in each region
+    buffers = IdDict{Int,Vector{Int}}()
+    objects = IdDict{Int,Vector{Int}}()
+    # an SSA value, but not a copy that was made for the certificate
+    isssa(v::Int) = (s = fn.ssa[v]; 0 < s <= length(fn.vars) && fn.vars[s] == v)
+    for b in fn.blocks, op in b.ops
+        v = op.kind === OP_FIN ? op.args[1] : op.dst
+        (v > 0 && isssa(v)) || continue
+        # A variable for these has its value earlier than the statement
+        isa(ir.stmts[fn.ssa[v]][:stmt], Union{PhiCNode,UpsilonNode}) && continue
+        r = bck_region(fn, v)
+        (r == 0 || fn.pgroup[r] != 0 || r in bad) && continue
+        t = ir.stmts[fn.ssa[v]][:type]
+        if op.kind === OP_FIN || (op.kind === OP_CALL && (op.fn::BckFn).fins && (op.fn::BckFn).ret == RET_NEW)
+            ismutabletype(unwrap_unionall(widenconst(t))) || continue
+            l = get!(Vector{Int}, objects, r)
+        elseif (op.kind === OP_ALLOC || op.kind === OP_CALL) && bck_has_buffer(t)
+            l = get!(Vector{Int}, buffers, r)
+        else
             continue
         end
-        s = fr.summary; r = fr.result
-        s === nothing || r === nothing || stack_analysis_result!(r, s)
-        if st !== nothing && (BORROWCK_INSERT[] || BORROWCK_DEBUG[])
-            drops = bck_validated_drops(st, bck_place_drops(st))
-            if BORROWCK_INSERT[] && !isempty(drops)
-                fr.ir = bck_insert_drops!(st.p, fr.mi, drops)
-                bck_set_ir!(fr)
+        contains_is(l, v) || push!(l, v)
+    end
+    isempty(buffers) && isempty(objects) && return
+    bck_liveness!(fn)
+    nb = length(fn.blocks)
+    # blocks from which the function can return
+    canret = BitSet()
+    ishandler = BitSet()
+    for (i, b) in enumerate(fn.blocks)
+        b.term == 0x01 && push!(canret, i)
+        b.handler == 0 || push!(ishandler, b.handler)
+    end
+    changed = true
+    while changed
+        changed = false
+        for (i, b) in enumerate(fn.blocks)
+            i in canret && continue
+            for s in b.succs
+                s in canret && (push!(canret, i); changed = true; break)
             end
         end
     end
-    nothing
-end
-
-function bck_set_ir!(fr::BFrame)
-    opt = fr.opt
-    opt === nothing && return
-    res = opt.optresult
-    res === nothing || (res.ir = fr.ir)
-    nothing
-end
-
-function bck_line(ir::IRCode, idx::Int)
-    1 <= idx <= length(ir.stmts) || return 0
-    return source_location(ir.debuginfo, idx).line
-end
-
-function bck_all_violations(fr::BFrame)
-    vs = copy(fr.violations)
-    for i = 1:length(vs) # `idx` is an argument number for these
-        vs[i] = BorrowViolation(vs[i].rule, vs[i].msg, 0)
+    regions = BitSet()
+    for r in keys(buffers); push!(regions, r); end
+    for r in keys(objects); push!(regions, r); end
+    islive(L::BitSet, r::Int) = begin
+        for v in L
+            bck_region(fn, v) == r && return true
+        end
+        return false
     end
-    st = fr.st
-    if st === nothing
-        push!(vs, BorrowViolation(:unsupported,
-            "cannot check a function that has an exception handler or is too large", 0))
-    else
-        append!(vs, bck_strict(st))
+    # The basic blocks that end in each block of the certificate, to find the predecessors of a block
+    endof = zeros_int(length(ir.cfg.blocks))
+    cur = 0
+    for i = 2:nb
+        fn.blocks[i].bb != 0 && (endof[fn.blocks[i].bb] = i)
     end
-    return vs
+    domtree = construct_domtree(ir)
+    # Is the SSA value `s` defined after statement `after`, or after the phi nodes of `bb`?
+    function defined(s::Int, after::Int, bb::Int)
+        d = block_for_inst(ir, s)
+        b = after == 0 ? bb : block_for_inst(ir, after)
+        d == b && return after == 0 ? isa(ir.stmts[s][:stmt], PhiNode) : s <= after
+        return dominates(domtree, d, b)
+    end
+    inserts = Tuple{Int,Int,BckOp}[] # block, position, operation
+    function put!(i::Int, j::Int, r::Int, U::BitSet, after::Int, bb::Int)
+        vs = Int[]
+        fin = 0
+        # the object that was created last goes first, and buffers after all finalizers
+        for v in Base.sort(get(objects, r, NO_ARGS); by = v -> fn.ssa[v], rev = true)
+            v in U && defined(fn.ssa[v], after, bb) && (push!(vs, v); fin += 1)
+        end
+        for v in get(buffers, r, NO_ARGS)
+            v in U && !contains_is(vs, v) && defined(fn.ssa[v], after, bb) && push!(vs, v)
+        end
+        isempty(vs) && return
+        id = length(inserts) + 1
+        push!(inserts, (i, j, BckOp(OP_RELEASE, after, 0, vs, nothing, id, 0, false)))
+        for (k, v) in enumerate(vs)
+            push!(fn.hints, BckHint(id, v, after, bb, k <= fin))
+        end
+    end
+    for (i, b) in enumerate(fn.blocks)
+        i in canret || continue
+        n = length(b.ops)
+        # liveness after each operation
+        L = bck_live_out(fn, b)
+        after = Vector{BitSet}(undef, n)
+        for j = n:-1:1
+            after[j] = copy(L)
+            bck_op_uses!(L, b.ops[j])
+        end
+        # at the start of a block, if the region was still needed for another way out of all predecessors
+        if b.bb != 0 && !(i in ishandler)
+            preds = ir.cfg.blocks[b.bb].preds
+            for r in regions
+                islive(b.live, r) && continue
+                ok = !isempty(preds)
+                for p in preds
+                    ok = ok && p != 0 && bck_live_at_end(fn, endof, p, r, islive)
+                end
+                ok && put!(i, 0, r, b.usable, 0, b.bb)
+            end
+        end
+        U = copy(b.usable)
+        for (j, op) in enumerate(b.ops)
+            bck_kill!(fn, op, U)
+            op.dst > 0 && push!(U, op.dst)
+            op.idx == 0 && continue
+            j < n && b.ops[j+1].idx == op.idx && continue
+            stmt = ir.stmts[op.idx][:stmt]
+            isa(stmt, Union{PhiNode,PhiCNode,UpsilonNode,EnterNode,GotoIfNot,ReturnNode,GotoNode}) && continue
+            isexpr(stmt, :leave) && continue
+            for r in regions
+                islive(after[j], r) && continue
+                mentions = false
+                for q = j:-1:1
+                    o = b.ops[q]
+                    o.idx == op.idx || break
+                    o.dst > 0 && bck_region(fn, o.dst) == r && (mentions = true)
+                    for a in o.args
+                        a > 0 && bck_region(fn, a) == r && (mentions = true)
+                    end
+                end
+                mentions && put!(i, j, r, U, op.idx, 0)
+            end
+        end
+    end
+    isempty(inserts) && return
+    for (i, j, op) in Base.sort(inserts; by = x -> (x[1], x[2]), rev = true)
+        insert!(fn.blocks[i].ops, j + 1, op)
+    end
+    # The ordinary rules decide whether this is right
+    bck_check!(prog, fn)
+    if !isempty(fn.violations)
+        BCK_DEBUG[] && error(bck_str("borrowck: hints in ", fn.name, " are wrong: ", fn.violations[1].msg))
+        empty!(fn.violations)
+        empty!(fn.hints)
+        for b in fn.blocks
+            filter!(op -> !(op.kind === OP_RELEASE && op.a != 0), b.ops)
+        end
+        bck_flow!(fn)
+    end
+    return
+end
+const BCK_DEBUG = RefValue{Bool}(false)
+const BCK_HINTS = RefValue{Bool}(true) # to measure what hints do: without them, methods are only checked
+
+function bck_live_at_end(fn::BckFn, endof::Vector{Int}, bb::Int, r::Int, islive)
+    # The last block of the basic block is the one whose successors lead out of it
+    i = endof[bb]
+    i == 0 && return false
+    seen = BitSet((i,))
+    while true
+        b = fn.blocks[i]
+        nxt = 0
+        # inside of the basic block, all ways join again
+        for s in b.succs
+            fn.blocks[s].bb == 0 && !bck_is_edge(fn, s) && (nxt = s)
+        end
+        (nxt == 0 || nxt in seen) && return islive(bck_live_out_normal(fn, b), r)
+        push!(seen, nxt)
+        i = nxt
+    end
+end
+# A block that only holds the assignments of phi nodes, on the way to another basic block
+bck_is_edge(fn::BckFn, i::Int) = (b = fn.blocks[i]; length(b.succs) == 1 && fn.blocks[b.succs[1]].bb != 0 &&
+    all(op -> op.kind === OP_COPY || op.kind === OP_ALLOC, b.ops))
+function bck_live_out_normal(fn::BckFn, b::BckBlock)
+    L = BitSet()
+    for s in b.succs
+        union!(L, fn.blocks[s].live)
+    end
+    return L
 end
 
-# A program that violates the rules of `@borrowck` does not run.
-function bck_reject_if_violated!(fr::BFrame)
-    vs = bck_all_violations(fr)
-    isempty(vs) && return false
-    v = vs[1]
-    if v.idx != 0
-        line = bck_line(fr.ir, v.idx)
-    else
-        m = fr.mi.def
-        line = m isa Method ? Int(m.line) : 0
+# Put the hints into the code. They are calls that no pass sees through; the one for buffers is inlined here.
+function bck_insert_hints!(prog::BckProgram, fn::BckFn, ir::IRCode, sv::OptimizationState)
+    interp = prog.interp
+    for h in fn.hints
+        s = fn.ssa[h.var]
+        x = SSAValue(s)
+        t = widenconst(ir.stmts[s][:type])
+        f = h.fin ? Base._finalize_hint : Base._release_hint
+        r = findall(Tuple{typeof(f),Int,t}, method_table(interp); limit=1)
+        (r === nothing || length(r) != 1) && continue
+        stmt = Expr(:invoke, specialize_method(r[1]), GlobalRef(Base, h.fin ? :_finalize_hint : :_release_hint), h.id, x)
+        at = h.after
+        attach_after = at != 0
+        if at == 0
+            range = ir.cfg.blocks[h.bb].stmts
+            at = first(range)
+            while at < last(range) && (isa(ir.stmts[at][:stmt], Union{PhiNode,PhiCNode}) || ir.stmts[at][:stmt] === nothing)
+                at += 1
+            end
+            # a block may consist of phi nodes only
+            attach_after = isa(ir.stmts[at][:stmt], Union{PhiNode,PhiCNode})
+        end
+        insert_node!(ir, SSAValue(at), NewInstruction(stmt, Nothing, NoCallInfo(), ir.stmts[at][:line], IR_FLAG_NOTHROW), attach_after)
     end
-    err = isdefined(Base, :BorrowCheckError) ? Base.BorrowCheckError(v.rule, v.msg, line) : ErrorException(v.msg)
-    old = fr.ir
-    # attribute it to the offending statement
+    ir = compact!(ir)
+    todo = Pair{Int,Any}[]
+    helpers = IdDict{Any,Any}()
+    for idx = 1:length(ir.stmts)
+        stmt = ir.stmts[idx][:stmt]
+        if bck_invokes(stmt, :_release_hint)
+            mi = stmt.args[1]::MethodInstance
+            hir = get(helpers, mi, nothing)
+            if hir === nothing
+                hir, _ = typeinf_ircode(interp, mi, nothing)
+                helpers[mi] = hir
+            end
+            hir, spec_info, di = retrieve_ir_for_inlining(mi, hir::IRCode, true)
+            push!(todo, idx => InliningTodo(mi, hir, spec_info, di, Effects()))
+        elseif bck_invokes(stmt, :_finalize_hint)
+            mi = stmt.args[1]::MethodInstance
+            edge = compileable_specialization(mi, Effects(), InliningEdgeTracker(sv.inlining), NoCallInfo(), sv.inlining)
+            edge isa InvokeCase && (stmt.args[1] = edge.invoke)
+        end
+    end
+    isempty(todo) || (ir = batch_inline!(ir, todo, false, sv.inlining.interp))
+    return ir
+end
+
+### validation of the optimized code
+
+function bck_invokes(@nospecialize(stmt), name::Symbol)
+    isexpr(stmt, :invoke) || return false
+    mi = stmt.args[1]
+    isa(mi, CodeInstance) && (mi = get_ci_mi(mi))
+    isa(mi, MethodInstance) || return false
+    m = mi.def
+    return isa(m, Method) && m.name === name && m.module === Base
+end
+bck_is_finhint(@nospecialize stmt) = bck_invokes(stmt, :_finalize_hint) && length((stmt::Expr).args) == 4
+bck_is_release(@nospecialize stmt) = isexpr(stmt, :foreigncall) &&
+    (n = stmt.args[1]; isa(n, QuoteNode) && (n = n.value); isexpr(n, :tuple) && (n = n.args[1]); isa(n, QuoteNode) && (n = n.value); n === :jl_gc_release_memory)
+
+"""
+    bck_validate_hints(ir) -> (hint, why)
+
+Check the hints in optimized code, without any knowledge of how they got there: after a hint, nothing may be used that
+could be, or point into, what was cleared. Returns the position of a hint that is not justified and the reason, or
+`(0, "")` if all of them are fine.
+
+Everything that a statement connects counts as one object, except what is loaded from it as plain data. An address
+that was computed is followed like a reference.
+"""
+function bck_validate_hints(ir::IRCode)
+    n = length(ir.stmts)
+    na = length(ir.argtypes)
+    parent = Int[i for i = 1:(n + na)]
+    find(i::Int) = (while parent[i] != i; parent[i] = parent[parent[i]]; i = parent[i]; end; i)
+    link!(a::Int, b::Int) = (parent[find(a)] = find(b); nothing)
+    isaddr(@nospecialize t) = (t = widenconst(t); t !== Bottom && (bck_kind(t) === BCK_TRACKED || !Base.isempty(uniontypes(t)) &&
+        any(u -> isa(u, DataType) && (u <: Ptr || bck_holds_ptr(u)), uniontypes(unwrap_unionall(t)))))
+    var = falses(n + na)
+    for i = 1:na
+        var[n+i] = isaddr(ir.argtypes[i])
+    end
+    # addresses as integers: only the result of an intrinsic
+    for i = 1:n
+        var[i] = isaddr(ir.stmts[i][:type]) || isexpr(ir.stmts[i][:stmt], :gc_preserve_begin)
+    end
+    id(@nospecialize x) = isa(x, SSAValue) ? (var[x.id] ? x.id : 0) : isa(x, Argument) ? (var[n+x.n] ? n + x.n : 0) : 0
+    changed = true
+    while changed
+        changed = false
+        for i = 1:n
+            var[i] && continue
+            stmt = ir.stmts[i][:stmt]
+            follows = isa(stmt, Union{PhiNode,PiNode,PhiCNode,UpsilonNode}) ||
+                (isexpr(stmt, :call) && (f = singleton_type(argextype(stmt.args[1], ir)); isa(f, IntrinsicFunction) || f === ifelse) &&
+                 !(widenconst(ir.stmts[i][:type]) === Bool) && f !== Intrinsics.pointerref && f !== Intrinsics.atomic_pointerref)
+            follows || continue
+            for u in userefs(stmt)
+                id(u[]) == 0 || (var[i] = true; changed = true; break)
+            end
+        end
+    end
+    readonly(@nospecialize stmt) = isexpr(stmt, :call) &&
+        (f = singleton_type(argextype(stmt.args[1], ir)); f === (===) || f === isa || f === typeof || f === donotdelete)
+    for i = 1:n
+        stmt = ir.stmts[i][:stmt]
+        readonly(stmt) && continue
+        at = var[i] ? i : 0
+        for u in userefs(stmt)
+            j = id(u[])
+            j == 0 && continue
+            at == 0 ? (at = j) : link!(at, j)
+        end
+    end
+    members = IdDict{Int,Vector{Int}}()
+    for i = 1:(n + na)
+        var[i] && push!(get!(Vector{Int}, members, find(i)), i)
+    end
+    # access to the header of an array, which is still there
+    function header(@nospecialize stmt)
+        isa(stmt, Union{PhiNode,PiNode,PhiCNode,UpsilonNode}) && return true
+        isexpr(stmt, :gc_preserve_end) && return true
+        bck_is_release(stmt) && return true
+        bck_is_finhint(stmt) && return true
+        isexpr(stmt, :call) || return false
+        f = singleton_type(argextype(stmt.args[1], ir))
+        f === Core.sizeof && return bck_is_memory(widenconst(argextype(stmt.args[2], ir)))
+        f === Core.getfield && length(stmt.args) >= 3 || return false
+        t = widenconst(argextype(stmt.args[2], ir))
+        return bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t)
+    end
+    nb = length(ir.cfg.blocks)
+    ins = BitSet[BitSet() for _ = 1:nb]
+    seen = falses(nb)
+    work = BitSet((1,))
+    seen[1] = true
+    killer = zeros_int(n + na) # the hint that cleared a value
+    while !isempty(work)
+        b = popfirst!(work)
+        K = copy(ins[b])
+        for i in ir.cfg.blocks[b].stmts
+            stmt = ir.stmts[i][:stmt]
+            killed = 0
+            if isa(stmt, PhiNode)
+                for k = 1:length(stmt.values)
+                    isassigned(stmt.values, k) && (j = id(stmt.values[k]); j != 0 && j in K && (killed = j))
+                end
+            else
+                for u in userefs(stmt)
+                    j = id(u[])
+                    j != 0 && j in K && (killed = j)
+                end
+            end
+            bck_invokes(stmt, :_release_hint) && return i, "it was not inlined"
+            hint = bck_is_release(stmt) ? stmt.args[6] : bck_is_finhint(stmt) ? stmt.args[4] : nothing
+            if hint !== nothing
+                j = id(hint)
+                j == 0 && return i, "it is not known what it clears"
+                for v in members[find(j)]
+                    v > n && return i, "it clears something that the caller has"
+                    push!(K, v)
+                    killer[v] = i
+                end
+            elseif killed != 0 && !header(stmt)
+                return killer[killed], bck_str("statement ", i, " may use what it clears: ", stmt)
+            end
+            if hint === nothing
+                if killed != 0
+                    push!(K, i)
+                    killer[i] = killer[killed]
+                else
+                    delete!(K, i)
+                end
+            end
+        end
+        for s in ir.cfg.blocks[b].succs
+            if !seen[s] || !issubset(K, ins[s])
+                seen[s] = true
+                union!(ins[s], K)
+                push!(work, s)
+            end
+        end
+    end
+    return 0, ""
+end
+
+function bck_holds_ptr(t::DataType)
+    isconcretetype(t) || return false
+    for i = 1:fieldcount(t)
+        ft = fieldtype(t, i)
+        isa(ft, DataType) && (ft <: Ptr || bck_holds_ptr(ft)) && return true
+    end
+    return false
+end
+
+### replacing the registration of a finalizer
+
+# Give escape analysis our signatures, in addition to what it knows
+struct BckEscapeCache{C,P}
+    native::C
+    prog::P
+end
+function (c::BckEscapeCache)(ci::Union{CodeInstance,MethodInstance})
+    mi = isa(ci, CodeInstance) ? get_ci_mi(ci) : ci
+    m = mi.def
+    isa(m, Method) || return c.native(ci)
+    nargs = Int(m.nargs)
+    if m.name === :_finalize_hint && m.module === Base
+        return EscapeAnalysis.ArgEscapeCache(fill!(Vector{EscapeAnalysis.ArgEscapeInfo}(undef, nargs), EscapeAnalysis.ArgEscapeInfo(0x00)), EscapeAnalysis.ArgAliasing[])
+    end
+    r = c.native(ci)
+    r === false || r === true || return r
+    byrole = get(c.prog.bykey, mi, nothing)
+    fn = byrole === nothing ? nothing : get(byrole::IdDict{Any,Any}, :call, nothing)
+    (fn === nothing || (fn::BckFn).tainted || length(fn.params) != nargs) && return r
+    fn = fn::BckFn
+    thrown = isa(ci, CodeInstance) && is_nothrow(decode_effects(ci.ipo_purity_bits)) ? 0x00 : EscapeAnalysis.ARG_THROWN_ESCAPE
+    infos = Vector{EscapeAnalysis.ArgEscapeInfo}(undef, nargs)
+    aliases = EscapeAnalysis.ArgAliasing[]
+    for i = 1:nargs
+        g = fn.group[i]
+        bits = thrown
+        if fn.params[i] != 0 && g == 0
+            bits = EscapeAnalysis.ARG_ALL_ESCAPE # shared
+        elseif g != 0
+            fn.mode[g] === M_MOVE && (bits = EscapeAnalysis.ARG_ALL_ESCAPE)
+            fn.ret == g && (bits |= EscapeAnalysis.ARG_RETURN_ESCAPE)
+            for j = 1:i-1
+                fn.group[j] == g && push!(aliases, EscapeAnalysis.ArgAliasing(j, i))
+            end
+        end
+        infos[i] = EscapeAnalysis.ArgEscapeInfo(bits)
+    end
+    return EscapeAnalysis.ArgEscapeCache(infos, aliases)
+end
+
+# Can control get from `b` back to `b` without passing `through`?
+function bck_cycle_avoiding(cfg::CFG, b::Int, through::Int)
+    b == through && return false
+    seen = BitSet()
+    work = copy(cfg.blocks[b].succs)
+    while !isempty(work)
+        x = pop!(work)
+        x == b && return true
+        (x == through || x in seen) && continue
+        push!(seen, x)
+        append!(work, cfg.blocks[x].succs)
+    end
+    return false
+end
+
+function bck_skip_pi(ir::IRCode, @nospecialize x)
+    while isa(x, SSAValue)
+        stmt = ir[x][:stmt]
+        isa(stmt, PiNode) || break
+        x = stmt.val
+    end
+    return x
+end
+
+# Call the finalizer directly at the place of its hint, and do not register it. The conditions are in the contract.
+function bck_resolve_finalizers!(prog::BckProgram, ir::IRCode, sv::OptimizationState)
+    regs = Int[]; hints = Int[]
+    for i = 1:length(ir.stmts)
+        stmt = ir.stmts[i][:stmt]
+        bck_is_finhint(stmt) && push!(hints, i)
+        isexpr(stmt, :call) && singleton_type(argextype(stmt.args[1], ir)) === Core.finalizer && push!(regs, i)
+    end
+    (isempty(regs) || isempty(hints)) && return ir
+    regobjs = Any[bck_skip_pi(ir, (ir.stmts[i][:stmt]::Expr).args[3]) for i in regs]
+    hintobjs = Any[bck_skip_pi(ir, (ir.stmts[i][:stmt]::Expr).args[4]) for i in hints]
+    for o in regobjs
+        (isa(o, SSAValue) && isexpr(ir[o][:stmt], :new)) || return ir # may be any object
+    end
+    𝕃ₒ = optimizer_lattice(sv.inlining.interp)
+    estate = nothing
+    domtree = construct_domtree(ir)
+    postdomtree = construct_postdomtree(ir)
+    for h in hints
+        obj = bck_skip_pi(ir, (ir.stmts[h][:stmt]::Expr).args[4])
+        mine = Int[regs[k] for k = 1:length(regs) if regobjs[k] === obj]
+        others = Int[hints[k] for k = 1:length(hints) if hintobjs[k] === obj]
+        (length(mine) == 1 && length(others) == 1) || continue
+        x = obj::SSAValue
+        r = mine[1]
+        rs = ir.stmts[r][:stmt]::Expr
+        length(rs.args) >= 5 && isa(rs.args[5], CodeInstance) || continue
+        fci = rs.args[5]::CodeInstance
+        is_nothrow(decode_effects(fci.ipo_purity_bits)) || continue
+        ab, rb, hb = block_for_inst(ir, x.id), block_for_inst(ir, r), block_for_inst(ir, h)
+        (rb == hb ? r < h : dominates(domtree, rb, hb) && postdominates(postdomtree, hb, rb)) || continue
+        (bck_cycle_avoiding(ir.cfg, rb, ab) || bck_cycle_avoiding(ir.cfg, hb, ab)) && continue
+        ok = true
+        for b in reachable_blocks(ir.cfg, rb, hb)
+            range = ir.cfg.blocks[b].stmts
+            lo = b == rb ? r + 1 : first(range)
+            hi = b == hb ? h - 1 : last(range)
+            for k = lo:hi
+                ok = ok && (has_flag(ir.stmts[k][:flag], IR_FLAG_NOTHROW) || is_nothrow(ir, SSAValue(k)))
+            end
+        end
+        ok || continue
+        if estate === nothing
+            estate = EscapeAnalysis.analyze_escapes(ir, length(ir.argtypes), 𝕃ₒ,
+                BckEscapeCache(get_escape_cache(sv.inlining.interp), prog))
+        end
+        BCK_STATS[1] += 1
+        # (escapes through aliases are part of this)
+        EscapeAnalysis.has_no_escape(estate[x]) || continue
+        BCK_STATS[2] += 1
+        ir.stmts[h][:stmt] = Expr(:invoke, fci, rs.args[2], x)
+        ir.stmts[r][:stmt] = nothing
+    end
+    return ir
+end
+const BCK_STATS = zeros_int(4) # candidates for a direct call; those that do not escape; methods with hints; hints that were removed
+
+############################
+# 7. Entry points          #
+############################
+
+bck_has_meta(ir::IRCode) = begin
+    for m in ir.meta
+        length(m.args) >= 1 && m.args[1] === :own && return true
+    end
+    return false
+end
+
+struct BorrowckState
+    prog::BckProgram
+    fn::BckFn
+    ir::IRCode          # to go on with
+    rejected::Bool
+end
+
+function bck_copy_ir(ir::IRCode)
+    new = copy(ir)
+    for i = 1:length(new.stmts)
+        s = new.stmts[i][:stmt]
+        if isa(s, Expr)
+            new.stmts[i][:stmt] = copy(s)
+        elseif isa(s, PhiNode)
+            new.stmts[i][:stmt] = PhiNode(copy(s.edges), copy(s.values))
+        elseif isa(s, PhiCNode)
+            new.stmts[i][:stmt] = PhiCNode(copy(s.values))
+        end
+    end
+    return new
+end
+
+"""
+    borrowck_pass!(ir, sv) -> ::Union{Nothing,BorrowckState}
+
+Check a method with a signature, just before its calls are inlined. If it violates the rules, then its code is replaced
+by one that throws. Otherwise hints to the collector are inserted.
+"""
+function borrowck_pass!(ir::IRCode, sv::OptimizationState)
+    mi = sv.linfo
+    isa(mi.def, Method) || return nothing
+    prog = BckProgram(BorrowInterpreter(get_inference_world(sv.inlining.interp)))
+    fn = bck_callee!(prog, mi, :call, nothing, 0)
+    fn.status === :checked || return nothing
+    bck_extract!(prog, fn, bck_copy_ir(ir), compute_ir_rettype(ir))
+    bck_solve!(prog)
+    bck_check!(prog, fn)
+    v = bck_first_error(prog, fn)
+    if v !== nothing
+        return BorrowckState(prog, fn, bck_reject(ir, prog, fn, v[1], v[2]), true)
+    end
+    BCK_HINTS[] && bck_place_hints!(prog, fn)
+    isempty(fn.hints) && return BorrowckState(prog, fn, ir, false)
+    # Such a method is not inlined, so that all hints are in code that was checked
+    sv.src.inlining = 0x02
+    BCK_STATS[3] += 1
+    return BorrowckState(prog, fn, bck_insert_hints!(prog, fn, ir, sv), false)
+end
+
+# After the other passes: remove hints that are not justified in the optimized code. The passes do not know what a hint
+# does, and it may always be ignored, so the rest of the code is right without it.
+function borrowck_finish!(st::BorrowckState, ir::IRCode, sv::OptimizationState)
+    (st.rejected || isempty(st.fn.hints)) && return ir
+    ir = compact!(ir)
+    while true
+        hint, why = bck_validate_hints(ir)
+        hint == 0 && break
+        BCK_STATS[4] += 1
+        BCK_DEBUG[] && Core.println("borrowck: a hint in ", st.fn.name, " was removed: ", why)
+        ir.stmts[hint][:stmt] = bck_is_release(ir.stmts[hint][:stmt]) ? Int32(0) : nothing
+    end
+    return bck_resolve_finalizers!(st.prog, ir, sv)
+end
+
+# The first violation that makes this method an error, with the function it is in: its own code, or closures in it
+function bck_first_error(prog::BckProgram, fn::BckFn)
+    for v in fn.violations
+        v.rule === :unsupported || return (fn, v)
+    end
+    for f in prog.fns
+        (f === fn || f.status !== :checked || f.annotated || f.ir === nothing) && continue
+        f.caller === fn || continue
+        bck_check!(prog, f)
+        for v in f.violations
+            v.rule === :unsupported || return (f, v)
+        end
+    end
+    return nothing
+end
+
+function bck_line(fn::BckFn, idx::Int)
+    ir = fn.ir
+    if ir === nothing || !(1 <= idx <= length(ir.stmts))
+        mi = fn.mi
+        return mi === nothing ? 0 : Int((mi.def::Method).line)
+    end
+    line, inside = bck_line_in_file(fn, ir, idx)
+    inside && return line
+    # The statement comes from a macro of another file. Is there something close that was given to this macro?
+    for k = idx-1:-1:1
+        l, inside = bck_line_in_file(fn, ir, k)
+        inside && return l
+    end
+    return line
+end
+
+# The innermost location that is in the same file as the method, and whether it is the innermost one of all
+function bck_line_in_file(fn::BckFn, ir::IRCode, idx::Int)
+    file = ((fn.mi::MethodInstance).def::Method).file
+    di, pc = ir.debuginfo, idx
+    line = 0
+    inside = false
+    while di !== nothing && pc > 0
+        while pc > 0 && has_prev_debuginfo(di, pc)
+            di, pc = prev_debuginfo(di, pc)
+        end
+        pc > 0 || break
+        inside = !isa(di.def, Symbol) || di.def === file
+        if inside
+            l = Int(source_location(di, pc).line)
+            l > 0 ? (line = l) : (inside = false)
+        end
+        di, pc = edge_debuginfo(di, pc)
+    end
+    return line, inside
+end
+
+function bck_reject(old::IRCode, prog::BckProgram, fn::BckFn, in_::BckFn, v::BckViolation)
+    err = Base._borrowck_error(v.rule, bck_message(in_, v), in_.mi, bck_line(in_, v.idx))
+    at = in_ === fn && v.idx > 0 ? v.idx : in_ !== fn && in_.calleridx > 0 ? in_.calleridx : 1
     di = copy(old.debuginfo)
-    at = v.idx == 0 ? 1 : v.idx
     locs = zeros(Int32, 6)
     for k = 1:3
         locs[k] = locs[k+3] = old.debuginfo.codelocs[3 * (at - 1) + k]
@@ -2994,278 +3584,46 @@ function bck_reject_if_violated!(fr::BFrame)
     stmts = InstructionStream(Any[Expr(:call, GlobalRef(Core, :throw), QuoteNode(err)), ReturnNode()],
         Any[Union{}, Union{}], CallInfo[NoCallInfo(), NoCallInfo()], locs, UInt32[IR_FLAG_NULL, IR_FLAG_NULL])
     cfg = CFG(BasicBlock[BasicBlock(StmtRange(1, 2), Int[0], Int[])], Int[]) # 0 is the entry, for inlining
-    fr.ir = IRCode(stmts, cfg, di, old.argtypes, old.meta, old.sptypes, old.valid_worlds)
-    fr.summary = nothing
-    bck_set_ir!(fr)
-    return true
+    return IRCode(stmts, cfg, di, old.argtypes, old.meta, old.sptypes, old.valid_worlds)
 end
 
-function borrowck_results!(results::Vector{InferenceResult}, cycle::Bool)
-    BORROWCK_ANALYSIS[] || return nothing
-    frames = BFrame[]
-    for r in results
-        opt = r.src
-        opt isa OptimizationState || continue
-        res = opt.optresult
-        res === nothing && continue
-        push!(frames, BFrame(r.linfo, opt.src, res.ir, r, opt))
-    end
-    isempty(frames) || borrowck_frames!(frames, cycle)
-    return nothing
-end
-
-##############
-# reflection #
-##############
-
-function bck_reflect(interp::AbstractInterpreter, mi::MethodInstance)
-    frame = typeinf_frame(interp, mi, false)
-    frame === nothing && return nothing
-    opt = OptimizationState(frame, interp)
-    ir = strip_own_drops!(run_passes_ipo_safe(opt.src, opt, nothing))
-    fr = BFrame(mi, opt.src, ir)
-    bck_analyze!(fr, BLookup(IdDict{CodeInstance,BorrowSummary}()))
-    return fr
-end
-
-# How does site `s` first become reachable from outside of the frame?
-function bck_escape_reason(st::BState, s::Int)
-    p = st.p
-    E = BitRows(1, universe(p))
-    first_ = (0, "")
-    for b = 1:length(p.blocks)
-        st.reach[b] || continue
-        bcopy!(E, 1, st.Ein, b)
-        bclr!(E, 1, s) # in a loop, it may have come from below
-        for j in p.blocks[b]
-            op = p.ops[j]
-            had = btest(E, 1, s)
-            bck_escape_op!(st, E, j)
-            if !had && btest(E, 1, s)
-                why = op.kind === OP_STORE ? "stored into an object that may be reachable from elsewhere" :
-                    bck_escape_kind(p.ir.stmts.stmt[op.idx])
-                (first_[1] == 0 || st.returns[b]) && (first_ = (op.idx, why))
-                st.returns[b] && return first_
-            end
-        end
-    end
-    return first_
-end
-
-function bck_escape_kind(@nospecialize stmt)
-    isexpr(stmt, :invoke) && return "passed to a callee that may keep it"
-    isexpr(stmt, :foreigncall) && return "passed as an object to C code"
-    isexpr(stmt, :new) && return "an object of a type that is never freed"
-    isexpr(stmt, :call) && return "passed to a dynamic call, or a builtin that may keep it"
-    return "used by a statement that is not understood"
+function bck_message(fn::BckFn, v::BckViolation)
+    v.other > 0 || return v.msg
+    l = bck_line(fn, v.other)
+    return l > 0 && l != bck_line(fn, v.idx) ? bck_str(v.msg, " (that was in line ", l, ")") : v.msg
 end
 
 """
-    borrowck_report(interp, mi) -> (sites, violations, args, res) or nothing
+    borrowck_program(mi, world) -> (prog, fn)
 
-`sites` has a tuple `(stmt, line, type, status, reason)` per allocation site, where `status` is one of
-`:dropped`, `:dropped_deep`, `:returned`, `:escaped`, `:leaked`; `violations` has a tuple
-`(rule, msg, line)` per violation of the rules of `@borrowck`; `args` and `res` are the
-bits of the [`BorrowSummary`](@ref), or `nothing` if there is no summary.
+Check everything that can be reached from `mi`, for `check_program`. All violations are in `prog.fns[i].violations`.
 """
-function borrowck_report(interp::AbstractInterpreter, mi::MethodInstance)
-    fr = bck_reflect(interp, mi)
-    fr === nothing && return nothing
-    violations = Any[]
-    for v in bck_all_violations(fr)
-        push!(violations, (v.rule, v.msg, bck_line(fr.ir, v.idx)))
-    end
-    sites = Any[]
-    st = fr.st
-    if st !== nothing
-        p = st.p
-        drops = bck_validated_drops(st, bck_place_drops(st))
-        for s = firstsite(p):universe(p)
-            v = sitevar(p, s)
-            idx = v - p.nargs
-            t = widenconst_split(p.ir.stmts.type[idx])
-            where_ = Int[]
-            deep = false
-            for d in drops
-                if d.site == v
-                    push!(where_, d.pos)
-                    deep |= d.deep
-                elseif d.deep && btest(st.B, p.siteof[d.site], s)
-                    push!(where_, d.pos)
-                end
-            end
-            returned = false
-            for op in p.ops
-                op.kind === OP_RET && any(x -> btest(st.L, x, s), op.args) && (returned = true)
-            end
-            eidx, why = bck_escape_reason(st, s)
-            if !isempty(where_)
-                w = where_[1]
-                l = bck_line(p.ir, w > 0 ? w : first(p.ir.cfg.blocks[-w].stmts))
-                why = string(w > 0 ? "after statement %" : "at the start of block #", abs(w), l == 0 ? "" : string(", line ", l),
-                             length(where_) > 1 ? string(" (and ", length(where_) - 1, " more)") : "")
-                status = deep ? :dropped_deep : :dropped
-            elseif eidx != 0
-                status = :escaped
-                l = bck_line(p.ir, eidx)
-                why = string(why, " at %", eidx, l == 0 ? "" : string(", line ", l))
-            elseif returned
-                status = :returned
-                why = "ownership passes to the caller"
-            else
-                status = :leaked
-                why = "no point where every path owns it and nothing refers to it, or only reached when throwing"
-            end
-            push!(sites, (idx, bck_line(p.ir, idx), t, status, why))
+function borrowck_program(mi::MethodInstance, world::UInt)
+    prog = BckProgram(BorrowInterpreter(world))
+    fn = bck_callee!(prog, mi, :call, nothing, 0)
+    for i = 1:length(fn.params)
+        if fn.params[i] != 0 && fn.ptrk[fn.params[i]] != -1
+            bck_violation!(fn, :unsupported, 0, "the entry point takes a pointer")
         end
     end
-    s = fr.summary
-    return (sites, violations, s === nothing ? nothing : s.args, s === nothing ? 0x00 : s.res)
-end
-
-borrowck_report(interp::AbstractInterpreter, match::MethodMatch) = borrowck_report(interp, specialize_method(match))
-
-"""
-    export_certificate(io, f, types; interp, link=false)
-
-Write the abstract operations of the method of `f` for `types`, with all analysis results and the drops,
-in the format described in `Compiler/src/ssair/borrowck_format.md`. Returns the number of methods written.
-With `link`, calls name their callee, so that its signature can be checked if its certificate is in the
-same file. That needs the cached summary of the callee to be the same as the one inferred by exporting
-it, which can be more precise for a recursive method.
-"""
-function export_certificate(io, @nospecialize(f), @nospecialize(types);
-                            interp::AbstractInterpreter=_default_interp(get_world_counter()), link::Bool=false)
-    tt = Base.signature_type(f, types)
-    matches = _findall_matches(interp, tt)
-    matches === nothing && throw(ArgumentError("no matching method"))
-    n = 0
-    for match in matches.matches
-        fr = bck_reflect(interp, specialize_method(match::MethodMatch))
-        (fr === nothing || fr.st === nothing) && continue
-        st = fr.st::BState
-        export_certificate(io, st, bck_validated_drops(st, bck_place_drops(st)), fr.mi, fr.summary, link)
-        n += 1
+    bck_solve!(prog)
+    for f in prog.fns
+        f.status === :trusted || f.ir === nothing || bck_check!(prog, f)
     end
-    return n
-end
-
-bck_export_name(mi::MethodInstance) = Base.join(Base.split(Base.string(mi)), "_")
-
-function bck_export_flags(f::UInt8, esc::Bool)
-    s = Base.string(esc && f & S_ESC != 0x00 ? "e" : "", f & S_RET != 0x00 ? "r" : "", f & S_EXT != 0x00 ? "x" : "",
-               f & S_TAINT != 0x00 ? "t" : "", f & S_MUT != 0x00 ? "m" : "")
-    return isempty(s) ? "-" : s
-end
-
-function export_certificate(io, st::BState, drops::Vector{BDrop}, mi::MethodInstance, summary::Union{Nothing,BorrowSummary},
-                            link::Bool=false)
-    p = st.p
-    fs = firstsite(p); u = universe(p)
-    var(v) = v == p.extv ? 0 : v
-    # loans: 0 for everything external, else the variable of the allocation
-    loan(b) = b < fs ? 0 : sitevar(p, b)
-    row(what, i, r, j) = begin
-        Base.print(io, what, " ", i)
-        zero_ = false
-        b = bnext(r, j, 1)
-        while b != 0
-            b < fs ? (zero_ = true) : Base.print(io, " ", loan(b))
-            b = bnext(r, j, b + 1)
+    JLOptions().check_bounds == 2 &&
+        bck_violation!(fn, :bounds, 0, "Julia was started with `--check-bounds=no`")
+    for (P, f, idx) in prog.views
+        for (V, g) in prog.shrinks
+            hasintersect(P, V) || continue
+            bck_violation!(f, :bounds, idx, bck_str("a view of a `", P, "` is used, but `", g,
+                "` may make such an array shorter in this program, and views do not check this"))
+            break
         end
-        Base.println(io, zero_ ? " 0" : "")
     end
-    list(xs) = for x in xs
-        Base.print(io, " ", var(x))
+    marker = isdefined(Base, :borrow_mut) ? getfield(Base, :borrow_mut) : nothing
+    for f in prog.fns
+        f.status === :trusted || f.ir === nothing || bck_lint!(prog, f, marker)
+        bck_place_hints!(prog, f)
     end
-    Base.println(io, "borrowck 1")
-    Base.println(io, "name ", bck_export_name(mi))
-    Base.println(io, "nargs ", p.nargs)
-    if summary !== nothing
-        Base.print(io, "sig ", summary.res & R_FRESH != 0x00 ? "fresh" : "alias", " ext=", Int(summary.res & R_EXT != 0x00),
-                   " taint=", Int(summary.res & R_TAINT != 0x00))
-        for f in summary.args
-            Base.print(io, " ", bck_export_flags(f, true))
-        end
-        Base.println(io)
-    end
-    Base.println(io, "nvars ", p.nvars + 1)
-    Base.print(io, "maybuf 0"); list(v for v in 1:p.nvars if p.vref[v] && p.vbuf[v] && v != p.extv); Base.println(io)
-    for s = fs:u
-        i = s - fs + 1
-        Base.println(io, "site ", loan(s), " drop=", Int(p.sitedrop[i]), " buf=", Int(p.sitebuf[i]),
-                " str=", Int(p.sitestr[i]))
-    end
-    at(pos) = for d in drops
-        d.pos == pos && Base.println(io, "drop ", d.site, d.deep ? " deep" : " shallow")
-    end
-    for b = 1:length(p.blocks)
-        Base.print(io, "block ", b, " reach=", Int(st.reach[b]), " succs"); list(p.ir.cfg.blocks[b].succs); Base.println(io)
-        entry = true
-        r = p.blocks[b]
-        for j in r
-            op = p.ops[j]
-            if entry && op.kind !== OP_PHI
-                at(-b)
-                entry = false
-            end
-            k = op.kind
-            if k === OP_RET && !isempty(op.args) && !p.vref[op.args[1]]
-                # bits, which only matter as far as they may be an address
-                Base.print(io, "use"); list(op.args); Base.println(io)
-                Base.println(io, "ret")
-            elseif k === OP_ALLOC
-                Base.print(io, "alloc ", op.dst, " ", Int(op.flag)); list(op.args); Base.println(io)
-            elseif k === OP_COPY
-                Base.print(io, "copy ", op.dst); list(op.args); Base.println(io)
-            elseif k === OP_LOAD
-                Base.print(io, "load ", op.dst); list(op.args); Base.println(io)
-            elseif k === OP_STORE
-                Base.print(io, "store"); list(op.args); Base.println(io)
-            elseif k === OP_USE || k === OP_ESCAPE || k === OP_RET
-                Base.print(io, k === OP_USE ? "use" : k === OP_ESCAPE ? "escape" : "ret"); list(op.args); Base.println(io)
-            elseif k === OP_PHI
-                Base.print(io, "phi ", op.dst)
-                for i = 1:length(op.args)
-                    Base.print(io, " ", op.edges[i], ":", var(op.args[i]))
-                end
-                Base.println(io)
-            elseif k === OP_CALL
-                Base.print(io, "call ", op.dst == 0 ? p.nvars + 1 : op.dst, op.flag & R_FRESH != 0x00 ? " fresh" : " alias",
-                      " ext=", Int(op.flag & R_EXT != 0x00), " taint=", Int(op.flag & R_TAINT != 0x00))
-                stmt = p.ir.stmts.stmt[op.idx]
-                callee = link && isexpr(stmt, :invoke) && stmt.args[1] isa CodeInstance ? stmt.args[1]::CodeInstance : nothing
-                s = callee === nothing ? nothing : bck_cached_summary(callee)
-                if s isa BorrowSummary && length(s.args) == length(stmt.args) - 1
-                    # list all arguments, so that they can be matched with the callee's own certificate
-                    Base.print(io, " fn=", bck_export_name(get_ci_mi(callee::CodeInstance)))
-                    for i = 1:length(s.args)
-                        v = bck_var(p, stmt.args[i+1])
-                        Base.print(io, " ", v == 0 ? p.nvars + 3 : var(v), ":", bck_export_flags(s.args[i], false))
-                    end
-                else
-                    for i = 1:length(op.args)
-                        Base.print(io, " ", var(op.args[i]), ":", bck_export_flags(op.aflags[i], false))
-                    end
-                end
-                Base.println(io)
-            end
-            j != last(r) && p.ops[j+1].idx == op.idx || at(op.idx)
-        end
-        entry && at(-b)
-    end
-    for v = 1:p.nvars
-        bisempty(st.L, v) || row("loans", var(v), st.L, v)
-        bisempty(st.D, v) || row("direct", var(v), st.D, v)
-    end
-    for s = fs:u
-        bisempty(st.C, s) || row("contents", loan(s), st.C, s)
-        bisempty(st.Cd, s) || row("dcontents", loan(s), st.Cd, s)
-        bisempty(st.B, s) || row("bufs", loan(s), st.B, s)
-    end
-    for b = 1:length(p.blocks)
-        st.reach[b] && row("escaped", b, st.Ein, b)
-    end
-    Base.println(io, "end")
-    return nothing
+    return prog, fn
 end

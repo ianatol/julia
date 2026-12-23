@@ -1319,7 +1319,7 @@ its argument).
 In a case when all usages are fully eliminated, `struct` allocation may also be erased as
 a result of succeeding dead code elimination.
 """
-function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
+function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing, resolve_finalizers::Bool=true)
     𝕃ₒ = inlining === nothing ? SimpleInferenceLattice.instance : optimizer_lattice(inlining.interp)
     compact = IncrementalCompact(ir)
     defuses = nothing # will be initialized once we encounter mutability in order to reduce dynamic allocations
@@ -1642,7 +1642,7 @@ function sroa_pass!(ir::IRCode, inlining::Union{Nothing,InliningState}=nothing)
         for (_, defuse) in values(defuses)
             filter!(x -> ir[SSAValue(x.idx)][:stmt] !== nothing, defuse.uses)
         end
-        sroa_mutables!(ir, defuses, used_ssas, lazydomtree, inlining)
+        sroa_mutables!(ir, defuses, used_ssas, lazydomtree, inlining, resolve_finalizers)
         return ir
     else
         simple_dce!(compact)
@@ -1829,7 +1829,7 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     return nothing
 end
 
-function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}, used_ssas::Vector{Int}, lazydomtree::LazyDomtree, inlining::Union{Nothing,InliningState})
+function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}, used_ssas::Vector{Int}, lazydomtree::LazyDomtree, inlining::Union{Nothing,InliningState}, resolve_finalizers::Bool=true)
     𝕃ₒ = inlining === nothing ? SimpleInferenceLattice.instance : optimizer_lattice(inlining.interp)
     lazypostdomtree = LazyPostDomtree(ir)
     function find_finalizer_useidx(defuse::SSADefUse)
@@ -1844,6 +1844,8 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
         if finalizer_useidx === nothing || inlining === nothing
             return true
         end
+        # For methods that are checked by the borrow checker, `bck_resolve_finalizers!` does this
+        resolve_finalizers || return false
         return finalizer_useidx
     end
     for (defidx, (intermediaries, defuse)) in defuses

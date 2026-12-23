@@ -1,0 +1,28 @@
+# verdict: malformed
+# why: two functions with one name
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 1
+var 2 2
+params
+ret none
+block 1
+in
+alloc 1
+spawn 2 work 1
+write 1
+ret
+end
+fn main checked
+region 1 move
+var 1 1
+params 1
+ret none
+block 1
+in 1
+write 1
+ret
+end
+end

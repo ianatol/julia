@@ -1,0 +1,27 @@
+# verdict: reject
+# why: a copy of a pointer claims to be protected by another region
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 1 token
+var 2 1 token
+var 3 1 ptr 1 8
+var 4 1 ptr 2 8
+var 5 1
+var 6 1
+params
+ret none
+block 1
+in
+alloc 5
+alloc 6
+pres 1 5
+pres 2 6
+ptr 4 2
+copy 3 4
+unpres 2
+pacc 3 0 8 r
+ret
+end
+end

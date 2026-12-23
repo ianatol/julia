@@ -1,106 +1,113 @@
 /-!
 # Programs
 
-A program is a set of functions. A function body is a control flow graph with one operation per node and
-an explicit successor list. The operations are those of the table in `doc/src/devdocs/borrowck.md`.
-
-An allocation *site* is identified with the variable the operation defines (in Julia IR both are the
-SSA statement number); a parameter is identified with the pseudo-site "graph of that argument".
-Site `0` is reserved: it is the pseudo-loan `EXT`, "not created by this frame, or unknown".
+The programs of `Compiler/src/ssair/borrowck_format.md`: a set of functions, each a control flow graph of blocks. Every
+variable has a fixed region and kind. Region `0` is "shared".
 -/
 namespace Borrowck
 
 abbrev Var := Nat
-abbrev Site := Nat
+abbrev Reg := Nat
 abbrev Addr := Nat
 
-/-- Finite sets of small naturals, as bit masks. -/
-abbrev BitSet := Nat
+/-- Who a region belongs to. `loc` is a region that contains no parameter. -/
+inductive Mode | loc | move | mut | borrow | fin
+deriving DecidableEq, Repr, Inhabited
 
-/-- What the signature (the `@own` annotation, or the inferred summary) says about a parameter.
-`:borrow` and `:mut` are `{}`; `:move` and `:static` are `{ esc := true }`. -/
-structure ArgSig where
-  /-- the callee may let it escape; it is lost to the caller -/
-  esc : Bool := false
-  /-- the result may alias, or contain references into, the graph of this argument -/
-  ret : Bool := false
-  /-- `writes_ext`: the callee may store references that are not fresh into the graph -/
-  ext : Bool := false
-  /-- the callee may store a buffer that is not fresh into the graph -/
-  taint : Bool := false
-deriving Repr, DecidableEq, Inhabited
+inductive Kind
+  /-- references to objects -/
+  | obj
+  /-- a preserve region (the result of `gc_preserve_begin`) -/
+  | tok
+  /-- a raw pointer protected by token `k`, or by a caller if `k = 0`, with `n` valid bytes -/
+  | ptr (k : Var) (n : Nat)
+deriving DecidableEq, Repr, Inhabited
 
-structure Sig where
-  args : List ArgSig
-  /-- the result is a new, uniquely owned object (its contents are described by the other bits) -/
-  fresh : Bool := false
-  /-- `ret_ext`: the result may be, or contain, an external object -/
-  retExt : Bool := false
-  /-- buffers directly referenced by the result may be shared -/
-  retTaint : Bool := false
-deriving Repr, DecidableEq, Inhabited
+inductive Ret
+  /-- no reference -/
+  | none
+  /-- in a region of its own -/
+  | new
+  | shared
+  /-- in this region of the function -/
+  | reg (r : Reg)
+deriving DecidableEq, Repr, Inhabited
 
-inductive Op where
-  /-- `dst = alloc(args...)`; `buf` says whether the object is a `Memory` buffer. -/
-  | alloc (dst : Var) (buf : Bool) (args : List Var)
-  /-- `dst = copy(srcs...)`: Pi node, immutable `new`, `memoryrefnew`, `ifelse`, `gc_preserve_begin`. -/
-  | copy (dst : Var) (srcs : List Var)
-  | load (dst : Var) (src : Var)
-  /-- `store obj val`: `obj.f = val` for some field `f`. -/
-  | store (obj : Var) (val : Var)
-  /-- `dst = fn(args...)` where `fn` is a function of the program with a signature. -/
-  | call (dst : Var) (fn : Nat) (args : List Var)
-  /-- `dst =` something the outside world knows: a global, or the result of an unknown call. An unknown
-  call is `escape`s of its arguments followed by `extern`. -/
-  | extern (dst : Var)
-  /-- Direct access to objects; also branch conditions, loads of bits, `gc_preserve_end`. `use []` is a
-  no-op and, with its successor list, serves as `goto`. -/
-  | use (vs : List Var)
-  | escape (v : Var)
-  | drop (a : Site) (deep : Bool)
-  /-- Parallel assignment, placed on a control flow edge. -/
-  | phi (moves : List (Var × List Var))
-  | ret (v : Var)
+inductive Op
+  | alloc (d : Var) (vs : List Var)
+  | copy (d : Var) (vs : List Var)
+  | load (d v : Var)
+  | store (v x : Var)
+  | read (v : Var)
+  | write (v : Var)
+  | global (d : Var) (g : Nat)
+  | call (d : Option Var) (f : Nat) (args : List (Option Var))
+  | spawn (d : Var) (f : Nat) (args : List (Option Var))
+  | join (d v : Var)
+  | send (v x : Var)
+  | recv (d v : Var)
+  | pres (k v : Var)
+  | ptr (d k : Var)
+  | pacc (p : Var) (off len : Nat) (w : Bool)
+  | unpres (k : Var)
+  | fin (v : Var) (f : Nat)
+  | release (id : Nat) (vs : List Var)
+deriving DecidableEq, Repr, Inhabited
+
+/-- How a block ends. -/
+inductive Term
+  /-- one of these blocks, nondeterministically -/
+  | goto (bs : List Nat)
+  | ret (v : Option Var)
+  | throw
+deriving DecidableEq, Repr, Inhabited
+
+/-- A set of variables, as a bit mask. -/
+abbrev VarSet := Nat
+
+structure Block where
+  handler : Option Nat := none
+  /-- certificate: the usable variables at the start -/
+  inn : VarSet := 0
+  ops : List Op := []
+  term : Term := .throw
 deriving Repr, Inhabited
 
-structure Instr where
-  op : Op
-  /-- With more than one successor the choice is nondeterministic. -/
-  succs : List Nat
-deriving Repr, Inhabited
-
-/-- The parameters of a function are the variables `1 .. sig.args.length`. Execution starts at node 0. -/
+/-- Execution starts at block 0 (block 1 of the text format). -/
 structure Func where
-  sig : Sig
-  code : Array Instr
-  /-- Type information: variables whose type can directly hold a `Memory`/`MemoryRef`, so that storing
-  them may give an object a new directly referenced buffer. -/
-  mayBuf : BitSet
+  vars : Array (Reg × Kind)
+  modes : Array Mode
+  params : List (Option Var)
+  ret : Ret
+  blocks : Array Block
 deriving Repr, Inhabited
 
-abbrev Program := Array Func
+structure Program where
+  funcs : Array Func
+  entry : Nat
+  /-- certificate: functions that a finalizer may run -/
+  quiet : Array Bool
+deriving Repr, Inhabited
 
-/-- Variables whose value an operation needs (`drop` needs only its owner token). -/
+def Func.reg (F : Func) (v : Var) : Reg := (F.vars[v]?.getD (0, .obj)).1
+def Func.kind (F : Func) (v : Var) : Kind := (F.vars[v]?.getD (0, .obj)).2
+def Func.mode (F : Func) (r : Reg) : Mode := if r = 0 then .loc else F.modes[r]?.getD .loc
+def Func.block (F : Func) (b : Nat) : Block := F.blocks[b]?.getD {}
+def Kind.isPtr : Kind → Bool | .ptr _ _ => true | _ => false
+
+/-- The variables that an operation reads. `unpres` does not read its token. -/
 def Op.uses : Op → List Var
-  | .alloc _ _ args => args
-  | .copy _ srcs => srcs
-  | .load _ w => [w]
-  | .store w x => [w, x]
-  | .call _ _ args => args
-  | .extern _ => []
-  | .use vs => vs
-  | .escape v => [v]
-  | .drop _ _ => []
-  | .phi ms => ms.flatMap (·.2)
-  | .ret v => [v]
+  | .alloc _ vs | .copy _ vs | .release _ vs => vs
+  | .load _ v | .read v | .write v | .join _ v | .recv _ v | .pres _ v | .pacc v _ _ _ | .fin v _ => [v]
+  | .ptr _ k => [k]
+  | .store v x | .send v x => [v, x]
+  | .call _ _ as | .spawn _ _ as => as.filterMap id
+  | .global _ _ | .unpres _ => []
 
-def Op.defs : Op → List Var
-  | .alloc d _ _ => [d]
-  | .copy d _ => [d]
-  | .load d _ => [d]
-  | .call d _ _ => [d]
-  | .extern d => [d]
-  | .phi ms => ms.map (·.1)
-  | _ => []
+/-- The variable that an operation assigns. -/
+def Op.dst : Op → Option Var
+  | .alloc d _ | .copy d _ | .load d _ | .global d _ | .spawn d _ _ | .join d _ | .recv d _ | .pres d _ | .ptr d _ => some d
+  | .call d _ _ => d
+  | _ => none
 
 end Borrowck

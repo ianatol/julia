@@ -1427,6 +1427,12 @@ void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags)
     return jl_gc_managed_malloc(sz);
 }
 
+// MMTk frees the data only when it sweeps
+JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m JL_UNUSED) JL_NOTSAFEPOINT
+{
+    return 0;
+}
+
 void jl_gc_notify_image_load(const char* img_data, size_t len)
 {
     mmtk_set_vm_space((void*)img_data, len);

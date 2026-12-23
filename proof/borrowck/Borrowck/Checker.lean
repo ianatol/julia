@@ -1,172 +1,240 @@
 import Borrowck.Syntax
 /-!
-# The executable checker
+# The checker
 
-`check P cs` inspects a program and a certificate: per function the loan sets and, per program point, the
-escaped, owned and live sets. The certificate is untrusted; the checker only tests that it is a (post)
-fixpoint of the constraints of the contract and that each drop is allowed. Everything is local to one
-function, given the signatures of the functions it calls.
+One forward pass over each function, starting from the given sets `Block.inn`. It computes no fixpoint. The rules are those of the
+section "Checks" of `borrowck_format.md`.
 -/
 namespace Borrowck
 
-/-- `p (t + i)` for all bits `i` of `S`, given `S ≤ fuel`. -/
-def bitsFrom (p : Nat → Bool) : (fuel S t : Nat) → Bool
-  | 0, _, _ => true
-  | f + 1, S, t => S == 0 || ((S % 2 == 0 || p t) && bitsFrom p f (S / 2) (t + 1))
+/-! ## Sets of variables -/
 
-/-- `p t` for all bits `t` of `S`. -/
-def bitsAll (S : BitSet) (p : Nat → Bool) : Bool := bitsFrom p S S 0
+/-- The set of the `v < n` with `p v`. -/
+def mask (p : Var → Bool) : Nat → VarSet
+  | 0 => 0
+  | n + 1 => if p n then mask p n ||| 2 ^ n else mask p n
 
-def sub (a b : BitSet) : Bool := a &&& b == a
-def disj (a b : BitSet) : Bool := a &&& b == 0
+/-- Remove all `v` with `p v`. -/
+def remove (U : VarSet) (p : Var → Bool) : VarSet := U &&& mask (fun v => !p v) (U.log2 + 1)
+def insert (U : VarSet) (v : Var) : VarSet := U ||| 2 ^ v
+def insertOpt (U : VarSet) : Option Var → VarSet
+  | some v => insert U v
+  | none => U
+def sub (A B : VarSet) : Bool := A &&& B == A
+def ofList (l : List Var) : VarSet := l.foldl insert 0
 
-structure FCert where
-  /-- `L(v)`; must be closed under `contents` -/
-  loans : Array BitSet
-  /-- `C(a)` -/
-  contents : Array BitSet
-  /-- `B(a)`: loans of what may be directly referenced by a buffer-typed field of `a` -/
-  bufs : Array BitSet
-  /-- `H(a)`: the arguments (bit `i` for parameter `i+1`) in whose graph objects of site `a` may end up -/
-  home : Array BitSet
-  /-- Per node, before its operation: may-escaped sites, owned sites, sites with intact buffers, and live
-  variables. -/
-  esc : Array BitSet
-  own : Array BitSet
-  deep : Array BitSet
-  live : Array BitSet
-  /-- Nodes from which the function does not return normally (it throws or runs forever). What happens there
-  is not part of the signature: the callers will not resume. -/
-  doom : BitSet
-deriving Repr, Inhabited
+/-! ## Regions -/
 
-abbrev Certificate := Array FCert
+/-- The frame may give the region away. -/
+def Func.owned (F : Func) (r : Reg) : Bool := r != 0 && (F.mode r == .loc || F.mode r == .move)
+def Func.writable (F : Func) (r : Reg) : Bool := r != 0 && (F.mode r == .loc || F.mode r == .move || F.mode r == .mut)
+/-- The region of `v` holds the object of a finalizer. -/
+def Func.inFin (F : Func) (v : Var) : Bool := F.reg v != 0 && F.mode (F.reg v) == .fin
+def Func.isPtr (F : Func) (v : Var) : Bool := (F.kind v).isPtr
 
-namespace FCert
-variable (c : FCert)
-def L (v : Var) : BitSet := c.loans.getD v 0
-def C (a : Site) : BitSet := c.contents.getD a 0
-def B (a : Site) : BitSet := c.bufs.getD a 0
-def H (a : Site) : BitSet := c.home.getD a 0
-def E (n : Nat) : BitSet := c.esc.getD n 0
-def O (n : Nat) : BitSet := c.own.getD n 0
-def D (n : Nat) : BitSet := c.deep.getD n 0
-def V (n : Nat) : BitSet := c.live.getD n 0
-def X (n : Nat) : Bool := c.doom.testBit n
-/-- `{a} ∪ B(a)` -/
-def F (a : Site) : BitSet := 2 ^ a ||| c.B a
-end FCert
+/-- `v` may be used as a reference. -/
+def useObj (F : Func) (U : VarSet) (v : Var) : Bool := U.testBit v && F.kind v == .obj
+/-- What `v` refers to may become part of the region of `d`. -/
+def fits (F : Func) (v d : Var) : Bool := F.reg v == F.reg d || F.reg v == 0
+/-- `d` may get a reference to something that is not from a `fin` region. -/
+def dstObj (F : Func) (d : Var) : Bool := F.kind d == .obj && !F.inFin d
 
-def Sig.arg (s : Sig) (i : Nat) : ArgSig := s.args[i]?.getD {}
+/-! ## Calls -/
 
-def sigOf (P : Program) (g : Nat) : Sig := match P[g]? with
-  | some F => F.sig
-  | none => { args := [] }
+/-- The arguments with their parameters: `(p, a)`. -/
+def pairs (ps as : List (Option Var)) : List (Var × Var) :=
+  (ps.zip as).filterMap fun (p, a) => match p, a with | some p, some a => some (p, a) | _, _ => none
 
-/-- Loans of the arguments that the callee may let escape. -/
-def escArgs (c : FCert) : List Var → List ArgSig → BitSet
-  | v :: vs, s :: ss => (if s.esc then c.L v else 0) ||| escArgs c vs ss
-  | _, _ => 0
+/-- `σ(g)`: the region of the caller that is passed for region `g` of `G`, if not all arguments for it are shared. -/
+def sigma (F G : Func) (ps : List (Var × Var)) (g : Reg) : Option Reg :=
+  (ps.find? fun (p, a) => G.reg p == g && F.reg a != 0).map fun (_, a) => F.reg a
 
-/-- `Esc` after an operation. It is never killed. -/
-def escAfter (P : Program) (c : FCert) (e : BitSet) : Op → BitSet
-  | .escape v => e ||| c.L v
-  | .store w x => if disj (c.L w) e then e else e ||| c.L x
-  | .call _ g args => e ||| escArgs c args (sigOf P g).args
-  | _ => e
+def argOk (F G : Func) (U : VarSet) (ps : List (Var × Var)) (pa : Var × Var) : Bool :=
+  let (p, a) := pa
+  let g := G.reg p
+  let r := F.reg a
+  U.testBit a &&
+  (match G.kind p, F.kind a with
+    | .obj, .obj => true
+    | .ptr k n, .ptr _ m => k == 0 && decide (n ≤ m) && !F.inFin a && !G.inFin p && (g == 0 || r != 0 || G.mode g == .borrow)
+    | _, _ => false) &&
+  (if g == 0 then r == 0
+   else r == 0 && G.mode g != .fin || sigma F G ps g == some r && (match G.mode g with
+      | .borrow => F.mode r != .fin
+      | .mut => F.writable r
+      | .move => F.owned r
+      | _ => false))
 
-/-- Sites that an operation frees. -/
-def freed (c : FCert) : Op → BitSet
-  | .drop a deep => if deep then c.F a else 2 ^ a
-  | _ => 0
+/-- Two regions of the callee may get the same region only if both are `borrow`. -/
+def aliasOk (F G : Func) (pa pb : Var × Var) : Bool :=
+  G.reg pa.1 == G.reg pb.1 || F.reg pa.2 == 0 || F.reg pa.2 != F.reg pb.2 ||
+    G.mode (G.reg pa.1) == .borrow && G.mode (G.reg pb.1) == .borrow
 
-/-- Sites that an operation creates a new owned object of. -/
-def ownGen (P : Program) : Op → Var → Bool
-  | .alloc d _ _, a => a == d
-  | .call d g _, a => a == d && (sigOf P g).fresh
-  | _, _ => false
-
-/-- Requirements for passing `v` as an argument with signature `s`; `e'` is `Esc` after the call and `x` says
-that the caller is doomed. -/
-def checkArg (sig : Sig) (c : FCert) (x : Bool) (e' : BitSet) (d v : Var) (s : ArgSig) : Bool :=
-  (!s.esc || x || bitsAll (c.L v) fun t => c.H t == 0) &&
-  (!s.ret || sub (c.L v) (c.L d)) &&
-  (!s.ext || bitsAll (c.L v) fun t =>
-    (t == 0 || (c.C t).testBit 0) && (x || !e'.testBit t || bitsAll (c.H t) fun i => (sig.arg i).ext)) &&
-  (!s.taint || bitsAll (c.L v) fun t =>
-    (t == 0 || (c.B t).testBit 0) && (x || !e'.testBit t || bitsAll (c.H t) fun i => (sig.arg i).taint))
-
-def checkArgs (sig : Sig) (c : FCert) (x : Bool) (e' : BitSet) (d : Var) : List Var → List ArgSig → Bool
-  | v :: vs, s :: ss => checkArg sig c x e' d v s && checkArgs sig c x e' d vs ss
+def shapeOk (G : Func) : List (Option Var) → List (Option Var) → Bool
   | [], [] => true
+  | none :: ps, none :: as => shapeOk G ps as
+  | some p :: ps, none :: as => G.kind p == .obj && shapeOk G ps as
+  | some _ :: ps, some _ :: as => shapeOk G ps as
   | _, _ => false
 
-/-- Storing `x` into something that may not be private: either everything in `x` counts as external from now
-on, which the signature must admit for the arguments that may be written to, or `x` is fresh and becomes
-part of the graphs of these arguments. -/
-def checkStoreEsc (sig : Sig) (c : FCert) (e : BitSet) (buf : Bool) (w x : Var) : Bool :=
-  (bitsAll (c.L x) (fun b => c.H b == 0) &&
-    bitsAll (c.L w) fun t => !e.testBit t ||
-      bitsAll (c.H t) fun i => (sig.arg i).ext && (!buf || (sig.arg i).taint)) ||
-  (disj (c.L x) e &&
-    bitsAll (c.L w) fun t => !e.testBit t ||
-      (c.H t != 0 && bitsAll (c.L x) fun b => sub (c.H t) (c.H b)))
+def argsOk (F G : Func) (U : VarSet) (as : List (Option Var)) : Bool :=
+  let ps := pairs G.params as
+  shapeOk G G.params as && ps.all (argOk F G U ps) && ps.all fun pa => ps.all (aliasOk F G pa)
 
-def checkOp (P : Program) (F : Func) (c : FCert) (n : Nat) : Op → Bool
-  | .alloc d _ args =>
-    d != 0 && (c.L d).testBit d &&
-    args.all fun x => sub (c.L x) (c.C d) && (!F.mayBuf.testBit x || sub (c.L x) (c.B d))
-  | .copy d srcs => srcs.all fun x => sub (c.L x) (c.L d)
-  | .load d w => sub (c.L w) (c.L d)
-  | .store w x =>
-    bitsAll (c.L w) (fun t => t == 0 ||
-      (sub (c.L x) (c.C t) && (!F.mayBuf.testBit x || sub (c.L x) (c.B t)))) &&
-    (disj (c.L w) (c.E n) || c.X n || checkStoreEsc F.sig c (c.E n) (F.mayBuf.testBit x) w x)
-  | .call d g args =>
-    (P[g]?).isSome && d != 0 && (c.L d).testBit d &&
-    checkArgs F.sig c (c.X n) (escAfter P c (c.E n) (.call d g args)) d args (sigOf P g).args &&
-    (!(sigOf P g).retExt || (c.L d).testBit 0) &&
-    (!(sigOf P g).retTaint || (c.B d).testBit 0)
-  | .extern d => (c.L d).testBit 0
-  | .use _ => true
-  | .escape v => c.X n || bitsAll (c.L v) fun t => c.H t == 0
-  | .drop a deep =>
-    (c.O n).testBit a && (!deep || (c.D n).testBit a) && disj (freed c (.drop a deep)) (c.E n)
-  | .phi ms => ms.all fun m => m.2.all fun x => sub (c.L x) (c.L m.1)
-  | .ret v =>
-    !c.X n && (bitsAll (c.L v) fun t => !(c.E n).testBit t ||
-      ((c.H t != 0 || F.sig.retExt) && bitsAll (c.H t) fun i => (F.sig.arg i).ret)) &&
-    (!F.sig.fresh || disj (c.L v) (c.E n) || ((c.O n).testBit v && !(c.E n).testBit v &&
-      (F.sig.retTaint || ((c.D n).testBit v && disj (c.F v) (c.E n)))))
+def callDstOk (F G : Func) (as : List (Option Var)) : Option Var → Bool
+  | none => true
+  | some d => dstObj F d && (match G.ret with
+    | .none => false
+    | .new | .shared => true
+    | .reg R => F.reg d == 0 || (match sigma F G (pairs G.params as) R with
+      | some r => F.reg d == r
+      | none => true))
 
-def checkSucc (P : Program) (c : FCert) (n : Nat) (op : Op) (m : Nat) : Bool :=
-  sub (escAfter P c (c.E n) op) (c.E m) && (!c.X n || c.X m) &&
-  (bitsAll (c.V m) fun v => ((c.V n).testBit v || op.defs.contains v) && disj (c.L v) (freed c op)) &&
-  (bitsAll (c.O m) fun a => ownGen P op a ||
-    ((c.O n).testBit a && !op.defs.contains a && !(freed c op).testBit a)) &&
-  (bitsAll (c.O m &&& c.D m) fun a => ownGen P op a ||
-    ((c.D n).testBit a && disj (c.F a) (freed c op)))
+/-- The variables that a call removes. -/
+def callKill (F G : Func) (as : List (Option Var)) (v : Var) : Bool :=
+  (pairs G.params as).any fun (p, a) => G.reg p != 0 && F.reg v != 0 && F.reg a == F.reg v &&
+    (G.mode (G.reg p) == .move || F.isPtr v && G.mode (G.reg p) == .mut)
 
-def checkInstr (P : Program) (F : Func) (c : FCert) (n : Nat) (i : Instr) : Bool :=
-  (c.E n).testBit 0 && (i.op.uses.all fun v => (c.V n).testBit v) &&
-  checkOp P F c n i.op && i.succs.all fun m => checkSucc P c n i.op m
+/-- `G` may be registered as a finalizer. -/
+def finSig (G : Func) : Bool := match G.params with
+  | [some p] => G.kind p == .obj && G.inFin p && G.ret == .none
+  | _ => false
 
-def checkParam (F : Func) (c : FCert) (i : Nat) : Bool :=
-  if (F.sig.arg i).esc then (c.L (i + 1)).testBit 0
-  else (c.L (i + 1)).testBit (i + 1) && (c.H (i + 1)).testBit i && (c.E 0).testBit (i + 1)
+def isQuiet (P : Program) (f : Nat) : Bool := P.quiet[f]?.getD false
 
-def checkFunc (P : Program) (F : Func) (c : FCert) : Bool :=
-  c.H 0 == 0 && (c.E 0).testBit 0 && c.O 0 == 0 &&
-  (List.range c.loans.size).all (fun v => bitsAll (c.L v) fun t => sub (c.C t) (c.L v)) &&
-  (List.range F.sig.args.length).all (checkParam F c) &&
-  (List.range F.code.size).all fun n => match F.code[n]? with
-    | some i => checkInstr P F c n i
+def isFinalizer (P : Program) (f : Nat) : Bool := isQuiet P f && match P.funcs[f]? with
+  | some G => finSig G
+  | none => false
+
+/-! ## Operations -/
+
+def opOk (P : Program) (F : Func) (U : VarSet) : Op → Bool
+  | .alloc d vs => dstObj F d && vs.all fun v => useObj F U v && fits F v d
+  | .copy d vs => match F.kind d with
+    | .obj => vs.all fun v => useObj F U v && (fits F v d || F.reg d == 0)
+    | .ptr k n => !F.inFin d && !vs.isEmpty && vs.all fun v => U.testBit v && F.reg v == F.reg d && (match F.kind v with
+      | .ptr k' m => k' == k && decide (n ≤ m)
+      | _ => false)
+    | .tok => false
+  | .load d v => F.kind d == .obj && useObj F U v && (F.reg d == 0 || fits F v d && !F.inFin v)
+  | .store v x => useObj F U v && useObj F U x &&
+      (F.writable (F.reg v) && fits F x v || F.reg v == 0 && F.reg x == 0)
+  | .read v => useObj F U v
+  | .write v => useObj F U v && (F.writable (F.reg v) || F.inFin v)
+  | .global d _ => F.kind d == .obj && F.reg d == 0
+  | .call d f as => match P.funcs[f]? with
+    | some G => argsOk F G U as && callDstOk F G as d
+    | none => false
+  | .spawn d f as => match P.funcs[f]? with
+    | some G => argsOk F G U as && dstObj F d && F.reg d != 0 &&
+        G.params.all fun
+          | some p => G.kind p == .obj && (G.reg p == 0 || G.mode (G.reg p) == .move)
+          | none => true
+    | none => false
+  | .join d v => useObj F U v && F.reg v != 0 && !F.inFin v && F.kind d == .obj && (F.reg d == F.reg v || F.reg d == 0)
+  | .send v x => useObj F U v && useObj F U x && F.reg v == 0 && (F.reg x == 0 || F.owned (F.reg x))
+  | .recv d v => useObj F U v && F.reg v == 0 && dstObj F d
+  | .pres k v => k != 0 && F.kind k == .tok && useObj F U v && F.reg k == F.reg v && !F.inFin v
+  | .ptr d k => k != 0 && U.testBit k && F.kind k == .tok && F.reg d == F.reg k && !F.inFin d && (match F.kind d with
+    | .ptr k' _ => k' == k
+    | _ => false)
+  | .pacc p off len w => U.testBit p && (match F.kind p with
+    | .ptr _ n => decide (off + len ≤ n)
+    | _ => false) && (!w || F.writable (F.reg p))
+  | .unpres k => k != 0 && F.kind k == .tok
+  | .fin v f => useObj F U v && F.writable (F.reg v) && isFinalizer P f
+  | .release _ vs => vs.all fun v => useObj F U v && F.owned (F.reg v)
+
+/-- The variables that an operation removes from `U`. -/
+def opKill (P : Program) (F : Func) : Op → Var → Bool
+  | .store v _, p => F.reg v != 0 && F.isPtr p && F.reg p == F.reg v
+  | .call _ f as, p | .spawn _ f as, p => match P.funcs[f]? with
+    | some G => callKill F G as p
+    | none => false
+  | .send _ x, p => F.reg x != 0 && F.reg p == F.reg x
+  | .pres k _, p => match F.kind p with
+    | .ptr k' _ => k' == k
+    | _ => false
+  | .unpres k, p => p == k || (match F.kind p with
+    | .ptr k' _ => k' == k
+    | _ => false)
+  | .release _ vs, p => vs.any fun v => F.reg p == F.reg v
+  | _, _ => false
+
+def termOk (F : Func) (U : VarSet) : Term → Bool
+  | .goto bs => bs.all fun b => sub (F.block b).inn U
+  | .ret none => F.ret == .none
+  | .ret (some v) => useObj F U v && !F.inFin v && (match F.ret with
+    | .none => false
+    | .new => F.reg v == 0 || F.owned (F.reg v)
+    | .shared => F.reg v == 0
+    | .reg R => F.reg v == 0 || F.reg v == R)
+  | .throw => true
+
+/-- What is usable at the start of the handler. -/
+def handlerOk (F : Func) (h : Option Nat) (U : VarSet) : Bool := match h with
+  | some H => sub (F.block H).inn U
+  | none => true
+
+/-- An exception leaves the preserve regions of the frame: no token, and no pointer that is protected by one. -/
+def handlerVars (F : Func) (h : Option Nat) : Bool := match h with
+  | some H => sub (F.block H).inn (remove (F.block H).inn fun v => match F.kind v with
+    | .obj => false
+    | .tok => true
+    | .ptr k _ => k != 0)
+  | none => true
+
+def checkOps (P : Program) (F : Func) (h : Option Nat) : VarSet → List Op → Term → Bool
+  | U, [], t => termOk F U t && (match t with | .throw => handlerOk F h U | _ => true)
+  | U, op :: ops, t =>
+    let U' := remove U (opKill P F op)
+    opOk P F U op && handlerOk F h U' && checkOps P F h (insertOpt U' op.dst) ops t
+
+def checkBlock (P : Program) (F : Func) (b : Block) : Bool :=
+  handlerVars F b.handler && checkOps P F b.handler b.inn b.ops b.term
+
+/-! ## Programs -/
+
+/-- What a function that a finalizer may run does not do: exchange references with other tasks. -/
+def quietOp (P : Program) (F : Func) : Op → Bool
+  | .send _ _ | .recv _ _ | .spawn _ _ _ | .join _ _ => false
+  | .store v _ => F.reg v != 0
+  | .call _ f _ => isQuiet P f
+  | _ => true
+
+def noDup : List (Option Var) → Bool
+  | [] => true
+  | none :: ps => noDup ps
+  | some p :: ps => !ps.contains (some p) && noDup ps
+
+/-- Rules about the form of a function. The proof does not need them; they keep out certificates that are likely mistakes of
+the exporter. -/
+def wellFormed (F : Func) : Bool :=
+  !F.blocks.isEmpty && noDup F.params &&
+  F.params.all (fun
+    | some p => decide (p < F.vars.size) && (F.reg p == 0 || F.mode (F.reg p) != .loc) && F.kind p != .tok
+    | none => true) &&
+  F.blocks.all (fun b =>
+    (match b.handler with | some H => H != 0 && decide (H < F.blocks.size) | none => true) &&
+    (match b.term with | .goto bs => !bs.isEmpty && bs.all fun b => b != 0 && decide (b < F.blocks.size) | _ => true))
+
+def checkFunc (P : Program) (F : Func) : Bool :=
+  wellFormed F &&
+  sub (F.block 0).inn (ofList (F.params.filterMap id)) &&
+  F.blocks.all (checkBlock P F)
+
+def checkQuiet (P : Program) : Bool :=
+  (List.range P.funcs.size).all fun f => !isQuiet P f || (match P.funcs[f]? with
+    | some F => F.blocks.all fun b => b.ops.all (quietOp P F)
+    | none => true)
+
+/-- The entry point is called with separate regions, and has no pointer parameters. -/
+def entryOk (P : Program) : Bool := match P.funcs[P.entry]? with
+  | some F => F.params.all fun
+    | some p => F.kind p == .obj && !F.inFin p
     | none => true
+  | none => false
 
-/-- The whole program: each function on its own, assuming only the signatures of the others. -/
-def check (P : Program) (cs : Certificate) : Bool :=
-  (List.range P.size).all fun g => match P[g]? with
-    | some F => checkFunc P F (cs.getD g default)
-    | none => true
+def check (P : Program) : Bool := P.funcs.all (checkFunc P) && checkQuiet P && entryOk P
 
 end Borrowck

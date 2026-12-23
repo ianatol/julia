@@ -541,6 +541,8 @@ struct ArgEscapeCache
         end
         return new(argescapes, argaliases)
     end
+    # for summaries that come from ownership signatures
+    ArgEscapeCache(argescapes::Vector{ArgEscapeInfo}, argaliases::Vector{ArgAliasing}) = new(argescapes, argaliases)
 end
 
 abstract type Change end

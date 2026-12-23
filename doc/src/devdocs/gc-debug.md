@@ -33,6 +33,14 @@ make -j
 When Julia is built with `WITH_GC_DEBUG_ENV=1`, the following environment
 variables are recognized at startup.
 
+### `JULIA_GC_POISON_RELEASED`
+
+`jl_gc_release_memory` lets the GC free the data of a `Memory` before the next
+collection. The borrow checker inserts calls of it. If this variable is
+set to a value other than `0`, then the data is filled with the byte `0xdb` and leaked
+instead, so that wrong uses become visible. If the same `Memory` is released again, a
+message and a backtrace are printed.
+
 ### `JULIA_GC_WAIT_FOR_DEBUGGER`
 
 If set to any value other than `0`, the GC will pause and wait for a debugger

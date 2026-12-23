@@ -1135,8 +1135,10 @@ export
 
     # ownership
     @borrowck,
-    code_borrowck,
+    @check_program,
+    @own,
     BorrowCheckError,
+    check_program,
     borrow,
     borrow_mut,
     drop!,

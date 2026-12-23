@@ -324,7 +324,6 @@ function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, t
     opt = frame.result.src
     if opt isa OptimizationState # implies `may_optimize(interp) === true`
         optimize(interp::I, opt::OptimizationState{I}, frame.result)
-        borrowck_results!(InferenceResult[frame.result], !isempty(frame.cycle_backedges))
         # check the valid_worlds hasn't been narrowed by added :invoke edges or resolving a global access
         valid_worlds = intersect(frame.valid_worlds, world_range(opt.src))
         valid_worlds = intersect(valid_worlds, compute_recursive_worlds(opt.inlining.edges))
@@ -473,7 +472,6 @@ function finish_cycle(interp::AbstractInterpreter, frames::Vector{AbsIntState{I}
         caller.time_paused = UInt64(0)
         caller.time_caches = 0.0
     end
-    borrowck_results!(InferenceResult[(frames[frameid]::InferenceState).result for frameid = cycleid:length(frames)], true)
     # Calls to an already in-progress SCC member consume its current facts
     # immediately and record only a cycle backedge. Usually the member's published
     # CI later certifies those facts. If any member will not publish its exact CI
@@ -1773,7 +1771,6 @@ function typeinf_frame(interp::AbstractInterpreter, mi::MethodInstance, run_opti
         else
             opt = OptimizationState(frame, interp)
             optimize(interp, opt, frame.result)
-            borrowck_results!(InferenceResult[frame.result], !isempty(frame.cycle_backedges))
             src = ir_to_codeinf!(opt, frame, materialize_inference_edges(opt.inlining.edges))
         end
         result.src = frame.src = src

@@ -1,0 +1,20 @@
+# verdict: reject
+# why: a write to a shared object through a pointer
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 0
+var 2 0 token
+var 3 0 ptr 2 8
+params
+ret none
+block 1
+in
+alloc 1
+pres 2 1
+ptr 3 2
+pacc 3 0 8 w
+ret
+end
+end

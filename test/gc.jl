@@ -370,3 +370,61 @@ GC.enable(true); GC.gc(false) # incremental collection
         Libc.free(p)
     end
 end
+
+@testset "jl_gc_release_memory" begin
+    # The hint that the data of a `Memory` is dead. The borrow checker inserts it.
+    release(m) = @ccall jl_gc_release_memory(m::Any)::Cint
+    # Is the data gone? The compiler assumes that `m.ptr` is never null.
+    released(m) = GC.@preserve m unsafe_load(Ptr{Ptr{Cvoid}}(pointer_from_objref(m)), 2) == C_NULL
+    function freed(m)
+        n = length(m)
+        ok = release(m) == 1
+        return ok && released(m) && length(m) == n && release(m) == 0
+    end
+    ignored(m) = release(m) == 0 && !released(m)
+    if Base.USING_STOCK_GC
+        @test freed(Memory{Int}(undef, 1000))
+        @test freed(Memory{Float32}(undef, 10^6)) # starts past its allocation
+        @test freed(AtomicMemory{Int}(undef, 1000))
+        @test freed(fill!(Memory{Union{Int,Nothing}}(undef, 1000), nothing))
+        let ms = [Memory{Int}(undef, 1000) for _ in 1:20], old = Memory{Int}(undef, 10^5)
+            @test freed(ms[10]) && freed(ms[20]) && freed(ms[1])
+            GC.gc(); GC.gc()
+            @test freed(old)
+            GC.gc(false); GC.gc()
+            @test length(old) == 10^5 && !any(released, ms[2:9])
+        end
+        let m = Memory{Int}(undef, 10^7) # large enough to be unmapped
+            Libc.errno(77)
+            r, e = release(m), Libc.errno()
+            @test (r, e) == (1, 77)
+        end
+        # each buffer is subtracted from the heap size, so nothing is left to collect
+        loop(k) = for _ in 1:k; release(Memory{Int}(undef, 10^5)); end
+        loop(1)
+        pauses = Base.gc_num().pause
+        loop(10^4) # 8 GB
+        @test Base.gc_num().pause - pauses < 100
+    end
+    @test ignored(Memory{Int}(undef, 0))
+    @test ignored(Memory{UInt8}(undef, 100))
+    @test ignored(fill!(Memory{Any}(undef, 1000), nothing))
+    @test ignored(fill!(Memory{Tuple{Int,Any}}(undef, 1000), (1, 2)))
+    @test ignored(Base.StringMemory(5000))
+    @test ignored(unsafe_wrap(Memory{Int}, Ptr{Int}(Libc.malloc(8000)), 1000; own=true))
+
+    # with the debugging switch, data stays and is overwritten, and a second release is reported
+    if Base.USING_STOCK_GC
+        code = """
+            release(m) = @ccall jl_gc_release_memory(m::Any)::Cint
+            let m = Memory{UInt8}(undef, 5000), p = pointer(m)
+                r = release(m)
+                print((r, unsafe_load(p), unsafe_load(p, 5000), release(m)))
+            end
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $code`, "JULIA_GC_POISON_RELEASED" => "1")
+        err = IOBuffer()
+        @test readchomp(pipeline(cmd; stderr=err)) == "(1, 0xdb, 0xdb, 0)"
+        @test occursin("released twice", String(take!(err)))
+    end
+end

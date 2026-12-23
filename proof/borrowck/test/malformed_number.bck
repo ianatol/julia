@@ -1,0 +1,17 @@
+# verdict: malformed
+# why: a number with something behind it
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 1x
+params
+ret none
+block 1
+in
+alloc 1
+release 1 1
+read 1
+ret
+end
+end
