@@ -1,8 +1,8 @@
 # Borrow checker
 
-The borrow checker is a static analysis on top of the garbage collector. In checked code it also tells the collector
-which objects are dead, so that they are freed before the next collection. It does not change how unannotated code
-is compiled or run. Its purpose is this guarantee:
+The borrow checker is a static analysis on top of the garbage collector. In checked code it also
+runs finalizers at the point where it proves that their object is dead, instead of at some later collection. It does
+not change how unannotated code is compiled or run, and needs no change to the runtime. Its purpose is this guarantee:
 
 > A fully borrow-annotated program with no borrow violations can be proven memory safe at compile time.
 
@@ -17,8 +17,8 @@ An execution is memory safe if it never does any of the following:
 1. **Dangling access**: use of a raw pointer after the object it points into was collected, or after the buffer was
    replaced. The collector may reclaim any object that is not reachable from a *live* variable, a `GC.@preserve`
    region that is still open, a global, or a suspended task. A raw pointer keeps nothing alive.
-2. **Use after free, double free, invalid free**, both of memory that is managed by hand (`Libc.malloc`, `Owned`) and
-   of objects that the compiler frees early.
+2. **Use after free, double free, invalid free**, of memory that is managed by hand (`Libc.malloc`, `Owned`),
+   including when a finalizer that the compiler inserted frees it.
 3. **Out-of-bounds access.** A failing bounds check that throws is safe.
 4. **Data race**: two tasks access the same location without synchronization, and at least one access is a write.
 5. **Type confusion**: an access to memory as a type it does not hold, when either type contains references.
@@ -69,35 +69,40 @@ memory-safety error.* Only a program that the verified checker accepts is report
 The check uses inferred code *before* inlining, so whether a program is accepted does not depend on what the
 optimizer does, and unreachable and throwing paths are checked too.
 
-## Early frees
+## Early finalization
 
-In checked code, the compiler frees an object that it owns after the last use, instead of leaving it to the next
-collection. An early free is an optimization with these rules:
+In checked code, the compiler statically inserts the finalizer of an object that it owns after the last use of the
+object. This generalizes what `try_resolve_finalizer!` (`Compiler/src/ssair/passes.jl`) does for objects that do not
+leave a method.
 
-* It must be proven. The object is uniquely owned at that point: no variable that is used later, no suspended caller,
-  task, global, or live object can reach it, and no raw pointer into it is used later. Whatever is not proven is left
-  to the collector, so a missing proof costs memory for a while, never safety.
-* Frees are inserted into optimized code, after inlining and `GC.@preserve` lowering decisions are known, and no later
-  pass may move an access past one. They are checked again by an independent validator, and appear in a certificate
-  that the verified checker accepts by the same rules. A program is only `proven` with its early frees included.
-* The collector must agree. The runtime may decline any free, for example of an object that is in a remembered set,
-  has a finalizer or a weak reference, is in an image, or while a sweep is running. A freed cell must never be
-  visible to marking or sweeping as a live or as a doubly free cell. Accounting (`gc_num`, heap size) stays right.
-* Buffers matter most: the `Memory` of an array, and buffers that growth has replaced.
-* A collector without support for it (MMTk) ignores early frees.
+* **What is inserted** is an ordinary call: the finalizer itself, replacing its registration, if both are visible in
+  the method after inlining; otherwise `finalize(x)`, which runs and removes the finalizers that a callee registered.
+  There is no other way of freeing. The memory of the object itself stays with the collector, and so does everything
+  without a finalizer, such as an `Array`.
+* **It must be proven.** The object is uniquely owned there: no variable that is used later, no caller, task, global
+  or live object can reach it, and no pointer derived from it, or from the resource that its finalizer releases, is used
+  later. Whatever is not proven is left to the collector: that delays a finalizer, but is never unsafe.
+* **Each finalizer runs once**, on every path. On exceptional paths, or where paths disagree, it may be left to the
+  collector.
+* **Observable behaviour.** A finalizer now runs in the task that owned the object, possibly while it holds locks. The
+  existing conditions for inlining finalizers (`is_finalizer_inlineable`) must hold, or the finalizer must be checked or
+  trusted code that is known not to block or yield. Its own body is part of the program that is checked.
+* Insertions are rechecked by an independent validator and appear in the certificate that the verified checker accepts.
+  A program is only `proven` with its inserted finalizers included.
 
 ## Escape analysis
 
-`EscapeAnalysis` already computes, on optimized code, where values escape, what they may alias, and how arguments
-escape through calls. The borrow checker uses it to
+`try_resolve_finalizer!` already relies on `EscapeAnalysis` when an object is passed to other code. The borrow checker
+works with it rather than beside it:
 
-* skip work: an allocation that it says escapes is not analyzed further as a candidate for an early free;
-* find candidates and add precision, for example for fields and for summaries of unannotated callees.
+* escape analysis finds candidates, rules out objects that escape, and gives liveness and alias information;
+* the borrow checker adds what escape analysis cannot see: ownership across calls that are not inlined, moves,
+  finalizers registered by a callee, and aliases through phi nodes;
+* the two share summaries of callees where possible.
 
-Its results are hints, not evidence, since it is not verified. A free is inserted only if the validator accepts it
-without relying on a hint, and a hint never turns a violation into an accepted program. In the other direction, checked
-`@own` signatures can make escape analysis more precise, but only for checked callees. The two share one summary cache
-where possible. A disagreement in which escape analysis claims *less* escape than the checker derives is worth a report.
+Escape analysis is not verified, so its results are hints. A finalizer is inserted only if the validator accepts it
+without relying on a hint, and a hint never turns a violation into an accepted program. A disagreement in which escape
+analysis claims *less* escape than the checker derives is worth a report.
 
 ## Trusted base
 
