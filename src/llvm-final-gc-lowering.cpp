@@ -9,7 +9,6 @@ STATISTIC(PopGCFrameCount, "Number of lowered popGCFrameFunc intrinsics");
 STATISTIC(GetGCFrameSlotCount, "Number of lowered getGCFrameSlotFunc intrinsics");
 STATISTIC(QueueGCRootCount, "Number of lowered queueGCRootFunc intrinsics");
 STATISTIC(SafepointCount, "Number of lowered safepoint intrinsics");
-STATISTIC(OwnDropCount, "Number of lowered drop intrinsics");
 
 void FinalLowerGC::lowerNewGCFrame(CallInst *target, Function &F)
 {
@@ -125,37 +124,6 @@ void FinalLowerGC::lowerSafepoint(CallInst *target, Function &F)
     target->eraseFromParent();
 }
 
-// This is separate from the rest, since a drop does not require the function to have a pgcstack
-bool FinalLowerGC::lowerOwnDrops(Function &F)
-{
-    if (!own_drop_func && !own_drop_deep_func && !own_drop_memory_func)
-        return false;
-    bool any = false;
-    for (auto &BB : F) {
-        for (auto &I : BB) {
-            auto *CI = dyn_cast<CallInst>(&I);
-            if (!CI)
-                continue;
-            Value *callee = CI->getCalledOperand();
-            if (!isOwnDropFunc(callee))
-                continue;
-            CI->setCalledFunction(getOrDeclare(callee == own_drop_func ? jl_well_known::OwnDrop :
-                                               callee == own_drop_deep_func ? jl_well_known::OwnDropDeep :
-                                               jl_well_known::OwnDropMemory));
-            ++OwnDropCount;
-            any = true;
-        }
-    }
-    if (!any)
-        return false;
-    // OwnDropCheckPass did this already, but lowering an intrinsic may have added more loads
-    for (auto &BB : F) {
-        for (auto &I : BB)
-            removeInvariance(I);
-    }
-    return true;
-}
-
 static bool hasUse(const JuliaPassContext &ctx, const jl_intrinsics::IntrinsicDescription &v)
 {
     auto Intr = ctx.getOrNull(v);
@@ -182,7 +150,6 @@ bool FinalLowerGC::runOnFunction(Function &F)
 {
     initAll(*F.getParent());
     pgcstack = getPGCstack(F);
-    bool lowered_drops = lowerOwnDrops(F);
 
     auto gc_alloc_bytes = getOrNull(jl_intrinsics::GCAllocBytes);
     SmallVector<CallInst*, 0> write_barriers;
@@ -309,7 +276,7 @@ bool FinalLowerGC::runOnFunction(Function &F)
             }
         }
     #endif
-    return lowered_drops;
+    return false;
 }
 
 PreservedAnalyses FinalLowerGCPass::run(Function &F, FunctionAnalysisManager &AM)

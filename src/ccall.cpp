@@ -32,7 +32,6 @@ TRANSFORMED_CCALL_STAT(jl_set_next_task);
 TRANSFORMED_CCALL_STAT(jl_sigatomic_begin);
 TRANSFORMED_CCALL_STAT(jl_sigatomic_end);
 TRANSFORMED_CCALL_STAT(jl_string_ptr);
-TRANSFORMED_CCALL_STAT(jl_own_drop);
 TRANSFORMED_CCALL_STAT(jl_symbol_name);
 TRANSFORMED_CCALL_STAT(jl_genericmemory_owner);
 TRANSFORMED_CCALL_STAT(jl_alloc_genericmemory);
@@ -1984,26 +1983,6 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         Value *pnt = ctx.builder.CreateInBoundsGEP(ctx.types().T_pjlvalue, ptls_pv, ConstantInt::get(ctx.types().T_size, nt_offset / sizeof(void*)));
         setName(ctx.emission_context, pnt, "next_task_ptr");
         ctx.builder.CreateStore(emit_pointer_from_objref(ctx, boxed(ctx, argv[0])), pnt);
-        return ghostValue(ctx, jl_nothing_type);
-    }
-    else if ((is_libjulia_func(jl_own_drop) || is_libjulia_func(ijl_own_drop) ||
-              is_libjulia_func(jl_own_drop_deep) || is_libjulia_func(ijl_own_drop_deep)) &&
-             nccallargs == 1 && lrt == getVoidTy(ctx.builder.getContext())) {
-        ++CCALL_STAT(jl_own_drop);
-        assert(!isVa && !llvmcall);
-        bool deep = is_libjulia_func(jl_own_drop_deep) || is_libjulia_func(ijl_own_drop_deep);
-        JL_GC_POP();
-        // A value that isn't boxed is not on the heap
-        const jl_cgval_t &obj = argv[0];
-        Value *box = nullptr;
-        if (obj.constant || obj.isghost)
-            ;
-        else if (obj.isboxed)
-            box = boxed(ctx, obj);
-        else if (obj.TIndex && obj.Vboxed)
-            box = obj.Vboxed; // or null while it isn't boxed, which makes the drop do nothing
-        if (box != nullptr)
-            ctx.builder.CreateCall(prepare_call(deep ? own_drop_deep_func : own_drop_func), {box});
         return ghostValue(ctx, jl_nothing_type);
     }
     else if (is_libjulia_func(jl_sigatomic_begin)) {

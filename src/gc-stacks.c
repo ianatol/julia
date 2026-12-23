@@ -118,6 +118,8 @@ static_assert(sizeof(pool_sizes) == JL_N_STACK_POOLS * sizeof(pool_sizes[0]), "J
 // Overflow and idle stacks from the per-thread pools, shared since tasks often
 // release their stack on a different thread than the one that allocated it.
 static small_arraylist_t shared_free_stacks[JL_N_STACK_POOLS];
+// stacks in each shared pool that stayed unused since the last trim
+static size_t shared_free_stacks_lowwater[JL_N_STACK_POOLS];
 static uv_mutex_t shared_free_stacks_lock;
 
 void jl_init_shared_free_stacks(void) JL_NOTSAFEPOINT
@@ -140,6 +142,37 @@ static void push_free_stack(jl_ptls_t ptls, unsigned pool_id, void *stkbuf) JL_N
     pool->items[pool->len - 1] = stkbuf;
     uv_mutex_lock(&shared_free_stacks_lock);
     small_arraylist_push(&shared_free_stacks[pool_id], oldest);
+    uv_mutex_unlock(&shared_free_stacks_lock);
+}
+
+// Move the `n` oldest stacks of a thread's pool to the shared pool
+void gc_share_free_stacks(small_arraylist_t *al, unsigned pool_id, size_t n) JL_NOTSAFEPOINT
+{
+    if (n == 0)
+        return;
+    uv_mutex_lock(&shared_free_stacks_lock);
+    small_arraylist_t *shared = &shared_free_stacks[pool_id];
+    size_t len = shared->len;
+    small_arraylist_grow(shared, n);
+    memcpy(shared->items + len, al->items, n * sizeof(void*));
+    uv_mutex_unlock(&shared_free_stacks_lock);
+    memmove(al->items, al->items + n, (al->len - n) * sizeof(void*));
+    al->len -= n;
+}
+
+// Give back half as many shared stacks as went unused since the last trim.
+// Called during a stack sweep, after the threads' pools were shared.
+void gc_trim_shared_free_stacks(void) JL_NOTSAFEPOINT
+{
+    uv_mutex_lock(&shared_free_stacks_lock);
+    for (int p = 0; p < JL_N_STACK_POOLS; p++) {
+        small_arraylist_t *shared = &shared_free_stacks[p];
+        size_t n = shared_free_stacks_lowwater[p] / 2;
+        assert(n <= shared->len);
+        for (size_t i = 0; i < n; i++)
+            free_stack(small_arraylist_pop(shared), pool_sizes[p]);
+        shared_free_stacks_lowwater[p] = shared->len;
+    }
     uv_mutex_unlock(&shared_free_stacks_lock);
 }
 
@@ -195,28 +228,6 @@ void jl_release_task_stack(jl_ptls_t ptls, jl_task_t *task)
 }
 
 
-// Add a task that is about to get a stack to the `live_tasks` of this thread. Every time that list
-// doubles in length, first remove the tasks from it that gave their stack back.
-// Other threads may be looking at the list. They will see valid tasks, since those are never freed,
-// but might miss one, or see it twice.
-static void push_live_task(jl_ptls_t ptls, jl_task_t *owner) JL_NOTSAFEPOINT
-{
-    jl_thread_heap_common_t *heap = &ptls->gc_tls_common.heap;
-    small_arraylist_t *live_tasks = &heap->live_tasks;
-    size_t len = mtarraylist_length(live_tasks);
-    if (len >= heap->live_tasks_trim) {
-        size_t n = 0;
-        for (size_t i = 0; i < len; i++) {
-            jl_task_t *t = (jl_task_t*)mtarraylist_get(live_tasks, i);
-            if (t->ctx.stkbuf != NULL && t != owner)
-                mtarraylist_add(live_tasks, t, n++);
-        }
-        jl_atomic_store_release((_Atomic(size_t)*)&live_tasks->len, n);
-        heap->live_tasks_trim = n < 32 ? 64 : 2 * n;
-    }
-    mtarraylist_push(live_tasks, owner);
-}
-
 JL_DLLEXPORT void *jl_malloc_stack(size_t *bufsz, jl_task_t *owner) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
@@ -229,12 +240,18 @@ JL_DLLEXPORT void *jl_malloc_stack(size_t *bufsz, jl_task_t *owner) JL_NOTSAFEPO
         small_arraylist_t *pool = &ptls->gc_tls_common.heap.free_stacks[pool_id];
         if (pool->len > 0) {
             stk = small_arraylist_pop(pool);
+            size_t *lowwater = &ptls->gc_tls_common.heap.free_stacks_lowwater[pool_id];
+            if (pool->len < *lowwater)
+                *lowwater = pool->len;
         }
         else {
             uv_mutex_lock(&shared_free_stacks_lock);
             small_arraylist_t *shared = &shared_free_stacks[pool_id];
-            if (shared->len > 0)
+            if (shared->len > 0) {
                 stk = small_arraylist_pop(shared);
+                if (shared->len < shared_free_stacks_lowwater[pool_id])
+                    shared_free_stacks_lowwater[pool_id] = shared->len;
+            }
             uv_mutex_unlock(&shared_free_stacks_lock);
         }
     }
@@ -254,7 +271,8 @@ JL_DLLEXPORT void *jl_malloc_stack(size_t *bufsz, jl_task_t *owner) JL_NOTSAFEPO
     }
     *bufsz = ssize;
     if (owner) {
-        push_live_task(ptls, owner);
+        small_arraylist_t *live_tasks = &ptls->gc_tls_common.heap.live_tasks;
+        mtarraylist_push(live_tasks, owner);
     }
     return stk;
 }

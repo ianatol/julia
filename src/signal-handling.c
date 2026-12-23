@@ -684,6 +684,7 @@ static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
     // child links, and this thread does not participate in stop-the-world -
     // exclude the collector for the walk instead. The mirror load happens
     // inside the exclusion so the loaded object cannot have been swept.
+    jl_safepoint_exclude_gc_begin();
     // Snapshot a consistent (source, generation) pair: seqlock read
     // against jl_set_sigint_source's bracketed swap.
     uint64_t gen;
@@ -711,6 +712,7 @@ static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
         // task's next cancellation point observes the state writes above.
         jl_membarrier();
     }
+    jl_safepoint_exclude_gc_end();
     // Everything below reads only per-thread state and tasks' strongly-held
     // fields - no weakly-reachable source pointers.
     if (src != NULL) {

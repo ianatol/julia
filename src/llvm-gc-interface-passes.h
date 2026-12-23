@@ -426,9 +426,6 @@ private:
     // `julia.field_write_barrier.pN` variant).
     void lowerWriteBarrier(CallInst *target, Function &F);
 
-    // Lowers the `julia.own_drop*` intrinsics. Returns whether there were any.
-    bool lowerOwnDrops(Function &F);
-
     // Check if the pass should be run
     bool shouldRunFinalGC();
 };

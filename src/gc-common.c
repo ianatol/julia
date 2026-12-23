@@ -1,7 +1,6 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 #include "gc-common.h"
-#include "gc-own.h"
 #include "julia.h"
 #include "julia_atomics.h"
 #include "julia_gcext.h"
@@ -458,8 +457,6 @@ void jl_gc_add_finalizer_(jl_ptls_t ptls, void *v, void *f) JL_NOTSAFEPOINT
     // (only one thread since it needs to acquire the finalizer lock).
     // Similar to `finalize_object`, all content mutation has to be done
     // between the acquire and the release of the length.
-    if (gc_ptr_tag(v, GC_FIN_TAG_MASK) != GC_FIN_TAG_MASK) // unless `v` is a C object
-        own_pin((jl_value_t*)gc_ptr_clear_tag(v, GC_FIN_TAG_MASK));
     size_t oldlen = jl_atomic_load_acquire((_Atomic(size_t)*)&a->len);
     if (__unlikely(oldlen + 2 > a->max)) {
         JL_LOCK_NOGC(&finalizers_lock);
@@ -541,6 +538,13 @@ JL_DLLEXPORT void jl_finalize(jl_value_t *o)
 }
 
 // =========================================================================== //
+// Threading
+// =========================================================================== //
+
+int gc_n_threads;
+jl_ptls_t* gc_all_tls_states;
+
+// =========================================================================== //
 // Allocation
 // =========================================================================== //
 
@@ -562,8 +566,10 @@ JL_DLLEXPORT jl_value_t *jl_gc_allocobj(size_t sz) JL_CANSAFEPOINT
 // be abandoned by a delivered reset - and republished on the way out, so a
 // region survives allocation. The allocating variants write the object tag
 // before republishing, since the compiler's own tag store only happens
-// after the call returns, and the leak profile reads every cell's header.
-// A reset-abandoned cell is fully tagged and merely leaks.
+// after the call returns and (stock) sweep reads every cell's header. No
+// safepoint lies between allocation and either tag store, so marking can
+// never observe an untagged live cell; a reset-abandoned cell is fully
+// tagged and merely unreachable.
 STATIC_INLINE jl_reset_ctx_t *reset_region_unpublish(jl_task_t *ct) JL_NOTSAFEPOINT
 {
     jl_reset_ctx_t *reset_ctx = jl_atomic_load_relaxed(&ct->reset_ctx);
@@ -696,6 +702,71 @@ size_t jl_genericmemory_nbytes(jl_genericmemory_t *m) JL_NOTSAFEPOINT
     return sz;
 }
 
+// tracking Memorys with malloc'd storage
+void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags){
+    // This is **NOT** a GC safe point.
+    void *a = (void*)((uintptr_t)m | (flags & GC_MALLOCD_FLAGS));
+    small_arraylist_push(&ptls->gc_tls_common.heap.mallocarrays, a);
+}
+
+// =========================================================================== //
+// GC Debug
+// =========================================================================== //
+
+int gc_slot_to_fieldidx(void *obj, void *slot, jl_datatype_t *vt) JL_NOTSAFEPOINT
+{
+    int nf = (int)jl_datatype_nfields(vt);
+    for (int i = 1; i < nf; i++) {
+        if (slot < (void*)((char*)obj + jl_field_offset(vt, i)))
+            return i - 1;
+    }
+    return nf - 1;
+}
+
+int gc_slot_to_arrayidx(void *obj, void *_slot) JL_NOTSAFEPOINT
+{
+    char *slot = (char*)_slot;
+    jl_datatype_t *vt = (jl_datatype_t*)jl_typeof(obj);
+    char *start = NULL;
+    size_t len = 0;
+    size_t elsize = sizeof(void*);
+    if (vt == jl_module_type) {
+        jl_module_t *m = (jl_module_t*)obj;
+        start = (char*)m->usings.items;
+        len = module_usings_length(m);
+        elsize = sizeof(struct _jl_module_using);
+    }
+    else if (vt == jl_simplevector_type) {
+        start = (char*)jl_svec_data(obj);
+        len = jl_svec_len(obj);
+    }
+    else if (vt->name == jl_genericmemory_typename) {
+        jl_genericmemory_t *mem = (jl_genericmemory_t*)obj;
+        start = (char*)mem->ptr;
+        len = mem->length;
+    }
+    else if (vt == jl_cancel_source_type) {
+        // the (strong) `parent` slots of the trailing link entries are the
+        // only slots marked as an array (see the objarray mark with stride
+        // sizeof(jl_cancel_parent_link_t) in gc-stock.c)
+        jl_cancel_source_t *s = (jl_cancel_source_t*)obj;
+        start = (char*)jl_cancel_source_links(s);
+        len = s->nparents;
+        elsize = sizeof(jl_cancel_parent_link_t);
+    }
+    else if (vt == jl_wait_entry_type) {
+        // the `owner`/`next` slots of the trailing wait slots are marked as
+        // strided arrays (see gc-stock.c)
+        jl_wait_entry_t *w = (jl_wait_entry_t*)obj;
+        start = (char*)jl_wait_entry_slots(w);
+        len = w->nslots;
+        elsize = sizeof(jl_wait_slot_t);
+    }
+    if (slot < start || slot >= start + elsize * len)
+        return -1;
+    return (slot - start) / elsize;
+}
+
 // =========================================================================== //
 // GC Control
 // =========================================================================== //
@@ -738,11 +809,35 @@ JL_DLLEXPORT void jl_throw_out_of_memory_error(void)
     jl_throw(jl_memory_exception);
 }
 
+// Sweeping mtarraylist_buffers:
+// These buffers are made unreachable via `mtarraylist_resizeto` from mtarraylist.c
+// and are freed at the end of GC via jl_gc_sweep_stack_pools_and_mtarraylist_buffers
+void sweep_mtarraylist_buffers(void) JL_NOTSAFEPOINT
+{
+    for (int i = 0; i < gc_n_threads; i++) {
+        jl_ptls_t ptls = gc_all_tls_states[i];
+        if (ptls == NULL) {
+            continue;
+        }
+        small_arraylist_t *buffers = &ptls->lazily_freed_mtarraylist_buffers;
+        void *buf;
+        while ((buf = small_arraylist_pop(buffers)) != NULL) {
+            free(buf);
+        }
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif
 
+#define JL_GC_ABI_STR_(x) #x
+#define JL_GC_ABI_STR(x) JL_GC_ABI_STR_(x)
 JL_DLLEXPORT const char *jl_gc_image_abi(void)
 {
-    return "own";
+#ifdef WITH_THIRD_PARTY_HEAP
+    return "mmtk-" MMTK_PLAN "-moving-" JL_GC_ABI_STR(MMTK_MOVING);
+#else
+    return "stock";
+#endif
 }

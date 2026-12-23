@@ -339,12 +339,6 @@ static void buildEarlySimplificationPipeline(ModulePassManager &MPM, PassBuilder
 #ifdef JL_VERIFY_PASSES
     addVerificationPasses(MPM, options.llvm_only);
 #endif
-    {
-        // before any pass that could move a load past a drop
-        FunctionPassManager FPM;
-        JULIA_PASS(FPM.addPass(OwnDropPreparePass()));
-        MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
-    }
     if (options.enable_early_simplifications) {
       // Place after verification in case we want to force it anyways
       MPM.addPass(ForceFunctionAttrsPass());
@@ -637,7 +631,6 @@ static void buildIntrinsicLoweringPipeline(ModulePassManager &MPM, PassBuilder *
         {
             FunctionPassManager FPM;
             JULIA_PASS(FPM.addPass(CancellationLoweringPass())); // Lower cancellation points to setjmp (before GC lowering)
-            JULIA_PASS(FPM.addPass(OwnDropCheckPass())); // after all optimizations, before the drops are lowered
             JULIA_PASS(FPM.addPass(LateLowerGCPass()));
             JULIA_PASS(FPM.addPass(FinalLowerGCPass()));
             JULIA_PASS(FPM.addPass(ExpandAtomicModifyPass())); // after LateLowerGCPass so that all IPO is valid

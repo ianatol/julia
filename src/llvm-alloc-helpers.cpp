@@ -123,7 +123,6 @@ JL_USED_FUNC void AllocUseInfo::dump(llvm::raw_ostream &OS)
     OS << "haserror: " << haserror << '\n';
     OS << "hasload: " << hasload << '\n';
     OS << "haspreserve: " << haspreserve << '\n';
-    OS << "hasdeepdrop: " << hasdeepdrop << '\n';
     OS << "hasunknownmem: " << hasunknownmem << '\n';
     OS << "hastypeof: " << hastypeof << '\n';
     OS << "refload: " << refload << '\n';
@@ -263,16 +262,6 @@ void jl_alloc::runEscapeAnalysis(llvm::CallInst *I, EscapeAnalysisRequiredArgs r
             }
             if (required.pass.isWriteBarrierFunc(callee))
                 return true;
-            if (required.pass.isOwnDropFunc(callee)) {
-                // Only a heap object has to be dropped, so if the allocation is removed, then so
-                // is this.
-                if (callee == required.pass.own_drop_deep_func) {
-                    // This does need the fields, though.
-                    required.use_info.hasdeepdrop = true;
-                    required.use_info.haspreserve = true;
-                }
-                return true;
-            }
             auto opno = use->getOperandNo();
             // Uses in `jl_roots` operand bundle are not counted as escaping, everything else is.
             if (!call->isBundleOperand(opno) ||

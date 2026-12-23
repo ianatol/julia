@@ -36,14 +36,6 @@ struct GCInvariantVerifierPass : RequiredPassInfoMixin<GCInvariantVerifierPass> 
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
 };
 
-struct OwnDropPreparePass : RequiredPassInfoMixin<OwnDropPreparePass> {
-    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
-};
-
-struct OwnDropCheckPass : RequiredPassInfoMixin<OwnDropCheckPass> {
-    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
-};
-
 struct FinalLowerGCPass : RequiredPassInfoMixin<FinalLowerGCPass> {
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
 };

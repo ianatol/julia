@@ -1,100 +1,74 @@
-# [Ownership and borrow checking](@id man-borrowck)
+# Borrow checker
 
-Julia built from this branch has no tracing garbage collector. Heap memory is reclaimed only by
-*drops* that the compiler inserts after a borrow checker has proven them safe.
+The borrow checker is a static analysis on top of the garbage collector. It frees nothing by itself and does not
+change how unannotated code is compiled or run. Its purpose is this guarantee:
 
-## Model
+> A fully borrow-annotated program with no borrow violations can be proven memory safe at compile time.
 
-* Every heap allocation is an *allocation site* `a` (a mutable `Expr(:new)`, `Core.memorynew`, a
-  whitelisted allocating `foreigncall`, or an `:invoke` whose callee summary says it returns a
-  fresh, uniquely owned object).
-* Every SSA value / argument `v` carries a set of *loans* `L(v)`: all sites that may be reached
-  (transitively) from `v`.
-* A site that may be reachable from outside the frame (stored to unknown memory, passed to an
-  unknown callee, ...) has *escaped*. Escaped objects are `'static`: they are **never freed**.
-* Ownership that cannot be proven is therefore a leak, never a use-after-free.
+This document defines each word of that sentence. It is the contract between the compiler pass
+(`Compiler/src/ssair/borrowck.jl`), the library (`base/borrowck.jl`) and the proof (`proof/borrowck`). If they
+disagree, the more restrictive one applies until this text is corrected.
 
-### Loan constraints (flow-insensitive, least fixpoint)
+## Memory safe
 
-| statement | constraint |
-|:--|:--|
-| `v = alloc_a(args...)` | `a ∈ L(v)`, `C(a) ⊇ L(args)` |
-| `v = copy(w...)` (Pi, phi, immutable `:new`, `memoryrefnew`, ifelse) | `L(v) ⊇ L(w)` |
-| `v = load(w)` (getfield, memoryrefget) | `L(v) ⊇ L(w)` unless `v`'s type can hold no reference |
-| `store(w, x)` | for `b ∈ L(w)`: `C(b) ⊇ L(x)`; if `w` may point outside local sites, `x` escapes |
-| `v = call(w...)`, borrowing callee | `L(v) ⊇ L(wᵢ)` for each `i` the summary says is returned |
-| closure | `a ∈ L(v) ∧ b ∈ C(a) ⟹ b ∈ L(v)` |
+An execution is memory safe if it never does any of the following:
 
-### Flow conditions (per program point)
+1. **Dangling access**: use of a raw pointer after the object it points into was collected, or after the buffer was
+   replaced. The collector may reclaim any object that is not reachable from a *live* variable, a `GC.@preserve`
+   region that is still open, a global, or a suspended task. A raw pointer keeps nothing alive.
+2. **Use after free, double free, invalid free** of memory that is managed by hand (`Libc.malloc`, `Owned`).
+3. **Out-of-bounds access.** A failing bounds check that throws is safe.
+4. **Data race**: two tasks access the same location without synchronization, and at least one access is a write.
+5. **Type confusion**: an access to memory as a type it does not hold, when either type contains references.
 
-* `Esc(p)`: may-escaped sites, forward, union at joins, closed under `C`.
-* `Own(p)`: sites that are *definitely* allocated and not dropped, forward, intersection at joins.
-* `Live(p)`: live SSA values, backward. `gc_preserve_begin` tokens carry the loans of their
-  arguments and are used by `gc_preserve_end`.
+Leaks, deadlocks, exceptions, stack overflow, running out of memory, and reading unspecified *plain bits* from
+`undef` memory are not memory-safety errors. A pointer read from unspecified bits has no provenance, and so may
+not be used.
 
-`drop(a)` at `p` is accepted iff `a ∈ Own(p)`, `a ∉ Esc(p)`, and no `v` live after `p` has
-`a ∈ L(v)`. Re-executing `alloc_a` while some live value still has `a ∈ L(v)` disqualifies `a`.
+## Fully annotated program
 
-### Interprocedural summaries (cached on the `CodeInstance`)
+A program is an entry point (a function and concrete argument types) and everything reachable from it. It is
+fully annotated if every reachable method is one of:
 
-For each argument: does it escape on some *normally returning* path; may the result alias it; are
-its memory-typed fields overwritten with memory that is not fresh (`taint`). For the result: is it a
-fresh uniquely owned object. No summary (dynamic call, recursion, `try`) means everything escapes.
+* **checked**: defined with `@borrowck`, with an ownership signature (`@own`) for each argument or result that can
+  hold references, and its body satisfies the rules against that signature;
+* **verified library code**: a Base method without annotations whose inferred signature is checked in the same way;
+* **trusted**: marked `@own trusted=:reason`, or in the audited table of builtins and foreign functions. This
+  corresponds to `unsafe` in Rust. Its signature is an axiom, and every report lists each one that is used.
 
-### Drops
+A dynamic dispatch, a call of anything else, code that is generated or evaluated at run time, or a construct that
+the checker does not support makes the program *not proven*. It is never silently accepted.
 
-`drop` frees one object. A drop of an object whose directly referenced `Memory` buffers are fresh and
-unshared is *deep* and also frees those buffers. Boxed elements are never freed through a buffer.
-On exceptional exit nothing is dropped (leak).
+## Violations
 
-## Amendments (these take precedence over the text above)
+In checked code:
 
-The first version of these rules was unsound; the holes were found by the Lean formalisation.
+* **Ownership.** Each object has one owner, or is shared and then immutable or synchronized. `move` transfers it.
+  Neither the object nor a borrow of it may be used after a move or `drop!`.
+* **Aliasing.** While an exclusive borrow (`:mut`) is live, nothing else accesses the object; while a shared borrow
+  is live, nothing writes to it. Operations that may replace a buffer (such as `push!`) need an exclusive borrow, so
+  no element reference or pointer into it can be live.
+* **Lifetimes.** A borrow does not outlive its owner. This includes raw pointers: `pointer(a)` is a borrow of `a`
+  that is only valid inside a `GC.@preserve a` region. A pointer without known provenance may be neither
+  dereferenced nor passed to a function that does so.
+* **Signatures.** The body keeps the promises of the `@own` signature, and each caller its obligations.
+* **Bounds.** `@inbounds`, `unsafe_load`, `unsafe_store!` and similar are allowed only in trusted code, or where the
+  checker proves the access to be in bounds.
+* **Tasks.** What a spawned task captures is moved to it, or is deeply immutable, or is synchronized (`Atomic`,
+  a value guarded by a lock). A scoped task may borrow. Globals are constant and deeply immutable, or synchronized.
 
-1. **`EXT`** is a pseudo-loan for "not created by this frame, or unknown". It is always in `Esc`.
-   Arguments, globals and unknown results carry it, and so do loads from anything carrying it.
-   Storing into `w` with `L(w) ∩ ({EXT} ∪ Esc(p)) ≠ ∅` escapes the stored value, including when it
-   stores one part of an argument into another part of the same argument.
-2. Summaries have two more bits: `writes_ext(i)`, a reference that is not fresh may be stored into
-   the graph of argument `i` (the caller adds `EXT` to `C(b)` for every `b ∈ L(wᵢ)`), and `ret_ext`,
-   the result may be an external object (the caller adds `EXT` to `L(v)`).
-3. `Esc` is never killed when an allocation site is re-executed.
-4. Let `B(a)` be the sites that a memory-typed field of `a` may reference directly. A deep drop of
-   `a` frees `F = {a} ∪ B(a)`. It needs `F ∩ (Esc ∪ {EXT}) = ∅` and no live `v` with
-   `L(v) ∩ F ≠ ∅`. It then removes `F` from `Own`, and any other site whose own `F` overlaps can no
-   longer be deep dropped. Fresh memory stored by a callee avoids `writes_ext` only if it is stored
-   exactly once and neither returned nor kept.
-5. Zero-length `Memory` singletons are never freed. Memory with an owner (`String`, `unsafe_wrap`)
-   aliases that owner.
-6. A function that contains an exception handler has no drops and no summary.
+## Proven at compile time
 
-## Annotations
+`check_program(f, types)` runs without executing `f`. It exports one certificate for the whole call graph, which an
+independent checker verifies. That checker is proven sound in Lean: *if it accepts a program, no execution of the
+modelled program, for any schedule of the tasks and any behaviour of the collector that is allowed above, reaches a
+memory-safety error.* Only a program that the verified checker accepts is reported as `proven`.
 
-`@own` states a method's ownership signature. It is stored as `Expr(:meta, Expr(:own, ...))` and is
-usable from `boot.jl` onwards, before `Base` or the compiler exist.
+The check uses inferred code *before* inlining, so whether a program is accepted does not depend on what the
+optimizer does, and unreachable and throwing paths are checked too.
 
-```julia
-@own dest=:mut src=:borrow ret=:dest function copyto!(dest, src) ... end
-@own x=:borrow ret=:fresh function copy(x) ... end
-```
+## Trusted base
 
-| mode | the callee | the caller |
-|:--|:--|:--|
-| `:borrow` | keeps no reference to the argument and stores no reference into it | keeps ownership |
-| `:mut` | keeps no reference; may mutate it, storing only fresh values | keeps ownership |
-| `:move` | may keep it, but **never frees it** | loses ownership |
-| `:static` | may do anything | the argument escapes |
-
-`ret` is `:fresh`, `:static`, or the name of the argument it borrows from.
-
-* Annotations are **checked against the body, never trusted**. A method that violates its
-  signature gets the everything-escapes summary, and is rejected under `@borrowck`.
-* While a recursive cycle is being checked, calls inside it may assume the annotated signatures.
-  They are committed only when every body in the cycle checks; otherwise all of them are discarded.
-  This is what annotations add over inference, which must give up on recursion.
-* A callee never frees an argument, because an unannotated or dynamic caller may pass a shared
-  object. Dynamic dispatch therefore still escapes its arguments.
-* A `foreigncall` has no body to check, so its signature is a trusted axiom. These live in one
-  audited table and nowhere else.
-* During bootstrap no drop is executed until the compiler has checked itself: code running before
-  that point is interpreted or uninferred, and simply leaks.
+The guarantee assumes, and does not prove, that the translation from Julia code to the certificate is faithful;
+that inference, the optimizer, LLVM, the collector and the C runtime are correct; that the trusted signatures hold;
+and that the operating system and hardware behave. Each report repeats this, with the trusted methods it used.

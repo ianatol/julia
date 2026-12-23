@@ -2498,6 +2498,12 @@ static NOINLINE void jl_apply_binds(jl_loader_state *s, uintptr_t *heap, const c
     }
 }
 
+// Persistent set of image objects that reference non-image objects.
+// Used to track GC reachability for mutable objects in the images,
+// treating them as a third, "permanent" GC generation.
+arraylist_t image_remset;
+jl_mutex_t image_remset_lock;
+
 static void jl_update_all_fptrs(jl_image_t *image, char *heap, const uintptr_t *offsets, size_t img_fvars_max)
 {
     jl_image_fptrs_t fvars = image->fptrs;
@@ -4376,6 +4382,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         jl_type_record_t *rec = (jl_type_record_t*)(records + IMPORT_PAYLOAD(imports[i]));
         jl_apply_relocs(&s, (reloc_t*)rec, offsetof(jl_type_record_t, hash) / sizeof(reloc_t));
         jl_datatype_t *dt = jl_new_uninitialized_datatype();
+        jl_astaggedvalue(dt)->bits.gc = GC_OLD; // the heap refers to it without a write barrier
         s.imports_resolved[i] = (uintptr_t)dt;
         dt->name = (jl_typename_t*)rec->name;
         dt->parameters = (jl_svec_t*)rec->parameters;
@@ -4389,6 +4396,7 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
         memcpy(TYPE_FLAGS(dt), &rec->flags, sizeof(rec->flags));
         if (dt->instance == jl_nothing) {
             dt->instance = jl_gc_alloc(ct->ptls, 0, dt);
+            jl_astaggedvalue(dt->instance)->bits.gc = GC_OLD;
         }
     }
 
@@ -4578,6 +4586,9 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
 
     jl_update_all_fptrs(image, image_base, (const uintptr_t*)image_section(buf, h->fptrs),
                         h->fptrs.size / sizeof(uintptr_t));
+
+    if (!pkg)
+        jl_gc_reset_alloc_count();
 
     // Prepare for later external linkage against the sysimg
     // Also sets up images for protection against garbage collection
