@@ -1336,6 +1336,7 @@ end
     for (f, Ts) in [(^, (String, Int)),
                    (^, (Char, Int)),
                    (codeunit, (String, Int)),
+                   (iterate, (String, Int)),
                    ]
         e = Base.infer_effects(f, Ts)
         @test Core.Compiler.is_foldable(e) context=(f, Ts)
@@ -1351,6 +1352,14 @@ end
         e = Base.infer_effects(f, Ts)
         @test !Core.Compiler.is_foldable(e) context=(f, Ts)
         @test !Core.Compiler.is_removable_if_unused(e) context=(f, Ts)
+    end
+    # `@inbounds codeunit` is undefined behavior for a bad index, so inference must not
+    # evaluate a wrapper around it, e.g. with constant arguments in a branch never taken
+    let e = Base.infer_effects((s, i) -> @inbounds(codeunit(s, i)), (String, Int))
+        @test !Core.Compiler.is_foldable(e)
+    end
+    let e = Base.infer_effects(Base.iterate_continued, (String, Int, UInt32))
+        @test !Core.Compiler.is_foldable(e)
     end
     @test_throws ArgumentError Symbol("a\0a")
 
