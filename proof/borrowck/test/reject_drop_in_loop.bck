@@ -1,0 +1,19 @@
+borrowck 1
+name loop
+nargs 1
+sig alias ext=0 taint=0 -
+nvars 6
+maybuf 0
+block 1 reach=1 succs 2
+alloc 2 0
+block 2 reach=1 succs 3 4
+phi 3 1:2 3:4
+use 2
+drop 2 shallow
+block 3 reach=1 succs 2
+copy 4 3
+block 4 reach=1 succs
+use 2
+drop 2 shallow
+ret
+end

@@ -78,6 +78,8 @@ namespace jl_alloc {
         bool hasload:1;
         // There are uses in gc_preserve intrinsics or ccall roots
         bool haspreserve:1;
+        // There are drops of the fields along with this object (which also sets `haspreserve`)
+        bool hasdeepdrop:1;
         // There are objects fields being loaded
         bool refload:1;
         // There are objects fields being stored
@@ -111,6 +113,7 @@ namespace jl_alloc {
             addrescaped = false;
             hasload = false;
             haspreserve = false;
+            hasdeepdrop = false;
             refload = false;
             refstore = false;
             hastypeof = false;

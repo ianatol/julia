@@ -155,21 +155,6 @@ STATIC_INLINE void jl_gc_init_thread_malloc(void) JL_NOTSAFEPOINT
 // Pointer tagging
 // =========================================================================== //
 
-STATIC_INLINE int gc_marked(uintptr_t bits) JL_NOTSAFEPOINT
-{
-    return (bits & GC_MARKED) != 0;
-}
-
-STATIC_INLINE int gc_old(uintptr_t bits) JL_NOTSAFEPOINT
-{
-    return (bits & GC_OLD) != 0;
-}
-
-STATIC_INLINE uintptr_t gc_set_bits(uintptr_t tag, int bits) JL_NOTSAFEPOINT
-{
-    return (tag & ~(uintptr_t)3) | bits;
-}
-
 STATIC_INLINE uintptr_t gc_ptr_tag(void *v, uintptr_t mask) JL_NOTSAFEPOINT
 {
     return ((uintptr_t)v) & mask;
@@ -185,11 +170,6 @@ STATIC_INLINE void *gc_ptr_clear_tag(void *v, uintptr_t mask) JL_NOTSAFEPOINT
 // =========================================================================== //
 
 extern jl_gc_num_t gc_num;
-
-// =========================================================================== //
-// Stop-the-world for GC
-// =========================================================================== //
-void jl_gc_wait_for_the_world(jl_ptls_t* gc_all_tls_states, int gc_n_threads);
 
 // =========================================================================== //
 // Finalization
@@ -233,13 +213,6 @@ JL_DLLEXPORT void jl_finalize_th(jl_task_t *ct, jl_value_t *o) JL_CANSAFEPOINT;
 
 
 // =========================================================================== //
-// Threading
-// =========================================================================== //
-
-extern int gc_n_threads;
-extern jl_ptls_t* gc_all_tls_states;
-
-// =========================================================================== //
 // Logging
 // =========================================================================== //
 
@@ -249,19 +222,11 @@ extern int gc_logging_enabled;
 // MISC
 // =========================================================================== //
 
-// number of stacks to always keep available per pool
-#define MIN_STACK_MAPPINGS_PER_POOL 5
 // number of stacks a thread keeps in its own pool; the rest go to a shared pool
 #define MAX_LOCAL_STACKS_PER_POOL 16
 
 void _jl_free_stack(jl_ptls_t ptls, void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
-void gc_share_free_stacks(small_arraylist_t *al, unsigned pool_id, size_t n) JL_NOTSAFEPOINT;
-void gc_trim_shared_free_stacks(void) JL_NOTSAFEPOINT;
 void jl_init_shared_free_stacks(void) JL_NOTSAFEPOINT;
-void sweep_mtarraylist_buffers(void) JL_NOTSAFEPOINT;
-
-int gc_slot_to_fieldidx(void *_obj, void *slot, jl_datatype_t *vt) JL_NOTSAFEPOINT;
-int gc_slot_to_arrayidx(void *_obj, void *begin) JL_NOTSAFEPOINT;
 
 #ifdef __cplusplus
 }

@@ -290,6 +290,7 @@ include("ssair/legacy.jl")
 include("ssair/EscapeAnalysis.jl")
 include("ssair/passes.jl")
 include("ssair/irinterp.jl")
+include("ssair/borrowck.jl")
 
 function ir_to_codeinf!(opt::OptimizationState{I}, frame::InferenceState{I}, edges::SimpleVector) where {I<:AbstractInterpreter}
     ir_to_codeinf!(opt, edges, compute_inlining_cost(frame.interp::I, frame.result, opt.optresult))
@@ -1164,7 +1165,7 @@ function run_passes_ipo_safe(
     @pass "CC: SLOT2REG"  ir = slot2reg(ir, ci, sv)
     # TODO: Domsorting can produce an updated domtree - no need to recompute here
     @pass "CC: COMPACT_1" ir = compact!(ir)
-    @pass "CC: INLINING"  ir = ssa_inlining_pass!(ir, sv.inlining, ci.propagate_inbounds)
+    @pass "CC: INLINING"  ir = strip_own_drops!(ssa_inlining_pass!(ir, sv.inlining, ci.propagate_inbounds))
     # @zone "CC: VERIFY 2" verify_ir(ir)
     @pass "CC: COMPACT_2" ir = compact!(ir)
     @pass "CC: SROA"      ir = sroa_pass!(ir, sv.inlining)
@@ -1937,6 +1938,8 @@ function statement_cost(ex::Expr, line::Int, src::Union{CodeInfo, IRCode}, sptyp
             if foreigncall isa QuoteNode && foreigncall.value === :jl_string_ptr
                 return 1
             end
+            # inlining removes these again
+            is_own_drop(ex) && return 0
         end
         return 20
     elseif head === :foreignglobal

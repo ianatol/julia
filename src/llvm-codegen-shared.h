@@ -116,6 +116,20 @@ static inline llvm::AttributeList getWriteBarrierAttributes(llvm::LLVMContext &C
                              {AttributeSet::get(C, ParentAttrs)});
 }
 
+// The attributes of the intrinsics that drop their argument, and of the runtime functions for these
+static inline llvm::AttributeList getOwnDropAttributes(llvm::LLVMContext &C)
+{
+    using namespace llvm;
+    AttrBuilder FnAttrs(C);
+    FnAttrs.addAttribute(Attribute::NoUnwind);
+    FnAttrs.addAttribute(Attribute::WillReturn);
+    FnAttrs.addAttribute(Attribute::NoRecurse);
+    AttrBuilder ParamAttrs(C);
+    ParamAttrs.addCapturesAttr(CaptureInfo::none());
+    return AttributeList::get(C, AttributeSet::get(C, FnAttrs), AttributeSet(),
+                             {AttributeSet::get(C, ParamAttrs)});
+}
+
 // return how many Tracked pointers are in T (count > 0),
 // and if there is anything else in T (all == false)
 struct CountTrackedPointers {

@@ -34,7 +34,8 @@ JuliaPassContext::JuliaPassContext()
         typeof_func(nullptr), blackbox_func(nullptr), object_write_barrier_func(nullptr),
         field_write_barrier_p11_func(nullptr), field_write_barrier_p13_func(nullptr),
         pop_handler_noexcept_func(nullptr),
-        call_func(nullptr), call2_func(nullptr), call3_func(nullptr), cancel_point_func(nullptr), module(nullptr)
+        call_func(nullptr), call2_func(nullptr), call3_func(nullptr), cancel_point_func(nullptr),
+        own_drop_func(nullptr), own_drop_deep_func(nullptr), own_drop_memory_func(nullptr), module(nullptr)
 {
 }
 
@@ -69,6 +70,9 @@ void JuliaPassContext::initFunctions(Module &M)
     call2_func = M.getFunction("julia.call2");
     call3_func = M.getFunction("julia.call3");
     cancel_point_func = M.getFunction("julia.cancellation_point");
+    own_drop_func = getOrNull(jl_intrinsics::ownDrop);
+    own_drop_deep_func = getOrNull(jl_intrinsics::ownDropDeep);
+    own_drop_memory_func = getOrNull(jl_intrinsics::ownDropMemory);
 }
 
 void JuliaPassContext::initAll(Module &M)
@@ -152,6 +156,9 @@ namespace jl_intrinsics {
     static const char *QUEUE_GC_ROOT_NAME = "julia.queue_gc_root";
     static const char *SAFEPOINT_NAME = "julia.safepoint";
     static const char *OBJECT_WRITE_BARRIER_NAME = "julia.object_write_barrier";
+    static const char *OWN_DROP_NAME = "julia.own_drop";
+    static const char *OWN_DROP_DEEP_NAME = "julia.own_drop_deep";
+    static const char *OWN_DROP_MEMORY_NAME = "julia.own_drop_memory";
 
     // Annotates a function with attributes suitable for GC allocation
     // functions. Specifically, the return value is marked noalias and nonnull.
@@ -286,6 +293,34 @@ namespace jl_intrinsics {
             intrinsic->setMemoryEffects(MemoryEffects::inaccessibleOrArgMemOnly());
             return intrinsic;
         });
+
+    // A drop may write to all memory that is reachable from its argument, and LLVM cannot know which
+    // that is, so there are no memory effects here.
+    static Function *declareOwnDrop(Type *T_size, const char *name)
+    {
+        auto &ctx = T_size->getContext();
+        auto func = Function::Create(
+            FunctionType::get(
+                Type::getVoidTy(ctx),
+                { JuliaType::get_prjlvalue_ty(ctx) },
+                false),
+            Function::ExternalLinkage,
+            name);
+        func->setAttributes(getOwnDropAttributes(ctx));
+        return func;
+    }
+
+    const IntrinsicDescription ownDrop(
+        OWN_DROP_NAME,
+        [](Type *T_size) { return declareOwnDrop(T_size, OWN_DROP_NAME); });
+
+    const IntrinsicDescription ownDropDeep(
+        OWN_DROP_DEEP_NAME,
+        [](Type *T_size) { return declareOwnDrop(T_size, OWN_DROP_DEEP_NAME); });
+
+    const IntrinsicDescription ownDropMemory(
+        OWN_DROP_MEMORY_NAME,
+        [](Type *T_size) { return declareOwnDrop(T_size, OWN_DROP_MEMORY_NAME); });
 }
 
 namespace jl_well_known {
@@ -299,7 +334,24 @@ namespace jl_well_known {
     static const char *GC_QUEUE_ROOT_RESET_SAFE_NAME = XSTR(jl_gc_queue_root_reset_safe);
     static const char *GC_ALLOC_TYPED_RESET_SAFE_NAME = XSTR(jl_gc_alloc_typed_reset_safe);
 
+    static const char *OWN_DROP_RT_NAME = XSTR(jl_own_drop);
+    static const char *OWN_DROP_DEEP_RT_NAME = XSTR(jl_own_drop_deep);
+    static const char *OWN_DROP_MEMORY_RT_NAME = XSTR(jl_own_drop_memory);
+
     using jl_intrinsics::addGCAllocAttributes;
+    using jl_intrinsics::declareOwnDrop;
+
+    const WellKnownFunctionDescription OwnDrop(
+        OWN_DROP_RT_NAME,
+        [](Type *T_size) { return declareOwnDrop(T_size, OWN_DROP_RT_NAME); });
+
+    const WellKnownFunctionDescription OwnDropDeep(
+        OWN_DROP_DEEP_RT_NAME,
+        [](Type *T_size) { return declareOwnDrop(T_size, OWN_DROP_DEEP_RT_NAME); });
+
+    const WellKnownFunctionDescription OwnDropMemory(
+        OWN_DROP_MEMORY_RT_NAME,
+        [](Type *T_size) { return declareOwnDrop(T_size, OWN_DROP_MEMORY_RT_NAME); });
 
     // None of the allocators can use `allocsize` (see `addGCAllocAttributes`). The
     // small and big allocators also take a size that includes the hidden GC header,

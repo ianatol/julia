@@ -888,53 +888,6 @@ JCXXFLAGS += -DGC_DEBUG_ENV
 JCFLAGS += -DGC_DEBUG_ENV
 endif
 
-# By default we use the stock GC
-WITH_THIRD_PARTY_GC ?= 0
-
-# Convert to lowercase
-USE_THIRD_PARTY_GC := $(shell echo $(WITH_THIRD_PARTY_GC) | tr A-Z a-z)
-
-# NB: When adding a new GC, make sure to add -DWITH_THIRD_PARTY_HEAP=<#NEW_GC>
-# to the variables JCFLAGS and JCXXFLAGS according to the mapping (MMTK=1, #NEW_GC=2)
-
-ifeq (${USE_THIRD_PARTY_GC},mmtk)
-JCXXFLAGS += -DWITH_THIRD_PARTY_HEAP=1 -DGC_BARRIER_ON_TASKS
-JCFLAGS += -DWITH_THIRD_PARTY_HEAP=1 -DGC_BARRIER_ON_TASKS
-
-# Use StickyImmix as the default MMTk plan.
-MMTK_PLAN ?= StickyImmix
-
-# Must specify a supported MMTk plan: Immix, StickyImmix, or ConcurrentImmix
-ifeq (${MMTK_PLAN},Immix)
-JCXXFLAGS += -DMMTK_PLAN_IMMIX -DMMTK_PLAN=\"Immix\"
-JCFLAGS += -DMMTK_PLAN_IMMIX -DMMTK_PLAN=\"Immix\"
-else ifeq (${MMTK_PLAN},StickyImmix)
-JCXXFLAGS += -DMMTK_PLAN_STICKYIMMIX -DMMTK_PLAN=\"StickyImmix\"
-JCFLAGS += -DMMTK_PLAN_STICKYIMMIX -DMMTK_PLAN=\"StickyImmix\"
-else ifeq (${MMTK_PLAN}, ConcurrentImmix)
-JCXXFLAGS += -DMMTK_PLAN_CONCURRENTIMMIX -DMMTK_PLAN=\"ConcurrentImmix\" -DGC_BARRIER_SNAPSHOT
-JCFLAGS += -DMMTK_PLAN_CONCURRENTIMMIX -DMMTK_PLAN=\"ConcurrentImmix\" -DGC_BARRIER_SNAPSHOT
-else
-$(error "Unsupported MMTk plan: $(MMTK_PLAN). Supported plan(s): Immix, StickyImmix, or ConcurrentImmix.")
-endif
-
-# Julia's MMTk support does not support moving just yet
-MMTK_MOVING ?= 0
-JCXXFLAGS += -DMMTK_MOVING=$(MMTK_MOVING)
-JCFLAGS += -DMMTK_MOVING=$(MMTK_MOVING)
-
-# Location of the in-tree MMTk integration.
-MMTK_DIR := $(JULIAHOME)/src/gc-mmtk
-MMTK_JULIA_DIR := $(MMTK_DIR)/mmtk_julia
-MMTK_API_INC = ${MMTK_JULIA_DIR}/api
-MMTK_LIB := -lmmtk_julia
-
-# Must specify a supported third-party GC or use the stock GC.
-# Supported third-party GCs: mmtk
-else ifneq (${USE_THIRD_PARTY_GC},0)
-$(error "Unsupported third-party GC: $(WITH_THIRD_PARTY_GC). Supported option(s): mmtk")
-endif
-
 ifeq ($(WITH_DTRACE), 1)
 JCXXFLAGS += -DUSE_DTRACE
 JCFLAGS += -DUSE_DTRACE
@@ -1080,18 +1033,6 @@ ARCH := $(BUILD_OS)
 endif
 endif
 
-
-ifeq (${USE_THIRD_PARTY_GC},mmtk)
-# MMTk is only available on x86_64 Linux for now
-ifeq ($(OS),Linux)
-MMTK_LIB_NAME := libmmtk_julia.$(SHLIB_EXT)
-else
-$(error "Unsupported OS for MMTk")
-endif
-ifneq ($(ARCH),x86_64)
-$(error "Unsupported build architecture for MMTk")
-endif
-endif
 
 # Detect common pre-SSE2 JULIA_CPU_TARGET values known not to work (#7185)
 ifeq ($(MARCH),)
@@ -2155,9 +2096,6 @@ endif
 endif
 ifeq ($(WITH_TRACY),1)
 JL_RUNTIME_LIBS-0 += libTracyClient
-endif
-ifeq (${USE_THIRD_PARTY_GC},mmtk)
-JL_RUNTIME_LIBS-0 += libmmtk_julia
 endif
 ifeq ($(USE_FRAMEHOP),1)
 JL_RUNTIME_LIBS-0 += libframehopunwind

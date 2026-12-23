@@ -294,7 +294,6 @@ JL_DLLEXPORT void jl_atexit_hook(int exitcode) JL_NO_SAFEPOINT_ANALYSIS
         ct->world_age = last_age;
     }
 
-    jl_print_gc_stats(JL_STDERR);
     // an image-generating process instruments the image, not itself
     if (jl_options.code_coverage && !jl_generating_output())
         jl_write_coverage_data(jl_options.output_code_coverage);
@@ -632,8 +631,6 @@ static NOINLINE void _finish_jl_init_(jl_image_buf_t sysimage, jl_ptls_t ptls, j
     if (jl_base_module == NULL) {
         // nthreads > 1 requires code in Base
         jl_atomic_store_relaxed(&jl_n_threads, 1);
-        jl_n_markthreads = 0;
-        jl_n_sweepthreads = 0;
         jl_n_gcthreads = 0;
         jl_n_threads_per_pool[JL_THREADPOOL_ID_INTERACTIVE] = 0;
         jl_n_threads_per_pool[JL_THREADPOOL_ID_DEFAULT] = 1;

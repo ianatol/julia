@@ -1,7 +1,8 @@
 // This file is a part of Julia. License is MIT: https://julialang.org/license
 
 /*
-  Garbage Collection interface that must be implemented by third-party GCs
+  The interface of Julia's heap to the rest of the runtime. The names say "GC", but there is no
+  garbage collector: see gc-own.h for how memory is managed.
 */
 
 #ifndef JL_GC_INTERFACE_H
@@ -109,9 +110,9 @@ typedef struct {
 // ========================================================================= //
 
 // System-wide initialization function. Responsible for initializing global locks as well as
-// global memory parameters (e.g. target heap size) used by the collector.
+// global memory parameters.
 void jl_gc_init(void) JL_NOTSAFEPOINT;
-// Spawns GC threads.
+// Does nothing: there are no GC threads.
 void jl_start_gc_threads(void);
 
 // ========================================================================= //
@@ -125,8 +126,7 @@ void jl_init_thread_heap(struct _jl_tls_states_t *ptls) JL_NOTSAFEPOINT;
 // Deallocates any memory previously used for thread-local GC data structures.
 // Mostly used to ensure that we perform this memory cleanup for foreign threads that are
 // about to leave Julia.
-// After this call the GC may no longer scan this thread's roots; the caller
-// must be GC-unsafe and must not poll a safepoint afterwards.
+// After this call, the thread must not allocate or drop objects.
 void jl_free_thread_gc_state(struct _jl_tls_states_t *ptls);
 
 // ========================================================================= //
@@ -138,41 +138,29 @@ typedef enum {
     JL_GC_FULL = 1, // force a full collection
     JL_GC_INCREMENTAL = 2, // force an incremental collection
 } jl_gc_collection_t;
-// Enables or disables (depending on the value of the argument) the collector. Returns
-// whether GC was previously enabled.
+// There is no collector to enable or disable. While it is "disabled", `jl_gc_collect` does not run
+// finalizers. Returns whether this was previously enabled.
 JL_DLLEXPORT int jl_gc_enable(int on);
-// Returns whether the collector is enabled.
+// Returns the state set by `jl_gc_enable`.
 JL_DLLEXPORT int jl_gc_is_enabled(void);
-// Enables or disables (depending on the value of the argument) the collector from a non-mutator.
-// This function should not access ptls, and should not call safepoints either.
-// However, when on == 0 (this function disables GC), this function may block until GC is successfully disabled.
+// Like `jl_gc_enable`, but does not access ptls, and does not call safepoints either.
 JL_DLLEXPORT void jl_gc_enable_from_nonmutator(int on) JL_NOTSAFEPOINT;
 // Returns whether the collector is globally enabled. No safepoint should be invoked in this
 // call either.
 JL_DLLEXPORT int jl_gc_is_globally_enabled(void) JL_NOTSAFEPOINT;
 // Sets a soft limit to Julia's heap.
 JL_DLLEXPORT void jl_gc_set_max_memory(uint64_t max_mem) JL_NOTSAFEPOINT;
-// Runs a GC cycle. This function's parameter determines whether we're running an
-// incremental, full, or automatic (i.e. heuristic driven) collection.
+// Runs the finalizers that are already pending. Nothing is collected, whatever the parameter.
 JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection) JL_CANSAFEPOINT;
-// Returns whether the thread with `tid` is a collector thread
+// Returns 0: there are no collector threads.
 JL_DLLEXPORT int gc_is_collector_thread(int tid) JL_NOTSAFEPOINT;
-// Enables or disables automatic full (non-generational) collections.
-// When disabled (on == 0), automatic collections will only be incremental
-// (young generation only). Explicit full collections via jl_gc_collect(JL_GC_FULL)
-// are still honored. Returns whether automatic full collections were previously enabled.
+// Without effect, since there are no automatic collections. Returns the previous argument.
 JL_DLLEXPORT int jl_gc_enable_auto_full_collection(int on);
-// Returns whether automatic full (non-generational) collections are enabled.
+// Returns 0: there are no automatic collections.
 JL_DLLEXPORT int jl_gc_auto_full_collection_is_enabled(void);
-// Returns which GC implementation is being used and possibly its version according to the list of supported GCs
-// NB: it should clearly identify the GC by including e.g. 'stock' or 'mmtk' as a substring.
+// Returns a description of the heap, which has 'own' as a substring.
 JL_DLLEXPORT const char* jl_gc_active_impl(void) JL_NOTSAFEPOINT;
-// Sweep Julia's stack pools and mtarray buffers. Note that this function has been added to the interface as
-// each GC should implement it but it will most likely not be used by other code in the runtime.
-// It still needs to be annotated with JL_DLLEXPORT since it is called from Rust by MMTk.
-JL_DLLEXPORT void jl_gc_sweep_stack_pools_and_mtarraylist_buffers(jl_ptls_t ptls) JL_NOTSAFEPOINT;
-// Notify the GC that a task is resuming execution on a mutator thread. From here on the
-// task's stack is mutated without any barriers.
+// Called when a task resumes execution on a mutator thread. Does nothing.
 void jl_gc_notify_task_resume(struct _jl_task_t *task) JL_NOTSAFEPOINT;
 
 // ========================================================================= //

@@ -46,6 +46,7 @@
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/Analysis/InstructionSimplify.h>
+#include <llvm/Analysis/ValueTracking.h>
 
 // support
 #include <llvm/ADT/BitmaskEnum.h>
@@ -1653,6 +1654,17 @@ static const auto pointer_to_objref_func = new JuliaFunction<>{
             AttributeSet(),
             {}); },
 };
+// Drops, see llvm-pass-helpers.h
+static const auto own_drop_func = new JuliaFunction<>{
+    "julia.own_drop",
+    [](LLVMContext &C) { return FunctionType::get(getVoidTy(C), {JuliaType::get_prjlvalue_ty(C)}, false); },
+    getOwnDropAttributes,
+};
+static const auto own_drop_deep_func = new JuliaFunction<>{
+    "julia.own_drop_deep",
+    [](LLVMContext &C) { return FunctionType::get(getVoidTy(C), {JuliaType::get_prjlvalue_ty(C)}, false); },
+    getOwnDropAttributes,
+};
 static const auto gc_loaded_func = new JuliaFunction<>{
     "julia.gc_loaded",
     // # memory(none) nosync nounwind speculatable willreturn norecurse
@@ -2263,6 +2275,8 @@ public:
     SmallVector<std::tuple<jl_cgval_t, BasicBlock *, AllocaInst *, PHINode *, SmallVector<PHINode*,0>, jl_value_t *>, 0> PhiNodes;
     SmallVector<bool, 0> ssavalue_assigned;
     SmallVector<int, 0> ssavalue_usecount;
+    // Whether the source has a drop of an object, see `load_before_drop`
+    bool has_own_drop = false;
     jl_module_t *module = NULL;
     jl_typecache_t type_cache;
     jl_tbaacache_t tbaa_cache;
@@ -7098,6 +7112,52 @@ static void emit_phinode_assign(jl_codectx_t &ctx, ssize_t idx, jl_value_t *r) J
 
 static void emit_phic_slot_clear(jl_codectx_t &ctx, jl_varinfo_t &vi, bool dead=false) JL_CANSAFEPOINT;
 
+// Whether `stmt` is a `foreigncall` of one of the functions that drop an object
+static bool is_own_drop_stmt(jl_value_t *stmt) JL_NOTSAFEPOINT
+{
+    if (!jl_is_expr(stmt) || ((jl_expr_t*)stmt)->head != jl_foreigncall_sym || jl_expr_nargs(stmt) == 0)
+        return false;
+    jl_value_t *f = jl_exprarg(stmt, 0);
+    if (jl_is_expr(f) && ((jl_expr_t*)f)->head == jl_tuple_sym && jl_expr_nargs(f) > 0)
+        f = jl_exprarg(f, 0);
+    if (jl_is_quotenode(f))
+        f = jl_quotenode_value(f);
+    if (jl_is_tuple(f) && jl_nfields(f) > 0)
+        f = jl_get_nth_field_noalloc(f, 0);
+    if (!jl_is_symbol(f))
+        return false;
+    StringRef name(jl_symbol_name((jl_sym_t*)f));
+    return name == "jl_own_drop" || name == "jl_own_drop_deep" ||
+        name == "ijl_own_drop" || name == "ijl_own_drop_deep";
+}
+
+// The value of a constant field is normally loaded from the object only where it is used. That may
+// be after the object was dropped: the borrow checker works on the statements, and a field that
+// holds no reference does not keep the object alive. So in a function with drops, load it now.
+static jl_cgval_t load_before_drop(jl_codectx_t &ctx, const jl_cgval_t &v) JL_CANSAFEPOINT
+{
+    if (v.constant || v.isghost || v.isboxed || v.Vboxed || v.V == nullptr || !v.aliasinfo)
+        return v; // not a pointer to a part of an object
+    Value *base = getUnderlyingObject(v.V, 0);
+    if (isa<AllocaInst>(base) || isa<GlobalValue>(base))
+        return v;
+    if (v.TIndex) {
+        size_t fsz = 0, al = 0;
+        if (!jl_islayout_inline(v.typ, &fsz, &al) || fsz == 0)
+            return v;
+        AllocaInst *lv = emit_static_alloca(ctx, fsz, Align(al));
+        jl_aliasinfo_t ai = private_copy_aliasinfo(ctx, v.aliasinfo, v.typ);
+        emit_memcpy(ctx, lv, ai, v.V, v.aliasinfo, fsz, Align(al), Align(al));
+        return mark_julia_slot(lv, v.typ, v.TIndex, ai);
+    }
+    Type *T = julia_type_to_llvm(ctx, v.typ);
+    if (T->isAggregateType() && !jl_is_genericmemoryref_type(v.typ)) {
+        auto [val, roots, ai] = split_value(ctx, v, Align(julia_alignment(v.typ)), /*copy_required*/true);
+        return mark_julia_slot(val, v.typ, NULL, ai, std::move(roots));
+    }
+    return mark_julia_type(ctx, emit_unbox(ctx, T, v), false, v.typ);
+}
+
 static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_value_t *r) JL_CANSAFEPOINT
 {
     assert(!ctx.ssavalue_assigned[ssaidx_0based]);
@@ -7130,6 +7190,8 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
             }
         }
     }
+    if (ctx.has_own_drop)
+        slot = load_before_drop(ctx, slot);
     ctx.SAvalues[ssaidx_0based] = slot; // now SAvalues[ssaidx_0based] contains the SAvalue
     ctx.ssavalue_assigned[ssaidx_0based] = true;
 }
@@ -9572,7 +9634,10 @@ static jl_llvm_functions_t
     std::set<int> branch_targets; // 1-indexed, sorted
     for (size_t i = 0; i < stmtslen; ++i) {
         jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
-        if (jl_is_gotoifnot(stmt)) {
+        if (is_own_drop_stmt(stmt)) {
+            ctx.has_own_drop = true;
+        }
+        else if (jl_is_gotoifnot(stmt)) {
             int dest = jl_gotoifnot_label(stmt);
             branch_targets.insert(dest);
             // The next 1-indexed statement
@@ -11559,6 +11624,8 @@ static void init_jit_functions(void)
     add_named_global(gc_preserve_end_func, (void*)NULL);
     add_named_global(pointer_from_objref_func, (void*)NULL);
     add_named_global(pointer_to_objref_func, (void*)NULL);
+    add_named_global(own_drop_func, (void*)NULL);
+    add_named_global(own_drop_deep_func, (void*)NULL);
     add_named_global(julia_call, (void*)NULL);
     add_named_global(julia_call2, (void*)NULL);
     add_named_global(jllockvalue_func, &jl_lock_value);

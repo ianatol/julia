@@ -51,6 +51,7 @@ STATISTIC(SplitAllocs, "Total number of allocations split into registers");
 STATISTIC(StackAllocs, "Total number of allocations moved to the stack");
 STATISTIC(RemovedTypeofs, "Total number of typeofs removed");
 STATISTIC(RemovedWriteBarriers, "Total number of write barriers removed");
+STATISTIC(RemovedDrops, "Total number of drops of removed allocations removed");
 STATISTIC(RemovedGCPreserve, "Total number of GC preserve instructions removed");
 
 namespace {
@@ -84,6 +85,7 @@ static void removeGCPreserve(CallInst *call, Instruction *val)
  * * `gc_loaded`
  * * Any real llvm intrinsics
  * * gc preserve intrinsics
+ * * drops
  * * `ccall` gcroot array (`jl_roots` operand bundle)
  * * store (as address)
  * * addrspacecast, bitcast, getelementptr
@@ -142,6 +144,7 @@ private:
     void replaceIntrinsicUseWith(IntrinsicInst *call, Intrinsic::ID ID,
                                  Instruction *orig_i, Instruction *new_i);
     void removeWriteBarrierUse(CallInst *call, Instruction *val);
+    void removeDrop(CallInst *call);
     void removeAlloc(CallInst *orig_inst);
     void moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocFnKind allockind);
     void initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, AllocFnKind allockind);
@@ -362,6 +365,7 @@ bool Optimizer::isSafepoint(Instruction *inst)
         if (callee == pass.pointer_from_objref_func
             || callee == pass.pointer_to_objref_func
             || callee == pass.gc_loaded_func
+            || pass.isOwnDropFunc(callee)
             || callee->getName() == "memcmp") {
             return false;
         }
@@ -683,6 +687,13 @@ void Optimizer::removeWriteBarrierUse(CallInst *call, Instruction *val)
     }
 }
 
+// An object that is not on the heap does not have to be dropped
+void Optimizer::removeDrop(CallInst *call)
+{
+    ++RemovedDrops;
+    call->eraseFromParent();
+}
+
 void Optimizer::initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, AllocFnKind allockind)
 {
     if ((allockind & AllocFnKind::Uninitialized) != AllocFnKind::Unknown)
@@ -769,6 +780,7 @@ bool Optimizer::forwardMemoryData(CallInst *orig_inst, Value *data)
                     }
                 }
                 else if (!(callee == pass.typeof_func || pass.isWriteBarrierFunc(callee) ||
+                           pass.isOwnDropFunc(callee) ||
                            callee == pass.gc_preserve_begin_func || call->isBundleOperand(&use) ||
                            call->isLifetimeStartOrEnd())) {
                     return true;
@@ -949,6 +961,10 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
                 removeWriteBarrierUse(call, orig_i);
                 return;
             }
+            if (pass.isOwnDropFunc(callee)) {
+                removeDrop(call);
+                return;
+            }
             if (auto intrinsic = dyn_cast<IntrinsicInst>(call)) {
                 if (Intrinsic::ID ID = intrinsic->getIntrinsicID()) {
                     replaceIntrinsicUseWith(intrinsic, ID, orig_i, new_i);
@@ -1048,6 +1064,10 @@ void Optimizer::removeAlloc(CallInst *orig_inst)
             }
             if (pass.isWriteBarrierFunc(callee)) {
                 removeWriteBarrierUse(call, orig_i);
+                return;
+            }
+            if (pass.isOwnDropFunc(callee)) {
+                removeDrop(call);
                 return;
             }
             if (auto II = dyn_cast<IntrinsicInst>(call)) {
@@ -1159,7 +1179,8 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
         insertLifetime(slot.slot, orig_inst);
         if (field.hasobjref) {
             // alloca must be promotable for PromoteMemToReg below
-            if ((use_info.allockind & AllocFnKind::Uninitialized) == AllocFnKind::Unknown)
+            // a drop must not see an undefined reference
+            if ((use_info.allockind & AllocFnKind::Uninitialized) == AllocFnKind::Unknown || use_info.hasdeepdrop)
                 builder.CreateStore(Constant::getNullValue(pass.T_prjlvalue), slot.slot);
         }
         else {
@@ -1372,6 +1393,29 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
             }
             if (pass.isWriteBarrierFunc(callee)) {
                 removeWriteBarrierUse(call, orig_i);
+                return;
+            }
+            if (pass.isOwnDropFunc(callee)) {
+                if (pass.own_drop_deep_func == callee) {
+                    // The object is gone, but its field might refer to a `Memory` on the heap. With
+                    // more than one field, some might refer to the same, so leak them instead.
+                    SplitSlot *field = nullptr;
+                    size_t nrefs = 0;
+                    for (auto &slot: slots) {
+                        if (slot.isref) {
+                            field = &slot;
+                            nrefs++;
+                        }
+                    }
+                    if (nrefs == 1) {
+                        IRBuilder<> builder(call);
+                        LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, field->slot, Align(sizeof(void*)));
+                        auto drop = builder.CreateCall(pass.getOrDeclare(jl_intrinsics::ownDropMemory), {ref});
+                        drop->setAttributes(drop->getCalledFunction()->getAttributes());
+                        pass.own_drop_memory_func = drop->getCalledFunction();
+                    }
+                }
+                removeDrop(call);
                 return;
             }
             if (pass.gc_preserve_begin_func == callee) {

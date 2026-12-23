@@ -1133,6 +1133,15 @@ export
     @specialize,
     @polly,
 
+    # ownership
+    @borrowck,
+    code_borrowck,
+    BorrowCheckError,
+    borrow,
+    borrow_mut,
+    drop!,
+    move,
+
     @assert,
     @atomic,
     @atomicswap,

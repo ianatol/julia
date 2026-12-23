@@ -138,48 +138,6 @@ int jl_engine_hasreserved(jl_method_instance_t *mi, jl_value_t *owner)
     return found;
 }
 
-STATIC_INLINE int gc_marked(uintptr_t bits) JL_NOTSAFEPOINT
-{
-    return (bits & GC_MARKED) != 0;
-}
-
-static int sweep_reservations(htable_t *h, jl_ptls_t *gc_all_tls_states) JL_NOTSAFEPOINT
-{
-    int any = 0;
-    for (size_t i = 0; i < h->size; i += 2) {
-        if (h->table[i+1] == HT_NOTFOUND)
-            continue;
-        reservation_info_t *info = (reservation_info_t *)h->table[i+1];
-        jl_code_instance_t *ci = info->ci;
-        if (!gc_marked(jl_astaggedvalue(ci)->bits.gc)) {
-            int16_t tid = info->tid;
-            h->table[i+1] = HT_NOTFOUND; // remove (tombstone)
-            h->live--;
-            free(info);
-            jl_ptls_t ptls2 = gc_all_tls_states[tid];
-            ptls2->engine_nqueued--;
-            any = 1;
-        }
-    }
-    return any;
-}
-
-void jl_engine_sweep(jl_ptls_t *gc_all_tls_states)
-{
-    uv_mutex_lock(&engine_lock);
-    int any = sweep_reservations(&native_reservations, gc_all_tls_states);
-    for (size_t i = 0; i < foreign_reservations.size; i += 2) {
-        if (foreign_reservations.table[i+1] == HT_NOTFOUND)
-            continue;
-        htable_t *reservations = (htable_t *)foreign_reservations.table[i+1];
-        if (sweep_reservations(reservations, gc_all_tls_states))
-            any = 1;
-    }
-    if (any)
-        uv_cond_broadcast(&engine_wait);
-    uv_mutex_unlock(&engine_lock);
-}
-
 void jl_engine_fulfill(jl_code_instance_t *ci, jl_code_info_t *src)
 {
     jl_task_t *ct = jl_current_task;

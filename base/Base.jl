@@ -324,6 +324,9 @@ include("timing.jl")
 include("client.jl")
 include("asyncmap.jl")
 
+# ownership and borrow checking; from here on, compiled code drops what it owns
+include("borrowck.jl")
+
 # deprecated functions
 include("deprecated.jl")
 #

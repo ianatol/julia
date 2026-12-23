@@ -353,6 +353,12 @@
     XX(jl_object_id_) \
     XX(jl_obvious_subtype) \
     XX(jl_obviously_unequal) \
+    XX(jl_own_bytes_dropped) \
+    XX(jl_own_drop) \
+    XX(jl_own_drop_deep) \
+    XX(jl_own_drop_memory) \
+    XX(jl_own_live_bytes) \
+    XX(jl_own_num_dropped) \
     XX(jl_parse) \
     XX(jl_parse_opts) \
     XX(jl_pathname_for_handle) \

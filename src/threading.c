@@ -522,22 +522,15 @@ static void jl_init_task_lock(jl_task_t *ct) JL_CANSAFEPOINT
 
 JL_DLLEXPORT jl_gcframe_t **jl_adopt_thread(void)
 {
-    // `jl_init_threadtls` puts us in a GC unsafe region, so ensure GC isn't running.
-    // we can't use a normal safepoint because we don't have signal handlers yet.
-    jl_gc_enable_from_nonmutator(0);
-    // this check is coupled with the one in `jl_safepoint_wait_gc`, where we observe if a
-    // foreign thread has asked to disable the GC, guaranteeing the order of events.
-
     // initialize this thread (assign tid, create heap, set up root task)
     jl_ptls_t ptls = jl_init_threadtls(-1);
     void *stack_lo, *stack_hi;
     jl_init_stack_limits(0, &stack_lo, &stack_hi);
 
     // warning: this changes `jl_current_task`, so be careful not to call that from this function
-    jl_task_t *ct = jl_init_root_task(ptls, stack_lo, stack_hi); // assumes the GC is disabled
+    jl_task_t *ct = jl_init_root_task(ptls, stack_lo, stack_hi);
     JL_GC_PROMISE_ROOTED(ct);
     uv_random(NULL, NULL, &ct->rngState, sizeof(ct->rngState), 0, NULL);
-    jl_gc_enable_from_nonmutator(1);
     jl_init_task_lock(ct);
     return &ct->gcstack;
 }
@@ -825,10 +818,6 @@ static void jl_check_tls(void) JL_NOTSAFEPOINT
 JL_DLLEXPORT const int jl_tls_elf_support = 0;
 #endif
 
-extern int jl_n_markthreads;
-extern int jl_n_sweepthreads;
-extern int gc_first_tid;
-
 // interface to Julia; sets up to make the runtime thread-safe
 void jl_init_threading(void)
 {
@@ -889,62 +878,15 @@ void jl_init_threading(void)
         }
     }
 
-    int cpu = jl_effective_threads();
-    jl_n_markthreads = jl_options.nmarkthreads - 1;
-    jl_n_sweepthreads = jl_options.nsweepthreads;
-    if (jl_n_markthreads == -1) { // --gcthreads not specified
-        if ((cp = getenv(NUM_GC_THREADS_NAME))) { // ENV[NUM_GC_THREADS_NAME] specified
-            errno = 0;
-            long nmarkthreads = strtol(cp, &endptr, 10);
-            if (errno != 0 || endptr == cp || nmarkthreads < 1 || nmarkthreads >= INT16_MAX)
-                jl_errorf("julia: %s=<n>[,<m>]; n must be an integer >= 1", NUM_GC_THREADS_NAME);
-            jl_n_markthreads = nmarkthreads - 1;
-            cp = endptr;
-            if (*cp == ',') {
-                cp++;
-                errno = 0;
-                long nsweepthreads = strtol(cp, &endptri, 10);
-                if (errno != 0 || endptri == cp || *endptri != 0 || nsweepthreads < 0 || nsweepthreads > 1)
-                    jl_errorf("julia: %s=<n>,<m>; m must be 0 or 1", NUM_GC_THREADS_NAME);
-                jl_n_sweepthreads = (int)nsweepthreads;
-            }
-        }
-        else if (strstr(jl_gc_active_impl(), "stock")) {
-            // if `--gcthreads` or ENV[NUM_GCTHREADS_NAME] was not specified,
-            // set the number of mark threads to the number of compute threads
-            // and number of sweep threads to 0
-            jl_n_markthreads = nthreads - 1; // -1 for the master (mutator) thread which may also do marking
-            // if `--gcthreads` or ENV[NUM_GCTHREADS_NAME] was not specified,
-            // cap the number of threads that may run the mark phase to
-            // the number of CPU cores
-            if (jl_n_markthreads + 1 >= cpu) {
-                jl_n_markthreads = cpu - 1;
-            }
-        }
-        // else: leave -1 as a sentinel to non-stock GCs (MMTk)
-        // so that they can do their own default sizing
-    }
-    // warn the user if they try to run with a number
-    // of GC threads which is larger than the number
-    // of physical cores
-    if (jl_n_markthreads + 1 > cpu) {
-        jl_safe_printf("WARNING: running Julia with %d GC threads on %d CPU cores\n", jl_n_markthreads + 1, cpu);
-    }
-    int16_t ngcthreads = jl_n_markthreads + jl_n_sweepthreads;
-
-    if (strstr(jl_gc_active_impl(), "MMTk")) {
-        ngcthreads = 0;
-    }
-
-    jl_all_tls_states_size = nthreads + nthreadsi + ngcthreads;
+    // `--gcthreads` has no effect: there is no collector to run on any thread
+    jl_n_gcthreads = 0;
+    jl_all_tls_states_size = nthreads + nthreadsi;
     jl_n_threads_per_pool = (int*)calloc_s(jl_n_threadpools * sizeof(int));
     jl_n_threads_per_pool[JL_THREADPOOL_ID_INTERACTIVE] = nthreadsi;
     jl_n_threads_per_pool[JL_THREADPOOL_ID_DEFAULT] = nthreads;
     assert(jl_all_tls_states_size > 0);
     jl_atomic_store_release(&jl_all_tls_states, (jl_ptls_t*)calloc(jl_all_tls_states_size, sizeof(jl_ptls_t)));
     jl_atomic_store_release(&jl_n_threads, jl_all_tls_states_size);
-    jl_n_gcthreads = ngcthreads;
-    gc_first_tid = nthreads + nthreadsi;
 }
 
 uv_barrier_t thread_init_done;

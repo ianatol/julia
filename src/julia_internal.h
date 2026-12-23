@@ -267,7 +267,7 @@ extern volatile int profile_all_tasks;
 // Ensures that we can safely read the `live_tasks`field of every TLS when profiling.
 // We want to avoid the case that a GC gets interleaved with `jl_profile_task` and shrinks
 // the `live_tasks` array while we are reading it or frees tasks that are being profiled.
-// Because of that, this lock must be held in `jl_profile_task` and `jl_gc_sweep_stack_pools_and_mtarraylist_buffers`.
+// Because of that, this lock must be held in `jl_profile_task`.
 extern uv_mutex_t live_tasks_lock;
 // Ensures that we can safely write to `profile_bt_data_prof` and `profile_bt_size_cur`.
 // We want to avoid the case that:
@@ -400,18 +400,11 @@ static inline void memassign_safe(int hasptr, char *dst, const jl_value_t *src, 
 
 // -- GC -- //
 
-#define GC_CLEAN  0 // freshly allocated
-#define GC_MARKED 1 // reachable and young
-#define GC_OLD    2 // if it is reachable it will be marked as old
-// permanent and not yet in the `image_remset` (only with `GC_PERM`); it is the lower bit so
-// that the write barrier can compare levels (see `jl_gc_wb_must_remember`)
-#define GC_PERM_NOT_REMSET 4
-// permanent (in an image or from `jl_gc_permobj`): never freed, nor traced except from the
-// `image_remset`; `jl_object_in_image` tells which objects are in an image
+// Permanent (in an image or from `jl_gc_permobj`): never freed. `jl_object_in_image` tells which
+// objects are in an image.
 #define GC_PERM 8
-
-#define GC_OLD_MARKED (GC_OLD | GC_MARKED) // reachable and old
-#define GC_PERM_BITS (GC_OLD_MARKED | GC_PERM | GC_PERM_NOT_REMSET) // a new permanent object
+// The low bits of the header of a permanent object. See gc-own.h for those of other objects.
+#define GC_PERM_BITS 15
 
 // data structures for runtime codegen
 typedef struct _jl_abi_t {
@@ -513,12 +506,7 @@ void free_stack(void *stkbuf, size_t bufsz) JL_NOTSAFEPOINT;
 JL_DLLEXPORT extern _Atomic(int) jl_lineno;
 JL_DLLEXPORT extern _Atomic(const char *) jl_filename;
 
-jl_value_t *jl_gc_small_alloc_noinline(jl_ptls_t ptls, int offset,
-                                   int osize) JL_CANSAFEPOINT;
-jl_value_t *jl_gc_big_alloc_noinline(jl_ptls_t ptls, size_t allocsz) JL_CANSAFEPOINT;
 JL_DLLEXPORT int jl_gc_classify_pools(size_t sz, int *osize) JL_NOTSAFEPOINT;
-extern arraylist_t image_remset;
-extern jl_mutex_t image_remset_lock;
 
 // pools are 16376 bytes large (GC_POOL_SZ - GC_PAGE_OFFSET)
 static const int jl_gc_sizeclasses[] = {
@@ -672,16 +660,6 @@ STATIC_INLINE int jl_genericmemory_data_inline(size_t nbytes) JL_NOTSAFEPOINT
  * safepoints will be caught by the GC analyzer.
  */
 JL_DLLEXPORT jl_value_t *jl_gc_alloc(jl_ptls_t ptls, size_t sz, void *ty) JL_CANSAFEPOINT;
-// Informs the collector that `v` (freshly allocated) requires weak
-// processing when it dies - collector-side bookkeeping beyond freeing the
-// memory, dispatched on the object's type (currently: unlinking a
-// cancellation token source from its parents' child lists).
-void jl_gc_set_needs_weak_processing(jl_ptls_t ptls, jl_value_t *v) JL_NOTSAFEPOINT;
-// Declare that `v` may be *written* by the GC's weak-processing pass in the
-// cycle in which it dies (e.g. a parent whose intrusive child list dead
-// children splice themselves out of), so its memory must not be reclaimed
-// before that pass has run.
-void jl_gc_set_weak_processing_target(jl_ptls_t ptls, jl_value_t *v) JL_NOTSAFEPOINT;
 // On GCC, only inline when sz is constant
 #ifdef __GNUC__
 #  define jl_gc_alloc(ptls, sz, ty)  \
@@ -740,10 +718,22 @@ jl_svec_t *jl_perm_symsvec(size_t n, ...);
 #endif
 #endif
 
-// flags stored in the low bits of a `mallocarrays` entry
+// how the data of a `GenericMemory` was allocated
 #define GC_MALLOCD_ALIGNED 1 // allocated with `jl_malloc_aligned`
 #define GC_MALLOCD_OFFSET  2 // data starts past the allocation, within its first page
 #define GC_MALLOCD_FLAGS   (GC_MALLOCD_ALIGNED | GC_MALLOCD_OFFSET)
+// Drop one object, and the `Memory` objects that it references directly, respectively.
+// These accept any value, and ignore those that cannot be freed.
+JL_DLLEXPORT void jl_own_drop(jl_value_t *v) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_own_drop_deep(jl_value_t *v) JL_NOTSAFEPOINT;
+// Drop `v` if it is a `Memory`
+JL_DLLEXPORT void jl_own_drop_memory(jl_value_t *v) JL_NOTSAFEPOINT;
+
+// Objects dropped, bytes that this released, and bytes allocated but not released
+JL_DLLEXPORT int64_t jl_own_num_dropped(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int64_t jl_own_bytes_dropped(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int64_t jl_own_live_bytes(void) JL_NOTSAFEPOINT;
+
 void jl_gc_track_malloced_genericmemory(jl_ptls_t ptls, jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT;
 size_t jl_genericmemory_nbytes(jl_genericmemory_t *a) JL_NOTSAFEPOINT;
 size_t memory_block_usable_size(void *mem, int isaligned) JL_NOTSAFEPOINT;
@@ -759,8 +749,6 @@ void jl_gc_add_finalizer_(jl_ptls_t ptls, void *v, void *f) JL_NOTSAFEPOINT;
 
 void jl_gc_debug_fprint_status(ios_t *s) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_gc_debug_fprint_critical_error(ios_t *s) JL_NOTSAFEPOINT;
-void jl_print_gc_stats(JL_STREAM *s);
-void jl_gc_reset_alloc_count(void) JL_NOTSAFEPOINT;
 uint32_t jl_get_gs_ctr(void);
 void jl_set_gs_ctr(uint32_t ctr);
 
@@ -820,7 +808,6 @@ typedef union {
 #define METHOD_SIG_NO_LOSERS                0b0100
 
 void jl_init_engine(void) JL_NOTSAFEPOINT;
-void jl_engine_sweep(jl_ptls_t *gc_all_tls_states) JL_NOTSAFEPOINT;
 int jl_engine_hasreserved(jl_method_instance_t *m, jl_value_t *owner) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_code_instance_t *jl_engine_reserve(jl_method_instance_t *m, jl_value_t *owner) JL_CANSAFEPOINT;
 JL_DLLEXPORT void jl_engine_fulfill(jl_code_instance_t *ci, jl_code_info_t *src) JL_CANSAFEPOINT;
@@ -1793,7 +1780,6 @@ extern JL_DLLEXPORT const int jl_tls_elf_support;
 void jl_init_threading(void) JL_NOTSAFEPOINT;
 void jl_start_threads(void) JL_CANSAFEPOINT;
 
-// Whether the GC is running
 extern uv_mutex_t safepoint_lock;
 extern char *jl_safepoint_pages;
 STATIC_INLINE int jl_addr_is_safepoint(uintptr_t addr)
@@ -1801,38 +1787,14 @@ STATIC_INLINE int jl_addr_is_safepoint(uintptr_t addr)
     uintptr_t safepoint_addr = (uintptr_t)jl_safepoint_pages;
     return addr >= safepoint_addr && addr < safepoint_addr + jl_page_size * 4;
 }
-extern _Atomic(uint32_t) jl_gc_running;
 extern _Atomic(uint32_t) jl_gc_disable_counter;
 // All the functions are safe to be called from within a signal handler
 // provided that the thread will not be interrupted by another asynchronous
 // signal.
 // Initialize the safepoint
 void jl_safepoint_init(void) JL_NOTSAFEPOINT;
-// Start the GC, return `1` if the thread should be running the GC.
-// Otherwise, the thread will wait in this function until the GC finishes on
-// another thread and return `0`.
-// The caller should have saved the `gc_state` and set it to `WAITING`
-// before calling this function. If the calling thread is to run the GC,
-// it should also wait for the mutator threads to hit a safepoint **AFTER**
-// this function returns
-int jl_safepoint_start_gc(jl_task_t *ct) JL_CANSAFEPOINT;
-// Like `jl_safepoint_start_gc`, but for a GC worker thread (no `ptls`/`ct` of its own), for GC
-// implementations that don't drive GCs from mutator threads. The caller must guarantee it is
-// the only such caller for the current pause.
-void jl_safepoint_start_gc_from_gc_thread(void) JL_NOTSAFEPOINT;
-// Can only be called by the thread that have got a `1` return value from
-// `jl_safepoint_start_gc()` (or that called `jl_safepoint_start_gc_from_gc_thread()`). This
-// disables the safepoint (for GC) and wakes up waiting threads if there's any.
-// The caller should restore `gc_state` **AFTER** calling this function.
-void jl_safepoint_end_gc(void) JL_CANSAFEPOINT;
-// Wait for the GC to finish
-// This function does **NOT** modify the `gc_state` to inform the GC thread
-// The caller should set it **BEFORE** calling this function.
-void jl_safepoint_wait_gc(jl_task_t *ct) JL_NOTSAFEPOINT;
 void jl_safepoint_wait_thread_resume(jl_task_t *ct) JL_NOTSAFEPOINT;
 void jl_safepoint_take_sleep_lock(jl_ptls_t ptls) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
-void jl_safepoint_exclude_gc_begin(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
-void jl_safepoint_exclude_gc_end(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
 void jl_wake_libuv(void) JL_NOTSAFEPOINT;
 void jl_init_signal_watchers(uv_async_cb cb);
 void jl_wake_signal_watchers(void) JL_NOTSAFEPOINT;

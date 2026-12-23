@@ -72,6 +72,15 @@ struct JuliaPassContext {
     llvm::Function *call2_func;
     llvm::Function *call3_func;
     llvm::Function *cancel_point_func;
+    llvm::Function *own_drop_func;
+    llvm::Function *own_drop_deep_func;
+    llvm::Function *own_drop_memory_func;
+
+    // Whether `callee` is one of the intrinsics that drop an object. All of them take only that.
+    bool isOwnDropFunc(const llvm::Value *callee) const {
+        return callee && (callee == own_drop_func || callee == own_drop_deep_func ||
+                          callee == own_drop_memory_func);
+    }
 
     // Object barriers carry (parent, children...); field barriers carry
     // (parent, slot, child, ...) with additional (slot, child) pairs.
@@ -172,6 +181,16 @@ namespace jl_intrinsics {
 
     // `julia.safepoint`: an intrinsic that triggers a GC safepoint.
     extern const IntrinsicDescription safepoint;
+
+    // `julia.own_drop`: drops an object. The object must not be used afterwards.
+    // `julia.own_drop_deep`: also drops the `Memory` objects that its fields refer to.
+    // Codegen emits these two for a `foreigncall` of `jl_own_drop` and `jl_own_drop_deep`.
+    // `julia.own_drop_memory`: drops the value of a field if it is a `Memory`, and does nothing if
+    // it is anything else, or null. AllocOpt uses this for the field of an object that had a deep
+    // drop, when it removes that object.
+    extern const IntrinsicDescription ownDrop;
+    extern const IntrinsicDescription ownDropDeep;
+    extern const IntrinsicDescription ownDropMemory;
 }
 
 // A namespace for well-known Julia runtime function descriptions.
@@ -208,7 +227,16 @@ namespace jl_well_known {
     // `jl_alloc_genericmemory_unchecked`: allocates a GenericMemory, leaving its length and
     // data uninitialized.
     extern const WellKnownFunctionDescription GCAllocGenericMemory;
+
+    // What the drop intrinsics are lowered to
+    extern const WellKnownFunctionDescription OwnDrop;
+    extern const WellKnownFunctionDescription OwnDropDeep;
+    extern const WellKnownFunctionDescription OwnDropMemory;
 }
+
+// Remove the metadata from a load that lets LLVM move it past anything that writes to memory.
+// Returns whether there was any.
+bool removeInvariance(llvm::Instruction &I);
 
 void setName(llvm::Value *V, const llvm::Twine &Name, int debug_info);
 

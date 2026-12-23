@@ -1971,16 +1971,6 @@ JL_DLLEXPORT jl_value_t *jl_new_cancel_source(jl_value_t **parents, size_t np)
         ct->ptls, sizeof(jl_cancel_source_t) + np * sizeof(jl_cancel_parent_link_t),
         jl_cancel_source_type);
     jl_set_typetagof(src, jl_cancel_source_tag, 0);
-    if (np > 0) {
-        // a linked source must be unlinked from its parents' sibling lists
-        // when it dies (a root is never on any list and needs nothing)
-        jl_gc_set_needs_weak_processing(ct->ptls, (jl_value_t*)src);
-        // and the unlink writes into each parent's `child_head`/sibling
-        // slots, so a parent that dies in the same cycle as its children
-        // must keep its memory until the unlink pass has run
-        for (size_t i = 0; i < np; i++)
-            jl_gc_set_weak_processing_target(ct->ptls, parents[i]);
-    }
     jl_atomic_store_relaxed(&src->child_head, jl_nothing);
     jl_atomic_store_relaxed(&src->waiters_head, jl_nothing);
     jl_atomic_store_relaxed(&src->walk_lock, jl_nothing);

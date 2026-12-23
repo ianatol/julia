@@ -1471,16 +1471,7 @@ static inline void memmove_refs(_Atomic(void*) *dstp, _Atomic(void*) *srcp, size
 
 // write barriers
 
-#ifndef WITH_THIRD_PARTY_HEAP
-#include "gc-wb-stock.h"
-#else
-// Pick the appropriate third-party implementation
-#ifdef WITH_THIRD_PARTY_HEAP
-#if WITH_THIRD_PARTY_HEAP == 1 // MMTk
-#include "gc-wb-mmtk.h"
-#endif
-#endif
-#endif
+#include "gc-wb-own.h"
 
 // Utility for doing a basic write with the appropriate write barrier.
 // `parent` is the GC-tracked owner, `field` is an lvalue (e.g. obj->member),
@@ -2397,8 +2388,6 @@ JL_DLLEXPORT int jl_is_debugbuild(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_sym_t *jl_get_UNAME(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT jl_sym_t *jl_get_ARCH(void) JL_NOTSAFEPOINT;
 JL_DLLIMPORT jl_value_t *jl_get_libllvm(void) JL_NOTSAFEPOINT;
-extern int jl_n_markthreads;
-extern int jl_n_sweepthreads;
 
 #define JL_THREADPOOL_ID_INTERACTIVE 0
 #define JL_THREADPOOL_ID_DEFAULT 1

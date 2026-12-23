@@ -90,18 +90,6 @@ $(foreach module, $(TOP_LEVEL_PKGS), $(eval $(call symlink_target,$$(JULIAHOME)/
 julia-deps: | $(DIRS) $(build_datarootdir)/julia/base $(build_datarootdir)/julia/test
 	@$(MAKE) $(QUIET_MAKE) -C $(BUILDROOT)/deps
 
-ifeq (${USE_THIRD_PARTY_GC},mmtk)
-.PHONY: julia-mmtk_julia
-julia-mmtk_julia: | $(DIRS)
-	@$(MAKE) $(QUIET_MAKE) -f $(JULIAHOME)/src/gc-mmtk/Makefile MMTK_BUILD_MODE=$(JULIA_BUILD_MODE) compile-mmtk_julia
-julia-deps: julia-mmtk_julia
-
-.PHONY: clean-mmtk_julia
-clean-mmtk_julia:
-	@$(MAKE) $(QUIET_MAKE) -f $(JULIAHOME)/src/gc-mmtk/Makefile clean-mmtk_julia
-clean: clean-mmtk_julia
-endif
-
 ifeq ($(OS),Darwin)
 julia-deps: $(build_libdir)/libSystem.tbd
 $(build_libdir)/libSystem.tbd: $(JULIAHOME)/contrib/mac/libSystem.tbd | $(build_libdir)
