@@ -106,7 +106,44 @@ iterate(r::Ref) = (r[], nothing)
 iterate(r::Ref, s) = nothing
 IteratorSize(::Type{<:Ref}) = HasShape{0}()
 
+# Immutable root wrapper returned by `cconvert` when a `Ref` dereferences
+# a non-inline object pointer, so `ccall` roots the referenced box itself
+# rather than the mutable `RefValue`/`RefArray` container.
+struct _RefBoxedRoot{T}
+    x::T
+end
+
+@inline function unsafe_convert(::Type{P}, r::_RefBoxedRoot{T})::P where {P<:Ptr, T}
+    if T === Any
+        # `r.x` is the exact boxed object loaded from a non-leaf Ref slot and may be immutable,
+        # so we cannot use `pointer_from_objref` here.
+        return convert(P, ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), r.x))
+    else
+        return convert(P, pointer_from_objref(r.x))
+    end
+end
+
+@inline _cconvert_ref(::Type{<:Ptr}, x) = x
+
+@inline function _cconvert_ref(::Type{P}, b::RefValue{T}) where {P<:Ptr, T}
+    if (P === Ptr{Any} && T === Any) || allocatedinline(T)
+        return b
+    elseif isconcretetype(T) && ismutabletype(T)
+        return _RefBoxedRoot{T}(b.x)
+    else
+        return GC.@preserve b begin
+            p = atomic_pointerref(Ptr{Ptr{Cvoid}}(pointer_from_objref(b)), :monotonic)
+            if p == C_NULL
+                throw(UndefRefError())
+            end
+            _RefBoxedRoot{Any}(unsafe_pointer_to_objref(p))
+        end
+    end
+end
+
 # create Ref objects for general object conversion
+@inline cconvert(::Type{Ref{T}}, x) where {T} = _cconvert_ref(Ptr{T}, x isa Ref{T} ? x : convert(Ref{T}, x))
+@inline cconvert(P::Union{Type{Ptr{T}},Type{Ptr{Cvoid}}}, b::RefValue{T}) where {T} = _cconvert_ref(P, b)
 unsafe_convert(::Type{Ref{T}}, x::Ref{T}) where {T} = unsafe_convert(Ptr{T}, x)
 unsafe_convert(::Type{Ref{T}}, x) where {T} = unsafe_convert(Ptr{T}, x)
 
@@ -139,6 +176,24 @@ end
 function unsafe_convert(::Type{Ptr{Any}}, b::RefArray{Any})::Ptr{Any}
     return pointer(b.x, b.i)
 end
+
+@inline function _cconvert_ref(::Type{P}, b::RefArray{T}) where {P<:Ptr, T}
+    if (P === Ptr{Any} && T === Any) || allocatedinline(T)
+        return b
+    elseif isconcretetype(T) && ismutabletype(T)
+        return _RefBoxedRoot{T}(b.x[b.i])
+    else
+        return GC.@preserve b begin
+            p = atomic_pointerref(Ptr{Ptr{Cvoid}}(pointer(b.x, b.i)), :monotonic)
+            if p == C_NULL
+                throw(UndefRefError())
+            end
+            _RefBoxedRoot{Any}(unsafe_pointer_to_objref(p))
+        end
+    end
+end
+
+@inline cconvert(P::Union{Type{Ptr{T}},Type{Ptr{Cvoid}}}, b::RefArray{T}) where {T} = _cconvert_ref(P, b)
 
 ###
 if is_primary_base_module

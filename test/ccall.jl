@@ -1110,6 +1110,84 @@ let f = @cfunction(Base.last, String, (Tuple{Int,String},))
     @test ccall(f, Ref{String}, (Tuple{Int,String},), (1, "a string?")) === "a string?"
 end
 
+# issue #65903: `ccall` / `cconvert` must root the dereferenced object of non-inline `Ref` containers
+module Issue65903
+using Test
+abstract type AbstractBox{T} end
+mutable struct Box{T} <: AbstractBox{T}; x::Int; end
+abstract type AbstractImm{T} end
+struct BigImm{T} <: AbstractImm{T}; a::Int; b::Int; c::Int; end
+
+const holder_box = Ref{Box{Int}}()
+const holder_abs = Ref{AbstractBox{Int}}()
+const holder_imm = Ref{AbstractImm{Int}}()
+const holder_any = Ref{Any}()
+const vec_box = Vector{Box{Int}}(undef, 1)
+const vec_abs = Vector{AbstractBox{Int}}(undef, 1)
+const weak = Ref{WeakRef}()
+
+@noinline function init_box!(container, setter)
+    b = Box{Int}(42)
+    setter(container, b)
+    weak[] = WeakRef(b)
+    return pointer_from_objref(b)
+end
+@noinline function check_cconvert_root(T, container, setter)
+    orig_ptr = init_box!(container, setter)
+    c = Base.cconvert(T, container)
+    setter(container, Box{Int}(-1))
+    GC.gc(true)
+    alive = GC.@preserve c begin
+        ptr = Base.unsafe_convert(T, c)
+        weak[].value !== nothing && Ptr{Cvoid}(ptr) == orig_ptr
+    end
+    return alive
+end
+
+@test check_cconvert_root(Ref{Box{Int}}, holder_box, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ptr{Box{Int}}, holder_box, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ptr{Cvoid}, holder_box, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ref{AbstractBox{Int}}, holder_abs, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ptr{AbstractBox{Int}}, holder_abs, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ptr{Cvoid}, holder_any, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ref{Box{Int}}, vec_box, (a, v) -> (a[1] = v))
+@test check_cconvert_root(Ref{Box{Int}}, Ref(vec_box, 1), (r, v) -> (r[] = v))
+@test check_cconvert_root(Ref{AbstractBox{Int}}, vec_abs, (a, v) -> (a[1] = v))
+@test check_cconvert_root(Ref{AbstractBox{Int}}, Ref(vec_abs, 1), (r, v) -> (r[] = v))
+@test_throws UndefRefError Base.cconvert(Ref{Box{Int}}, Ref{Box{Int}}())
+@test_throws UndefRefError Base.cconvert(Ref{AbstractBox{Int}}, Ref{AbstractBox{Int}}())
+@test_throws UndefRefError Base.cconvert(Ptr{Cvoid}, Ref{Any}())
+@test_throws UndefRefError Base.cconvert(Ref{AbstractBox{Int}}, Ref(Vector{AbstractBox{Int}}(undef, 1), 1))
+@test Base.cconvert(Ref{Any}, Ref{Any}()) isa Base.RefValue{Any}
+
+import ..cfunction_closure
+if cfunction_closure
+    @noinline cb_box(b::Box{T}) where T = (holder_box[] = Box{T}(-1); GC.gc(true); weak[].value === nothing ? :collected : b.x)
+    @noinline cb_abs(b::AbstractBox{T}) where T = (holder_abs[] = Box{T}(-1); GC.gc(true); weak[].value === nothing ? :collected : b.x)
+    @noinline cb_vec(b::Box{T}) where T = (vec_box[1] = Box{T}(-1); GC.gc(true); weak[].value === nothing ? :collected : b.x)
+    const sink = Vector{Any}(undef, 2000)
+    @noinline function cb_imm(@nospecialize(x))
+        holder_imm[] = BigImm{Int}(-1, -1, -1)
+        GC.gc(true)
+        for i in eachindex(sink); sink[i] = BigImm{Int}(-2, -2, -2); end
+        return (x.a, x.b, x.c)
+    end
+    @noinline make_cptr_box(::Union{Nothing, Ref{S}}, ::Type{T}) where {S, T} = @cfunction(cb_box, Any, (Ref{Box{T}},))
+    @noinline make_cptr_abs(::Union{Nothing, Ref{S}}, ::Type{T}) where {S, T} = @cfunction(cb_abs, Any, (Ref{AbstractBox{T}},))
+    @noinline make_cptr_vec(::Union{Nothing, Ref{S}}, ::Type{T}) where {S, T} = @cfunction(cb_vec, Any, (Ref{Box{T}},))
+    @noinline make_cptr_imm(::Union{Nothing, Ref{S}}, ::Type{T}) where {S, T} = @cfunction(cb_imm, Any, (Ref{AbstractImm{T}},))
+    @noinline init_imm!(k::Int) = (holder_imm[] = BigImm{Int}(k, k + 1, k + 2); nothing)
+    @noinline test_box() = (cptr = make_cptr_box(nothing, Int); init_box!(holder_box, (r, v) -> (r[] = v)); @ccall $cptr(holder_box::Ref{Box{Int}})::Any)
+    @noinline test_abs() = (cptr = make_cptr_abs(nothing, Int); init_box!(holder_abs, (r, v) -> (r[] = v)); @ccall $cptr(holder_abs::Ref{AbstractBox{Int}})::Any)
+    @noinline test_vec() = (cptr = make_cptr_vec(nothing, Int); init_box!(vec_box, (a, v) -> (a[1] = v)); @ccall $cptr(vec_box::Ref{Box{Int}})::Any)
+    @noinline test_imm(k::Int) = (cptr = make_cptr_imm(nothing, Int); init_imm!(k); @ccall $cptr(holder_imm::Ref{AbstractImm{Int}})::Any)
+    @test test_box() === 42
+    @test test_abs() === 42
+    @test test_vec() === 42
+    @test test_imm(42) === (42, 43, 44)
+end
+end
+
 # issue 17219
 function ccall_reassigned_ptr(ptr::Ptr{Cvoid})
     ptr = Libdl.dlsym(Libdl.dlopen(libccalltest), "test_echo_p")
