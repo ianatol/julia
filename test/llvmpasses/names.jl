@@ -62,12 +62,12 @@ function f7(a)
     return a[2]
 end
 
-# COM: check write barrier names and struct names
+# COM: check struct names
 mutable struct Barrier
     b
 end
 
-# COM: check write barrier names
+# COM: check the names in a store to a field, which has no write barrier in the ownership heap
 function f8(b,y)
     b.b = y
     return b
@@ -164,11 +164,11 @@ emit(f7, Tuple{Int,Int})
 
 # CHECK: define {{(swiftcc )?}}nonnull ptr @julia_f8
 # CHECK-SAME: %"y::Int64"
-# CHECK: %parent_bits
-# CHECK: %parent_old_marked
-# CHECK: %parent_threshold
-# CHECK: %child_level
-# CHECK: %should_trigger_wb
+# CHECK-NOT: %parent_bits
+# CHECK: %box_Int64
+# CHECK: store atomic ptr %box_Int64, ptr %"b::Barrier"
+# CHECK-NOT: %should_trigger_wb
+# CHECK: ret ptr %"b::Barrier"
 emit(f8, Barrier, Int)
 
 # CHECK: define {{(swiftcc )?}}nonnull ptr @julia_Barrier

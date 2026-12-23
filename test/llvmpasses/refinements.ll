@@ -213,7 +213,10 @@ declare void @julia.object_write_barrier({} addrspace(10)*, ...) #1
 define {} addrspace(10)* @setfield({} addrspace(10)* %p) {
 ; CHECK-LABEL: @setfield(
 ; CHECK-NOT: %gcframe
-; CHECK: call void @ijl_gc_queue_root
+; CHECK: store ptr addrspace(10) %c, ptr addrspace(10) %fp
+; CHECK-NOT: write_barrier
+; CHECK-NOT: gc_queue_root
+; CHECK: ret ptr addrspace(10) %c
   %pgcstack = call {}*** @julia.get_pgcstack()
   %ptls = call {}*** @julia.ptls_states()
   %c = call {} addrspace(10)* @allocate_some_value()

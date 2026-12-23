@@ -2,10 +2,9 @@
 
 ; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(LateLowerGCFrame,FinalLowerGC,gvn)' -S %s | FileCheck %s
 
-; Test for issue #59547: Ensure write barrier GC tag loads are volatile
-; This test verifies that the LateLowerGCFrame pass marks GC tag loads as volatile
-; to prevent GVN from incorrectly constant-folding them, which would eliminate
-; necessary write barrier checks.
+; With a tracing collector, this tests that the loads of the GC tags in a write barrier are volatile, so that
+; GVN cannot constant-fold them (issue #59547). The ownership heap has no such loads: every kind of barrier
+; must disappear, without leaving a load of a tag behind and without affecting the stores that it follows.
 
 @tag = external addrspace(10) global {}, align 16
 
@@ -13,7 +12,7 @@ declare void @julia.object_write_barrier({} addrspace(10)*, ...)
 declare {}*** @julia.get_pgcstack()
 declare {} addrspace(10)* @julia.gc_alloc_obj({}**, i64, {} addrspace(10)*)
 
-; Test that write barrier expansion produces volatile GC tag loads
+; The allocations and their tags are unaffected
 ; CHECK-LABEL: @test_writebarrier_volatile_tags
 define {} addrspace(10)* @test_writebarrier_volatile_tags() {
 top:
@@ -24,31 +23,24 @@ top:
   call void ({} addrspace(10)*, ...) @julia.object_write_barrier({} addrspace(10)* %parent, {} addrspace(10)* %child)
   ret {} addrspace(10)* %parent
 
-; The critical test: GC tag loads must be volatile to prevent constant folding
-; CHECK: load atomic volatile i64, ptr {{.*}} unordered, align 8, {{.*}}!tbaa
-; CHECK: and i64 {{.*}}, 3
-; CHECK: icmp eq i64 {{.*}}, 3
-; CHECK: br i1 {{.*}}, label %may_trigger_wb, label
-
-; CHECK: may_trigger_wb:
-; CHECK: load atomic volatile i64, ptr {{.*}} unordered, align 8, {{.*}}!tbaa
-; CHECK: and i64 {{.*}}, 9
-; CHECK: icmp ule i64
-; CHECK: br i1 {{.*}}, label %trigger_wb, label
-
-; CHECK: trigger_wb:
-; CHECK: call void @ijl_gc_queue_root(ptr {{.*}})
+; CHECK: %parent = call {{.*}} @ijl_gc_small_alloc({{.*}} @tag
+; CHECK: %child = call {{.*}} @ijl_gc_small_alloc({{.*}} @tag
+; CHECK-NOT: load atomic
+; CHECK-NOT: br i1
+; CHECK-NOT: gc_queue_root
+; CHECK-NOT: write_barrier
+; CHECK: ret ptr addrspace(10) %parent
 }
 
-; Field lowering must test children, not slot addresses, and skip null children.
+; The same for barriers on a field, which also name the slot. (The last one stores only null.)
 declare void @julia.field_write_barrier.p11(ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...)
 declare void @julia.field_write_barrier.p13(ptr addrspace(10), ptr addrspace(13), ptr addrspace(10), ...)
 
 ; CHECK-LABEL: @field_barrier_children(
-; CHECK: getelementptr inbounds i64, ptr addrspace(10) %parent, i64 -1
-; CHECK: getelementptr inbounds i64, ptr addrspace(10) %child, i64 -1
-; CHECK-NOT: getelementptr {{.*}}null
-; CHECK: call void @ijl_gc_queue_root(ptr addrspace(10) %parent)
+; CHECK-NOT: getelementptr
+; CHECK-NOT: load
+; CHECK-NOT: gc_queue_root
+; CHECK-NOT: write_barrier
 ; CHECK: ret void
 define void @field_barrier_children(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child) {
   %pgcstack = call ptr @julia.get_pgcstack()

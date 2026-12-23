@@ -95,8 +95,8 @@ top:
   ret {} addrspace(10)* %v
 }
 
-; A barrier with several children compares the AND of their tags, the lowest child level,
-; with the parent's threshold (`jl_gc_wb_must_remember` is the reference).
+; The ownership heap does not track references between objects, so a barrier lowers to nothing: no look at
+; the tags, and no call into the runtime.
 declare void @julia.object_write_barrier({} addrspace(10)*, ...)
 
 define void @write_barrier_children({} addrspace(10)* %parent, {} addrspace(10)* %a, {} addrspace(10)* %b) {
@@ -104,13 +104,9 @@ top:
 ; CHECK-LABEL: @write_barrier_children
   %pgcstack = call {}*** @julia.get_pgcstack()
   call void ({} addrspace(10)*, ...) @julia.object_write_barrier({} addrspace(10)* %parent, {} addrspace(10)* %a, {} addrspace(10)* %b)
-; CHECK: may_trigger_wb:
-; CHECK-NEXT: %parent_threshold = and i64 %{{.*}}, 4
-; CHECK: %child_tags = and i64
-; CHECK-NEXT: %child_level = and i64 %child_tags, 9
-; CHECK-NEXT: %should_trigger_wb = icmp ule i64 %child_level, %parent_threshold
-; CHECK: trigger_wb:
-; CHECK-NEXT: call void @ijl_gc_queue_root(ptr addrspace(10) %parent)
+; CHECK-NEXT: top:
+; CHECK-NEXT: %pgcstack = call ptr @julia.get_pgcstack()
+; CHECK-NEXT: ret void
   ret void
 }
 

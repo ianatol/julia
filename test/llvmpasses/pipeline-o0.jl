@@ -18,7 +18,7 @@ end
 
 # CHECK-LABEL: @julia_buildarray
 # CHECK-NOT: write_barrier
-# CHECK: gc_queue_root
+# CHECK-NOT: gc_queue_root
 function buildarray()
     out = []
     for i in 1:100
