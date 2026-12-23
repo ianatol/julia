@@ -1,7 +1,8 @@
 # Borrow checker
 
-The borrow checker is a static analysis on top of the garbage collector. It frees nothing by itself and does not
-change how unannotated code is compiled or run. Its purpose is this guarantee:
+The borrow checker is a static analysis on top of the garbage collector. In checked code it also tells the collector
+which objects are dead, so that they are freed before the next collection. It does not change how unannotated code
+is compiled or run. Its purpose is this guarantee:
 
 > A fully borrow-annotated program with no borrow violations can be proven memory safe at compile time.
 
@@ -16,7 +17,8 @@ An execution is memory safe if it never does any of the following:
 1. **Dangling access**: use of a raw pointer after the object it points into was collected, or after the buffer was
    replaced. The collector may reclaim any object that is not reachable from a *live* variable, a `GC.@preserve`
    region that is still open, a global, or a suspended task. A raw pointer keeps nothing alive.
-2. **Use after free, double free, invalid free** of memory that is managed by hand (`Libc.malloc`, `Owned`).
+2. **Use after free, double free, invalid free**, both of memory that is managed by hand (`Libc.malloc`, `Owned`) and
+   of objects that the compiler frees early.
 3. **Out-of-bounds access.** A failing bounds check that throws is safe.
 4. **Data race**: two tasks access the same location without synchronization, and at least one access is a write.
 5. **Type confusion**: an access to memory as a type it does not hold, when either type contains references.
@@ -67,8 +69,38 @@ memory-safety error.* Only a program that the verified checker accepts is report
 The check uses inferred code *before* inlining, so whether a program is accepted does not depend on what the
 optimizer does, and unreachable and throwing paths are checked too.
 
+## Early frees
+
+In checked code, the compiler frees an object that it owns after the last use, instead of leaving it to the next
+collection. An early free is an optimization with these rules:
+
+* It must be proven. The object is uniquely owned at that point: no variable that is used later, no suspended caller,
+  task, global, or live object can reach it, and no raw pointer into it is used later. Whatever is not proven is left
+  to the collector, so a missing proof costs memory for a while, never safety.
+* Frees are inserted into optimized code, after inlining and `GC.@preserve` lowering decisions are known, and no later
+  pass may move an access past one. They are checked again by an independent validator, and appear in a certificate
+  that the verified checker accepts by the same rules. A program is only `proven` with its early frees included.
+* The collector must agree. The runtime may decline any free, for example of an object that is in a remembered set,
+  has a finalizer or a weak reference, is in an image, or while a sweep is running. A freed cell must never be
+  visible to marking or sweeping as a live or as a doubly free cell. Accounting (`gc_num`, heap size) stays right.
+* Buffers matter most: the `Memory` of an array, and buffers that growth has replaced.
+* A collector without support for it (MMTk) ignores early frees.
+
+## Escape analysis
+
+`EscapeAnalysis` already computes, on optimized code, where values escape, what they may alias, and how arguments
+escape through calls. The borrow checker uses it to
+
+* skip work: an allocation that it says escapes is not analyzed further as a candidate for an early free;
+* find candidates and add precision, for example for fields and for summaries of unannotated callees.
+
+Its results are hints, not evidence, since it is not verified. A free is inserted only if the validator accepts it
+without relying on a hint, and a hint never turns a violation into an accepted program. In the other direction, checked
+`@own` signatures can make escape analysis more precise, but only for checked callees. The two share one summary cache
+where possible. A disagreement in which escape analysis claims *less* escape than the checker derives is worth a report.
+
 ## Trusted base
 
-The guarantee assumes, and does not prove, that the translation from Julia code to the certificate is faithful;
+The guarantee assumes, and does not prove, that the translation from Julia code to the certificates is faithful;
 that inference, the optimizer, LLVM, the collector and the C runtime are correct; that the trusted signatures hold;
 and that the operating system and hardware behave. Each report repeats this, with the trusted methods it used.
