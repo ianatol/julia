@@ -765,9 +765,14 @@ Neither `convert` nor `cconvert` should take a Julia object and turn it into a `
 """
 function cconvert end
 
-cconvert(::Type{T}, x) where {T} = x isa T ? x : convert(T, x) # do the conversion eagerly in most cases
+# Choose what `ccall` should root for the converted value `y` of `x`. This is a separate internal
+# function, extended for `Ref` in refpointer.jl, so that it cannot be ambiguous with `cconvert`
+# methods defined by packages.
+_cconvert_root(::Type, y, x) = y
+
+cconvert(::Type{T}, x) where {T} = _cconvert_root(T, x isa T ? x : convert(T, x), x) # do the conversion eagerly in most cases
 cconvert(::Type{Union{}}, x...) = convert(Union{}, x...)
-cconvert(::Type{<:Ptr}, x) = x # but defer the conversion to Ptr to unsafe_convert
+cconvert(::Type{P}, x) where {P<:Ptr} = _cconvert_root(P, x, x) # but defer the conversion to Ptr to unsafe_convert
 unsafe_convert(::Type{T}, x::T) where {T} = x # unsafe_convert (like convert) defaults to assuming the convert occurred
 unsafe_convert(::Type{T}, x::T) where {T<:Ptr} = x  # to resolve ambiguity with the next method
 unsafe_convert(::Type{P}, x::Ptr) where {P<:Ptr} = convert(P, x)

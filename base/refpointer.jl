@@ -106,6 +106,51 @@ iterate(r::Ref) = (r[], nothing)
 iterate(r::Ref, s) = nothing
 IteratorSize(::Type{<:Ref}) = HasShape{0}()
 
+# Immutable root returned by `cconvert` when a `Ref` dereferences a non-inline object, so that
+# `ccall` roots the referenced object itself rather than the mutable `RefValue`/`RefArray`
+# container. If `isnull`, there was no object to reference, which converts to `C_NULL`. This is a
+# `Ref{T}` so that `unsafe_convert` methods that packages define for a `Ref` also accept it.
+struct _RefBoxedRoot{T} <: Ref{T}
+    x::Any
+    isnull::Bool
+    # `@nospecialize` so that an immutable `x` is not unboxed and copied when this is not inlined
+    _RefBoxedRoot{T}(@nospecialize(x), isnull::Bool) where {T} = new{T}(x, isnull)
+end
+
+isassigned(r::_RefBoxedRoot) = !r.isnull
+getindex(r::_RefBoxedRoot{T}) where {T} = r.isnull ? throw(UndefRefError()) : r.x::T
+
+@inline function unsafe_convert(P::Union{Type{Ptr{T}},Type{Ptr{Cvoid}}}, r::_RefBoxedRoot{T})::P where {T}
+    # `r.x` may be immutable, so we cannot use `pointer_from_objref` here.
+    return r.isnull ? C_NULL : ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), r.x)
+end
+# `Ptr{Any}` would point to the slot, but only the object in it was kept
+unsafe_convert(::Type{Ptr{Any}}, r::_RefBoxedRoot{Any}) =
+    throw(ArgumentError("cannot convert to `Ptr{Any}` a `Ref{Any}` that `cconvert` converted for another pointer type"))
+
+# If the element type is not a leaf type, the object may be immutable, so load the slot as `Any`
+# to get the exact object it holds instead of a copy. The object must not be held only as a raw
+# pointer at any point, since the slot may be overwritten concurrently.
+@inline function _cconvert_ref(b::RefValue{T}) where {T}
+    if allocatedinline(T)
+        return b
+    elseif isconcretetype(T) && ismutabletype(T)
+        return _RefBoxedRoot{T}(b.x, false)
+    else
+        isdefined(b, :x) || throw(UndefRefError())
+        x = GC.@preserve b atomic_pointerref(Ptr{Any}(pointer_from_objref(b)), :monotonic)
+        return _RefBoxedRoot{T}(x, false)
+    end
+end
+
+# The conversion of a `RefValue` supplied by the caller needs to be rooted, but one returned by
+# `convert` is assumed to be newly created, and thus not reachable from anywhere else.
+@inline _cconvert_root(::Type{Ref{T}}, b::RefValue{T}, ::RefValue{T}) where {T} = _cconvert_ref(b)
+@inline _cconvert_root(::Union{Type{Ptr{T}},Type{Ptr{Cvoid}}}, b::RefValue{T}, ::RefValue{T}) where {T} =
+    _cconvert_ref(b)
+# these point to the slot itself, not to the object in it
+_cconvert_root(::Union{Type{Ref{Any}},Type{Ptr{Any}}}, b::RefValue{Any}, ::RefValue{Any}) = b
+
 # create Ref objects for general object conversion
 unsafe_convert(::Type{Ref{T}}, x::Ref{T}) where {T} = unsafe_convert(Ptr{T}, x)
 unsafe_convert(::Type{Ref{T}}, x) where {T} = unsafe_convert(Ptr{T}, x)
@@ -139,6 +184,23 @@ end
 function unsafe_convert(::Type{Ptr{Any}}, b::RefArray{Any})::Ptr{Any}
     return pointer(b.x, b.i)
 end
+
+@inline function _cconvert_ref(b::RefArray{T}) where {T}
+    if allocatedinline(T)
+        return b
+    elseif isconcretetype(T) && ismutabletype(T)
+        return _RefBoxedRoot{T}(b.x[b.i], false)
+    else
+        isassigned(b.x, b.i) || return _RefBoxedRoot{T}(nothing, true)
+        x = GC.@preserve b atomic_pointerref(Ptr{Any}(pointer(b.x, b.i)), :monotonic)
+        return _RefBoxedRoot{T}(x, false)
+    end
+end
+
+# Unlike a `RefValue`, a newly created `RefArray` still aliases the caller's array.
+@inline _cconvert_root(::Type{Ref{T}}, b::RefArray{T}, x) where {T} = _cconvert_ref(b)
+@inline _cconvert_root(::Union{Type{Ptr{T}},Type{Ptr{Cvoid}}}, b::RefArray{T}, x) where {T} = _cconvert_ref(b)
+_cconvert_root(::Union{Type{Ref{Any}},Type{Ptr{Any}}}, b::RefArray{Any}, x) = b
 
 ###
 if is_primary_base_module

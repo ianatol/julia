@@ -1110,6 +1110,145 @@ let f = @cfunction(Base.last, String, (Tuple{Int,String},))
     @test ccall(f, Ref{String}, (Tuple{Int,String},), (1, "a string?")) === "a string?"
 end
 
+# issue #65903: `ccall` / `cconvert` must root the dereferenced object of non-inline `Ref` containers
+module Issue65903
+using Test
+abstract type AbstractBox{T} end
+mutable struct Box{T} <: AbstractBox{T}; x::Int; end
+abstract type AbstractImm{T} end
+struct BigImm{T} <: AbstractImm{T}; a::Int; b::Int; c::Int; end
+
+const holder_box = Ref{Box{Int}}()
+const holder_abs = Ref{AbstractBox{Int}}()
+const holder_imm = Ref{AbstractImm{Int}}()
+const holder_any = Ref{Any}()
+const vec_box = Vector{Box{Int}}(undef, 1)
+const vec_abs = Vector{AbstractBox{Int}}(undef, 1)
+const weak = Ref{WeakRef}()
+
+@noinline function init_box!(container, setter)
+    b = Box{Int}(42)
+    setter(container, b)
+    weak[] = WeakRef(b)
+    return pointer_from_objref(b)
+end
+@noinline function check_cconvert_root(T, container, setter)
+    orig_ptr = init_box!(container, setter)
+    c = Base.cconvert(T, container)
+    setter(container, Box{Int}(-1))
+    GC.gc(true)
+    alive = GC.@preserve c begin
+        ptr = Base.unsafe_convert(T, c)
+        weak[].value !== nothing && Ptr{Cvoid}(ptr) == orig_ptr
+    end
+    return alive
+end
+
+@test check_cconvert_root(Ref{Box{Int}}, holder_box, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ptr{Box{Int}}, holder_box, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ptr{Cvoid}, holder_box, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ref{AbstractBox{Int}}, holder_abs, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ptr{AbstractBox{Int}}, holder_abs, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ptr{Cvoid}, holder_any, (r, v) -> (r[] = v))
+@test check_cconvert_root(Ref{Box{Int}}, vec_box, (a, v) -> (a[1] = v))
+@test check_cconvert_root(Ref{Box{Int}}, Ref(vec_box, 1), (r, v) -> (r[] = v))
+@test check_cconvert_root(Ref{AbstractBox{Int}}, vec_abs, (a, v) -> (a[1] = v))
+@test check_cconvert_root(Ref{AbstractBox{Int}}, Ref(vec_abs, 1), (r, v) -> (r[] = v))
+@test check_cconvert_root(Ref{Box{Int}}, view(vec_box, 1:1), (a, v) -> (a[1] = v))
+@test check_cconvert_root(Ref{AbstractBox{Int}}, view(vec_abs, 1:1), (a, v) -> (a[1] = v))
+@test check_cconvert_root(Ptr{Cvoid}, Ref(Vector{Any}(undef, 1), 1), (r, v) -> (r[] = v))
+@test check_cconvert_root(Ref{Union{Box{Int}, Nothing}}, Ref{Union{Box{Int}, Nothing}}(), (r, v) -> (r[] = v))
+@test_throws UndefRefError Base.cconvert(Ref{Box{Int}}, Ref{Box{Int}}())
+@test_throws UndefRefError Base.cconvert(Ref{AbstractBox{Int}}, Ref{AbstractBox{Int}}())
+@test_throws UndefRefError Base.cconvert(Ptr{Cvoid}, Ref{Any}())
+# if the element type is not a concrete mutable type, an array slot without an object converts to
+# NULL, e.g. for an empty array passed with its length
+let null(T, x) = (c = Base.cconvert(T, x); GC.@preserve c Ptr{Cvoid}(Base.unsafe_convert(T, c)) === C_NULL)
+    @test null(Ref{AbstractBox{Int}}, AbstractBox{Int}[])
+    @test null(Ref{AbstractBox{Int}}, Vector{AbstractBox{Int}}(undef, 1))
+    @test null(Ref{AbstractBox{Int}}, Ref(AbstractBox{Int}[Box{Int}(1)], 2))
+    @test null(Ptr{Cvoid}, Ref(Vector{Any}(undef, 1), 1))
+end
+# the pointer is to the object in the slot, even if it is immutable
+let v = AbstractImm{Int}[BigImm{Int}(1, 2, 3)], c = Base.cconvert(Ref{AbstractImm{Int}}, v)
+    GC.@preserve v c begin
+        @test Ptr{Cvoid}(Base.unsafe_convert(Ref{AbstractImm{Int}}, c)) === unsafe_load(Ptr{Ptr{Cvoid}}(pointer(v)))
+    end
+end
+@test Base.infer_return_type(Base.cconvert, (Type{Ptr{Any}}, Base.RefValue{Any})) === Base.RefValue{Any}
+@test Base.cconvert(Ref{Any}, Ref{Any}()) isa Base.RefValue{Any}
+# a freshly converted `Ref` is not aliased, so it is returned unchanged
+@test Base.cconvert(Ref{Box{Int}}, Box{Int}(1))[].x === 1
+
+# rooting must not introduce ambiguities with `cconvert` methods defined by packages
+struct GenericTarget; r::Base.RefValue{Int}; end
+struct CustomRef <: Ref{Int}; r::Base.RefValue{Int}; end
+mutable struct CustomBox; x::Int; end
+Base.cconvert(::Type{<:Ref}, x::Union{GenericTarget, CustomRef}) = x.r
+Base.cconvert(::Type{Ref{CustomBox}}, x) = :custom_ref
+Base.cconvert(::Type{Ptr{CustomBox}}, x::Ref) = :custom_ptr
+@test Base.cconvert(Ref{Int}, GenericTarget(Ref(1)))[] === 1
+@test Base.cconvert(Ref{Int}, CustomRef(Ref(1)))[] === 1
+@test Base.cconvert(Ref{CustomBox}, Ref(CustomBox(1))) === :custom_ref
+@test Base.cconvert(Ref{CustomBox}, [CustomBox(1)]) === :custom_ref
+@test Base.cconvert(Ptr{CustomBox}, Ref(CustomBox(1))) === :custom_ptr
+
+# `unsafe_convert` methods that packages define for a `Ref` must still be called
+mutable struct Handle; p::Ptr{Cvoid}; end
+Base.unsafe_convert(::Type{Ref{Handle}}, r::Ref{Handle}) = Ptr{Handle}(r[].p)
+primitive type CustomPtr{T} Sys.WORD_SIZE end
+Base.cconvert(::Type{CustomPtr{T}}, x) where {T} = Base.cconvert(Ptr{T}, x)
+Base.unsafe_convert(::Type{CustomPtr{T}}, x::Ref) where {T} =
+    reinterpret(CustomPtr{T}, Base.unsafe_convert(Ptr{eltype(x)}, x))
+let convert_ptr(T, x) = (c = Base.cconvert(T, x); GC.@preserve c reinterpret(Ptr{Cvoid}, Base.unsafe_convert(T, c)))
+    h = Handle(Ptr{Cvoid}(16))
+    for x in (h, Ref(h), [h], Ref([h], 1))
+        @test convert_ptr(Ref{Handle}, x) === h.p
+    end
+    b = Box{Int}(1)
+    for T in (CustomPtr{Box{Int}}, CustomPtr{Cvoid}), x in (Ref(b), Ref([b], 1))
+        @test convert_ptr(T, x) === pointer_from_objref(b)
+    end
+    # this asks for a pointer to the slot, which must not be mistaken for one to the object
+    @test_throws ArgumentError convert_ptr(CustomPtr{Cvoid}, Ref{Any}(b))
+end
+
+# The callback takes a raw pointer, so that only the caller can be keeping the object alive.
+const overwrite = Ref{Any}()
+const expected_ptr = Ref{Ptr{Cvoid}}()
+function cb_alive(p::Ptr{Cvoid})
+    overwrite[]()
+    GC.gc(true)
+    return weak[].value !== nothing && p === expected_ptr[]
+end
+@noinline function check_ccall_root(::Type{T}, container, setter) where {T}
+    cptr = @cfunction(cb_alive, Bool, (Ptr{Cvoid},))
+    expected_ptr[] = init_box!(container, setter)
+    overwrite[] = () -> setter(container, Box{Int}(-1))
+    return ccall(cptr, Bool, (Ref{T},), container)
+end
+@test check_ccall_root(Box{Int}, holder_box, (r, v) -> (r[] = v))
+@test check_ccall_root(AbstractBox{Int}, holder_abs, (r, v) -> (r[] = v))
+@test check_ccall_root(Box{Int}, vec_box, (a, v) -> (a[1] = v))
+@test check_ccall_root(AbstractBox{Int}, vec_abs, (a, v) -> (a[1] = v))
+
+# The fields come from a `Ref`, since an object made of constants is never collected.
+const imm_field = Ref(42)
+@noinline function init_imm!()
+    holder_imm[] = BigImm{Int}(imm_field[], imm_field[], imm_field[])
+    weak[] = WeakRef(holder_imm[]) # the element type is abstract, so this is the object itself
+    expected_ptr[] = unsafe_load(Ptr{Ptr{Cvoid}}(pointer_from_objref(holder_imm)))
+    return nothing
+end
+@noinline function check_ccall_root_imm()
+    cptr = @cfunction(cb_alive, Bool, (Ptr{Cvoid},))
+    init_imm!()
+    overwrite[] = () -> (holder_imm[] = BigImm{Int}(-1, -1, -1))
+    return @ccall $cptr(holder_imm::Ref{AbstractImm{Int}})::Bool
+end
+@test check_ccall_root_imm()
+end
+
 # issue 17219
 function ccall_reassigned_ptr(ptr::Ptr{Cvoid})
     ptr = Libdl.dlsym(Libdl.dlopen(libccalltest), "test_echo_p")
