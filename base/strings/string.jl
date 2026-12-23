@@ -588,7 +588,7 @@ function length(s::StringView)
 end
 
 # effects needed because @inbounds
-@assume_effects :consistent :effect_free @inline function length(s::String, i::Int, j::Int)
+@assume_effects :consistent :effect_free :noub_if_noinbounds @inline function length(s::String, i::Int, j::Int)
     _length(s, i, j)
 end
 

@@ -1317,6 +1317,7 @@ end
                    (cmp, (Symbol, Symbol)),
                    (String, (Symbol,)),
                    (length, (String,)),
+                   (length, (SubString{String},)),
                    (hash, (String,UInt)),
                    (hash, (Char,UInt)),
                    (startswith, (String, String)),
@@ -1337,6 +1338,7 @@ end
                    (^, (Char, Int)),
                    (codeunit, (String, Int)),
                    (iterate, (String, Int)),
+                   (length, (String, Int, Int)),
                    ]
         e = Base.infer_effects(f, Ts)
         @test Core.Compiler.is_foldable(e) context=(f, Ts)
