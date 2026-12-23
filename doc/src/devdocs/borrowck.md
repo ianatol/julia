@@ -1,8 +1,8 @@
 # Borrow checker
 
 The borrow checker is a static analysis on top of the garbage collector. In checked code it also
-runs finalizers at the point where it proves that their object is dead, instead of at some later collection. It does
-not change how unannotated code is compiled or run, and needs no change to the runtime. Its purpose is this guarantee:
+hints to the collector where an object is dead, so that it can be cleared before the next collection. It does not
+change how unannotated code is compiled or run. Its purpose is this guarantee:
 
 > A fully borrow-annotated program with no borrow violations can be proven memory safe at compile time.
 
@@ -18,7 +18,7 @@ An execution is memory safe if it never does any of the following:
    replaced. The collector may reclaim any object that is not reachable from a *live* variable, a `GC.@preserve`
    region that is still open, a global, or a suspended task. A raw pointer keeps nothing alive.
 2. **Use after free, double free, invalid free**, of memory that is managed by hand (`Libc.malloc`, `Owned`),
-   including when a finalizer that the compiler inserted frees it.
+   and of a finalizer's resource or an array buffer that was cleared because of a hint.
 3. **Out-of-bounds access.** A failing bounds check that throws is safe.
 4. **Data race**: two tasks access the same location without synchronization, and at least one access is a write.
 5. **Type confusion**: an access to memory as a type it does not hold, when either type contains references.
@@ -69,26 +69,39 @@ memory-safety error.* Only a program that the verified checker accepts is report
 The check uses inferred code *before* inlining, so whether a program is accepted does not depend on what the
 optimizer does, and unreachable and throwing paths are checked too.
 
-## Early finalization
+## Hints to the collector
 
-In checked code, the compiler statically inserts the finalizer of an object that it owns after the last use of the
-object. This generalizes what `try_resolve_finalizer!` (`Compiler/src/ssair/passes.jl`) does for objects that do not
-leave a method.
+Where the borrow checker proves that an object is dead, the compiler inserts a hint that it is ready to be cleared.
+The collector stays in charge of all memory. A hint is a statically inserted call, in one of two forms:
 
-* **What is inserted** is an ordinary call: the finalizer itself, replacing its registration, if both are visible in
+* **Array buffers.** A `Memory` whose data is too large for the pools (about 2 kB) has it in a separate `malloc`ed
+  block, which the collector tracks per thread and frees when a sweep finds the `Memory` unmarked. The hint is the
+  built-in finalizer of such a buffer: one small runtime function that lets the collector release the block at once
+  and stop counting it. It applies to the buffer of a dead `Array`, to a bare `Memory`, and to the buffer that growth
+  has replaced. The collector may ignore it. It does so for anything other than a block that it allocated itself:
+  small buffers stored in the pools, empty buffers, buffers owned by a `String`, and memory from `unsafe_wrap`. The
+  `Memory` header, like every small object, is left to the next collection.
+* **Objects with a finalizer.** The hint is the finalizer itself, replacing its registration, if both are visible in
   the method after inlining; otherwise `finalize(x)`, which runs and removes the finalizers that a callee registered.
-  There is no other way of freeing. The memory of the object itself stays with the collector, and so does everything
-  without a finalizer, such as an `Array`.
+  This generalizes what `try_resolve_finalizer!` (`Compiler/src/ssair/passes.jl`) does for objects that do not leave a
+  method.
+
+Nothing is inserted for other objects. The public `finalize(array)` keeps its meaning, since anyone may call it on an
+array that is still in use. MMTk ignores the hint for buffers.
+
+These rules apply to both forms:
+
 * **It must be proven.** The object is uniquely owned there: no variable that is used later, no caller, task, global
-  or live object can reach it, and no pointer derived from it, or from the resource that its finalizer releases, is used
-  later. Whatever is not proven is left to the collector: that delays a finalizer, but is never unsafe.
-* **Each finalizer runs once**, on every path. On exceptional paths, or where paths disagree, it may be left to the
+  or live object can reach it, and no pointer derived from it, or from the buffer or resource that is released, is used
+  later. For a buffer this includes every other array, view or reference that shares it. The collector acts on a hint
+  without checking it, so a wrong one is a use after free. Whatever is not proven gets no hint, which is never unsafe.
+* **Each finalizer runs once, and each buffer is released once**, on every path. On exceptional paths, or where paths disagree, it may be left to the
   collector.
 * **Observable behaviour.** A finalizer now runs in the task that owned the object, possibly while it holds locks. The
   existing conditions for inlining finalizers (`is_finalizer_inlineable`) must hold, or the finalizer must be checked or
   trusted code that is known not to block or yield. Its own body is part of the program that is checked.
 * Insertions are rechecked by an independent validator and appear in the certificate that the verified checker accepts.
-  A program is only `proven` with its inserted finalizers included.
+  A program is only `proven` with its hints included.
 
 ## Escape analysis
 
@@ -100,8 +113,8 @@ works with it rather than beside it:
   finalizers registered by a callee, and aliases through phi nodes;
 * the two share summaries of callees where possible.
 
-Escape analysis is not verified, so its results are hints. A finalizer is inserted only if the validator accepts it
-without relying on a hint, and a hint never turns a violation into an accepted program. A disagreement in which escape
+Escape analysis is not verified, so its results only guide the search. A hint to the collector is inserted only if the validator accepts it
+without relying on them, and they never turn a violation into an accepted program. A disagreement in which escape
 analysis claims *less* escape than the checker derives is worth a report.
 
 ## Trusted base
