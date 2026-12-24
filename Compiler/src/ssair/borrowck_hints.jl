@@ -589,7 +589,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
     # The certificate: block => position => region => variables
     inserts = Base.Dict{Tuple{Int,Int,Int},Vector{Int}}()
     placed = Tuple{Tuple{Int,Int,Int},BckHint}[]
-    function put!(key::Tuple{Int,Int,Int}, v::Int, certified::Bool, after::Int, before::Int, bb::Int, kind::UInt8, path::Vector{Int}=Int[])
+    function put!(key::Tuple{Int,Int,Int}, v::Int, certified::Bool, after::Int, before::Int, bb::Int, kind::UInt8, path::Vector{Int})
         if certified
             l = get!(Vector{Int}, inserts, key)
             contains_is(l, v) || push!(l, v)
@@ -625,7 +625,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
             push!(done, c)
             r = bck_region(fn, v)
             ok = certify && fn.pgroup[r] == 0 && !(r in bad) && !islive(L, r)
-            isempty(c.paths) && put!((i, j, r), v, ok, after, before, bb, HINT_BUFFER)
+            isempty(c.paths) && put!((i, j, r), v, ok, after, before, bb, HINT_BUFFER, Int[])
             for p in c.paths
                 put!((i, j, r), v, ok, after, before, bb, HINT_FIELD, p)
             end
@@ -733,7 +733,8 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
                 union!(old, e.live)
                 for op in e.ops, a in op.args; a > 0 && push!(old, a); end
             end
-            deaths = BckCandidate[c for c in cands if pop != 0 && c.var in old && dead(reach[i], b.usable, b.live, c.var) && defined(fn.ssa[c.var], pop, 0)]
+            popat = pop
+            deaths = BckCandidate[c for c in cands if popat != 0 && c.var in old && dead(reach[i], b.usable, b.live, c.var) && defined(fn.ssa[c.var], popat, 0)]
             isempty(deaths) || putbuffers!(i, 0, deaths, reach[i], b.live, old, pop, 0, 0, false)
         end
         U = copy(b.usable)
@@ -776,9 +777,11 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
                     d && !isdead[q] && push!(deaths, c)
                     isdead[q] = d
                 end
-                late = BckCandidate[c for c in deaths if op.idx < pop && c.var in old]
-                isempty(late) || putbuffers!(i, j, late, R, after[j], near, pop, 0, 0, false)
-                filter!(c -> !(op.idx < pop && c.var in old), deaths)
+                if op.idx < pop
+                    late = BckCandidate[c for c in deaths if c.var in old]
+                    isempty(late) || putbuffers!(i, j, late, R, after[j], near, pop, 0, 0, false)
+                    filter!(c -> !(c.var in old), deaths)
+                end
                 isempty(deaths) || putbuffers!(i, j, deaths, R, after[j], near, op.idx, 0, 0, true)
                 near = copy(after[j])
             end
@@ -833,9 +836,9 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
             buffers ? error(why) : Core.println(why)
         end
         empty!(fn.violations)
-        fins = Int[h.id for h in fn.hints if h.fin]
+        finids = Int[h.id for h in fn.hints if h.fin]
         for b in fn.blocks
-            filter!(op -> !(op.kind === OP_RELEASE && op.a != 0 && (buffers || !contains_is(fins, op.a))), b.ops)
+            filter!(op -> !(op.kind === OP_RELEASE && op.a != 0 && (buffers || !contains_is(finids, op.a))), b.ops)
         end
         buffers && filter!(h -> !h.fin, fn.hints)
         bck_flow!(fn)

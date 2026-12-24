@@ -1742,8 +1742,7 @@ function bck_arguments!(st::BckExtract, idx::Int, fn::BckFn, args::Vector{Any})
     k = n
     for i = 1:n
         fn.parts[i] === nothing && continue
-        bck_pair_parts!(vs, st, fn, k, fn.parts[i]::BckParts, bck_parts(st, args[i])::BckParts)
-        bck_each_part(_ -> (k += 1), fn.parts[i]::BckParts)
+        k = bck_pair_parts!(vs, st, fn, k, fn.parts[i]::BckParts, bck_parts(st, args[i])::BckParts)
     end
     if fn.isva && !(fn.mi === nothing)
         rest = Int[]
@@ -1793,21 +1792,22 @@ function bck_arguments!(st::BckExtract, idx::Int, fn::BckFn, args::Vector{Any})
     return vs
 end
 
-# The parameters `k+1`, `k+2`, ... are the parts in `p`, and `x` has the variables for them
+# The parameters `k+1`, `k+2`, ... are the parts in `p`, and `x` has the variables for them. Returns the last one.
 function bck_pair_parts!(vs::Vector{Int}, st::BckExtract, fn::BckFn, k::Int, p::BckParts, x::BckParts)
     for i = 1:length(p.fields)
         a, b = p.fields[i], x.fields[i]
         if isa(a, BckParts)
             if !isa(b, BckParts)
                 # the caller has one variable for all of them
-                bck_each_part(a) do q
+                qs = Int[]
+                bck_each_part(q -> push!(qs, q), a)
+                for q in qs
                     k += 1
-                    vs[k] = bck_part_of!(st, b::Int, fn.shared[q])
+                    vs[k] = bck_part_of!(st, b, fn.shared[q])
                 end
                 continue
             end
-            bck_pair_parts!(vs, st, fn, k, a, b)
-            bck_each_part(_ -> (k += 1), a)
+            k = bck_pair_parts!(vs, st, fn, k, a, b)
         elseif a != 0
             k += 1
             if isa(b, BckParts)
@@ -1821,7 +1821,7 @@ function bck_pair_parts!(vs::Vector{Int}, st::BckExtract, fn::BckFn, k::Int, p::
             end
         end
     end
-    return
+    return k
 end
 function bck_part_of!(st::BckExtract, v::Int, shared::Bool)
     v > 0 || return 0
