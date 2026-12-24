@@ -1433,6 +1433,11 @@ JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m JL_UNUSED) JL_NOTSAF
     return 0;
 }
 
+JL_DLLEXPORT int jl_gc_free_inline_memory(jl_genericmemory_t *m JL_UNUSED) JL_NOTSAFEPOINT
+{
+    return 0;
+}
+
 void jl_gc_notify_image_load(const char* img_data, size_t len)
 {
     mmtk_set_vm_space((void*)img_data, len);

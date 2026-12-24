@@ -311,6 +311,14 @@ typedef struct _jl_tls_states_t {
     // nonzero while jl_task_get_next takes, waits on or holds sleep_lock
     _Atomic(int8_t) sleep_parked;
 #endif
+    // Memory that this thread gave back before a collection (see `jl_gc_release_memory`). Only
+    // this thread changes these, and the collector while it is stopped. They come last because
+    // the offsets of the other fields are baked into compiled code.
+    struct {
+        _Atomic(int64_t) freed;     // bytes
+        _Atomic(uint64_t) freecall; // number of blocks
+        int8_t has_cells;           // whether `jl_gc_free_inline_memory` put cells on a free list
+    } gc_early;
 } jl_tls_states_t;
 
 #define JL_RNG_SIZE 5 // xoshiro 4 + splitmix 1

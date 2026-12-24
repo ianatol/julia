@@ -43,6 +43,7 @@ end
 # Signatures #
 ##############
 
+_borrowck_guard() = compilerbarrier(:type, true)::Bool # inference knows this function, see `Compiler.BCK_GUARD`
 @noinline _borrowck_unchecked() = throw(BorrowCheckError(:unchecked, "the method was not checked", "?", "?", 0))
 
 """
@@ -151,8 +152,7 @@ function _borrowck_definition(mod::Module, source::LineNumberNode, @nospecialize
     if checked
         # Inference must not conclude that the method cannot throw, or callers would lose their handlers.
         # The compiler replaces the body after inference if it is rejected.
-        push!(block.args, :($(GlobalRef(Core, :compilerbarrier))(:type, true)::$(GlobalRef(Core, :Bool)) ||
-                            $(GlobalRef(Base, :_borrowck_unchecked))()))
+        push!(block.args, :($(GlobalRef(Base, :_borrowck_guard))() || $(GlobalRef(Base, :_borrowck_unchecked))()))
     else
         # A call without effects would be removed before the checker sees it, and with it what the signature says
         push!(block.args, Expr(:call, GlobalRef(Core, :donotdelete)))
@@ -338,22 +338,55 @@ end
 
 # The compiler inserts calls of these where it has proven that an object is dead. `id` is the number of the hint in the
 # certificate. The extra operand of the foreign call is a root of a constant, which has no effect; it keeps the number.
-@eval function _release_hint(id::Int, m::Memory)
+# `_release_hint` is for arrays that were allocated by the method or a callee, and `_release_large_hint` for those in fields.
+# Memory of at most 2000 bytes is in one cell of a pool with its header. That is freed for more than 500 bytes, below which it does not pay off.
+for f in (:_release_hint, :_release_large_hint)
+    release(size) = quote
+        if slt_int(2000, $size)
+            $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id))
+        elseif $(f === :_release_hint) && slt_int(500, $size)
+            $(Expr(:foreigncall, QuoteNode(:jl_gc_free_inline_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id))
+        end
+    end
+    @eval function $f(id::Int, m::Memory)
+        @inline
+        size = Core.sizeof(m)
+        $(release(:size))
+        return nothing
+    end
+    @eval function $f(id::Int, a::Array)
+        @inline
+        m = getfield(getfield(a, :ref), :mem)
+        size = Core.sizeof(m)
+        $(release(:size))
+        return nothing
+    end
+    # Look at the size of the array, and load its buffer only if that is large. Otherwise LLVM keeps the header of a small array that
+    # it could have removed. Only builtin functions can be used here, since no other call is inlined.
+    for (N, len) in ((1, :(getfield(getfield(a, :size), 1))), (2, :(mul_int(getfield(getfield(a, :size), 1), getfield(getfield(a, :size), 2)))))
+        @eval function $f(id::Int, a::Array{T,$N}) where {T}
+            @inline
+            size = mul_int($len, elsize(typeof(a)))
+            if slt_int(500, size)
+                m = getfield(getfield(a, :ref), :mem)
+                $(release(:size))
+            end
+            return nothing
+        end
+    end
+end
+# After a call that may have given the array `a` another buffer than `m`. That `a` is an operand tells the check of the
+# optimized code which kind of hint this is.
+@eval function _growth_hint(id::Int, m::Memory, a::Array)
     @inline
-    if slt_int(2000, Core.sizeof(m)) # smaller ones are not in a block of their own
-        $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id))
+    # In this order LLVM can remove both for the path on which the array did not grow, if that is inlined.
+    if m !== getfield(getfield(a, :ref), :mem) && slt_int(2000, Core.sizeof(m))
+        $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id, :a))
     end
     return nothing
 end
-@eval function _release_hint(id::Int, a::Array)
-    @inline
-    m = getfield(getfield(a, :ref), :mem)
-    if slt_int(2000, Core.sizeof(m))
-        $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id))
-    end
-    return nothing
-end
-@noinline _finalize_hint(id::Int, @nospecialize(x)) = (finalize(x); nothing)
+# Unlike `finalize`, this takes constant time. A finalizer that it does not find runs after the object was collected.
+@noinline _finalize_hint(id::Int, @nospecialize(x)) = (ccall(:jl_gc_finalize_recent, Cint, (Any,), x); nothing)
 
 ##############################
 # The table of trusted code  #
@@ -405,6 +438,13 @@ _model_sum(g::Generator) = _model_sum(g.f, g.iter)
 _model_mapreduce(f, op::Union{typeof(+),typeof(*),typeof(min),typeof(max)}, xs) = _model_sum(f, xs)
 _model_next(c::Channel) = isopen(c) ? (take!(c), nothing) : nothing
 _model_next(c::Channel, state) = _model_next(c)
+# `f` runs while nothing refers to an entry of `d`
+function _model_get!(f, d, k)
+    haskey(d, k) && return d[k]
+    x = f()
+    d[k] = x
+    return x
+end
 function _model_test(f, xs)
     n = 0
     for x in _model_items(xs)
@@ -440,7 +480,8 @@ function _model_sorted(f, xs)
 end
 _model_sorted(kw::NamedTuple, ::typeof(sort), xs) = _model_sorted(kw.by, xs)
 
-const _BNum = Union{Bool,Int8,Int16,Int32,Int64,Int128,UInt8,UInt16,UInt32,UInt64,UInt128,Float16,Float32,Float64}
+const _BNum = Union{Bool,Int8,Int16,Int32,Int64,Int128,UInt8,UInt16,UInt32,UInt64,UInt128,Float16,Float32,Float64,
+                    ComplexF32,ComplexF64}
 const _BInt = Union{Int8,Int16,Int32,Int64,Int128,UInt8,UInt16,UInt32,UInt64,UInt128}
 const _BStr = Union{String,SubString{String}}
 const _BKey = Union{_BNum,Char,Symbol,_BStr}
@@ -534,6 +575,7 @@ function _borrowck_table!()
     t(reshape, Tuple{Array,Tuple{Vararg{Int}}}, (b,), 1, "checks the length; the result shares the buffer")
     t(vec, Tuple{Array}, (b,), 1, "the result shares the buffer")
     t(view, Tuple{_BArr,Vararg{Union{Int,Colon,_BRange}}}, (b,), 1, "checks the ranges; the result refers to the array")
+    t(Broadcast.dotview, Tuple{_BArr,Vararg{Union{Int,Colon,_BRange}}}, (b,), 1, "checks the ranges; the result refers to the array")
     t(parent, Tuple{_BView}, (b,), 1, "the array that the view refers to")
     t(reverse!, Tuple{Vector}, (m,), 1, "swaps elements")
     t(reverse, Tuple{Vector}, (b,), -1, "copies the elements to a new array")
@@ -568,6 +610,10 @@ function _borrowck_table!()
     t(-, Tuple{Array{<:_BNum,N},Array{<:_BNum,N}} where N, (b, b), :fresh, "subtracts to a new array, after a check of the sizes")
     t(*, Tuple{_BNum,Array{<:_BNum}}, (b, b), :fresh, "multiplies to a new array")
     t(*, Tuple{Array{<:_BNum},_BNum}, (b, b), :fresh, "multiplies to a new array")
+    t(/, Tuple{Array{<:_BNum},_BNum}, (b, b), :fresh, "divides to a new array")
+    t(-, Tuple{Array{<:_BNum}}, (b,), :fresh, "negates to a new array")
+    t(zero, Tuple{Array{<:_BNum}}, (b,), :fresh, "allocates an array of zeros")
+    t(permutedims, Tuple{Matrix{<:_BNum}}, (b,), :fresh, "copies the elements to a new array")
 
     # dictionaries and sets: hashing and comparison of the keys is from Base
     D = Dict{<:_BKey}
@@ -581,6 +627,7 @@ function _borrowck_table!()
     t(getindex, Tuple{D,_BKey}, (b, b), 1, "looks up a key, throws if there is none")
     t(get, Tuple{Dict{<:_BKey,V},_BKey,Any} where V, (b, b, 1), 1, "looks up a key")
     t(get!, Tuple{Dict{K,V},K,V} where {K<:_BKey,V}, (m, b, 1), 1, "looks up a key, or stores a value")
+    t(get!, Tuple{Any,Dict{K},K} where {K<:_BKey}, (), 1, "", model = _model_get!)
     t(setindex!, Tuple{Dict{K,V},V,K} where {K<:_BKey,V}, (m, 1, b), 1, "stores a value")
     t(setindex!, Tuple{Dict{K,<:_BNum},_BNum,K} where {K<:_BKey}, (m, b, b), 1, "converts a number and stores it")
     t(delete!, Tuple{Dict{K},K} where {K<:_BKey}, (m, b), 1, "removes a key")
@@ -716,14 +763,16 @@ function _borrowck_table!()
         t(Core.kwcall, Tuple{K,typeof(sort),Vector}, (), :fresh, "", model = _model_sorted)
     end
 
+    Compiler.BCK_GUARD[] = _borrowck_guard
     S = Compiler.BCK_SPECIAL
     for (f, s) in Any[getproperty => :getproperty, setproperty! => :setproperty, rethrow => :rethrow,
-                      _borrowck_unchecked => :unchecked, pointer => :pointer, unsafe_convert => :pointer,
+                      _borrowck_unchecked => :unchecked, _borrowck_guard => :guard, pointer => :pointer, unsafe_convert => :pointer,
                       pointer_from_objref => :pointer, checked_pointer => :pointer, unsafe_load => :unsafe_load,
                       unsafe_store! => :unsafe_store, finalizer => :finalizer, Task => :Task, fetch => :fetch, wait => :fetch,
                       put! => :send, take! => :recv, _locked_put => :send, _locked_take => :recv, Locked => :newlocked,
                       drop! => :drop, _model_number => :number, _model_key => :key,
-                      convert => :cast, reinterpret => :cast]
+                      convert => :cast, reinterpret => :cast, Broadcast.broadcasted => :broadcasted,
+                      Broadcast.materialize => :materialize, Broadcast.materialize! => :materialize!]
         S[f] = s
     end
     for T in (Channel, ReentrantLock, Threads.Event, Locked)

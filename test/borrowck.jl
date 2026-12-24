@@ -3,7 +3,7 @@
 # Tests of the borrow checker: Compiler/src/ssair/borrowck.jl and base/borrowck.jl. The rules are in
 # doc/src/devdocs/borrowck.md. Whole programs with an expected verdict are in the directory `borrowck`.
 
-using Test
+using Test, Random
 using Base: Locked, Owned, checked_pointer, with_lock, ProgramReport
 
 const BC = Base.Compiler
@@ -812,7 +812,7 @@ end
 # The number of hints of each kind in compiled code
 function compiled_hints(@nospecialize(f), @nospecialize(tt=()))
     ir = only(Base.code_ircode(f, tt))[1]
-    return (count(s -> BC.bck_is_release(s), ir.stmts.stmt), count(s -> BC.bck_is_finhint(s), ir.stmts.stmt))
+    return (count(s -> BC.bck_is_release(s) && !BC.bck_is_cell_free(s), ir.stmts.stmt), count(s -> BC.bck_is_finhint(s), ir.stmts.stmt))
 end
 @noinline clearcell(c::Cell) = (c.x = 0; nothing)
 closecell(c::Cell) = (c.x = 0; Threads.atomic_add!(CLOSED, 1); nothing)
@@ -823,6 +823,74 @@ closecell(c::Cell) = (c.x = 0; Threads.atomic_add!(CLOSED, 1); nothing)
     return c
 end
 @own c=:borrow readcell(c::Cell) = (@noinline; c.x)
+
+mutable struct WithCell; const cell::Cell; n::Int; end
+mutable struct HasCell; cell::Cell; n::Int; end
+@noinline @borrowck wrapcell(n::Int) = WithCell(newcell(n), n)
+@noinline @borrowck wrapwrap(n::Int) = (n, wrapcell(n))
+@noinline @borrowck hidecell(n::Int) = (h = HasCell(Cell(0), n); h.cell = newcell(n); h)
+
+mutable struct VecFin; const v::Vector{Int}; n::Int; end
+const SUMS = Int[]
+@own trusted=:for_a_test sumfin(x::VecFin) = (@noinline; push!(SUMS, sum(x.v)); nothing)
+@own x=:mut laterfin(x::VecFin) = (@noinline; x.n = 0; nothing)
+@own ret=:fresh vecfin(n::Int) = (@noinline; x = VecFin(fill(1, n), 1); finalizer(sumfin, x); x)
+@own v=:mut ret=:v vecfin(v::Vector{Int}) = (@noinline; x = VecFin(v, 1); finalizer(sumfin, x); x)
+
+accepted_quietly(@nospecialize(f), @nospecialize(tt)) = isempty(check_program(f, tt; verifier="").violations)
+struct Leafy; l::Union{Nothing,Leafy}; r::Union{Nothing,Leafy}; end
+@noinline @borrowck step_(v::Vector{Float64}) = (w = similar(v); for i in eachindex(v); w[i] = v[i] + 1; end; w)
+@borrowck leafy(d::Int) = d == 0 ? Leafy(nothing, nothing) : Leafy(leafy(d - 1), leafy(d - 1))
+@borrowck leaves(t::Leafy) = 1 + (t.l === nothing ? 0 : leaves(t.l)) + (t.r === nothing ? 0 : leaves(t.r))
+@noinline @borrowck pair_(n::Int) = (ones(n), fill(2.0, n))
+@noinline @borrowck twice_(n::Int) = (v = ones(n); (v, v))
+@noinline @own ret=:v with_(v::Vector{Float64}) = (v, v)
+@noinline @borrowck holder_(n::Int) = Holder(zeros(Int, n))
+@noinline @borrowck step_(v::Vector{Int}) = (w = similar(v); for i in eachindex(v); w[i] = v[i] + 1; end; w)
+struct Leaf <: Shape; r::Float64; end
+@borrowck leaf_(c::Circle) = Leaf(1.0)
+@borrowck twice_const(n::Int) = 2n
+@noinline @borrowck rejected_(n::Int) = (v = [n]; w = move(v); length(v) + length(w))
+@borrowck function small_(n::Int, k::Int)
+    s = 0.0
+    for i in 1:k
+        v = zeros(n)
+        v[1] = i
+        w = v .+ 1.0
+        s += w[1]
+    end
+    return s
+end
+@testset "arrays of 500 to 2000 bytes" begin
+    @test accepted_quietly(small_, (Int, Int))
+    for n in (1, 62, 63, 100, 249, 250, 251)
+        @test small_(n, 10000) == sum(2.0:10001.0)
+        a = @allocated small_(n, 10000)
+        g = Base.gc_num().pause
+        small_(n, 10000)
+        500 < 8n <= 2000 && get(ENV, "JULIA_GC_POISON_RELEASED", "0") == "0" && @test Base.gc_num().pause == g
+    end
+end
+
+@testset "effects of annotated methods" begin
+    # accepted methods are as good as those without annotation: evaluated at compile time, or returned as a constant
+    for (f, tt) in ((leaf_, (Circle,)), (twice_const, (Int,)))
+        f === leaf_ ? f(Circle(1.0)) : f(1)
+        e = Base.infer_effects(f, tt)
+        @test BC.is_foldable(e) && BC.is_nothrow(e)
+    end
+    @test only(Base.return_types(() -> Val(twice_const(3)))) === Val{6}
+    @test !any(s -> Base.isexpr(s, :invoke), only(Base.code_ircode(leaf_, (Circle,)))[1].stmts.stmt)
+    s = Ref{Any}(Circle(1.0))
+    dispatched(s) = (leaf_(s[]); nothing)
+    dispatched(s)
+    @test (@allocated dispatched(s)) == 0
+    # a rejected one still throws, and its callers keep their handlers, also if the result is not used
+    caught() = try rejected_(3); 0 catch e; e isa BorrowCheckError ? 1 : 2 end
+    @test caught() == 1
+    @test !BC.is_nothrow(Base.infer_effects(rejected_, (Int,)))
+    @test_throws BorrowCheckError (() -> (rejected_(3); nothing))()
+end
 
 @testset "hints" begin
     old_debug = BC.BCK_DEBUG[]
@@ -854,7 +922,7 @@ end
         # for the inner vectors, but not for a buffer of references
         @borrowck f7() = (v = [[1], [2]]; length(v))
         ir = only(Base.code_ircode(f7, ()))[1]
-        cleared = [BC.widenconst(BC.argextype(s.args[6], ir)) for s in ir.stmts.stmt if BC.bck_is_release(s)]
+        cleared = [BC.widenconst(BC.argextype(s.args[6], ir)) for s in ir.stmts.stmt if BC.bck_is_release(s) && !BC.bck_is_cell_free(s)]
         @test cleared == [Memory{Int}, Memory{Int}]
         # a hint in a method that is inlined elsewhere could get out of sight
         f8(n) = f1(n) + 1
@@ -910,6 +978,261 @@ end
         # `drop!`
         @borrowck f10(n::Int) = (v = zeros(n); x = v[1]; drop!(v); x)
         @test f10(1000) == 0.0
+    end
+    # How many buffers are freed early, without any collection. The arrays here are larger than what the pools serve.
+    function freed(f, args...)
+        f(args...)
+        GC.enable(false)
+        try
+            before = Base.gc_num()
+            f(args...)
+            return Base.GC_Diff(Base.gc_num(), before).freecall
+        finally
+            GC.enable(true)
+        end
+    end
+    @testset "values that are replaced" begin
+        # each old value dies when the variable gets a new one
+        @borrowck function f1(n::Int, k::Int)
+            v = zeros(n)
+            for _ in 1:k
+                v = step_(v)
+            end
+            return sum(v)
+        end
+        @test f1(1000, 10) == 10000
+        @test freed(f1, 1000, 10) == 11
+        # but the first one belongs to the caller
+        @borrowck function f2(v::Vector{Float64}, k::Int)
+            for _ in 1:k
+                v = step_(v)
+            end
+            return sum(v)
+        end
+        given = zeros(1000)
+        @test f2(given, 10) == 10000
+        @test all(iszero, given)
+        @test freed(f2, given, 1) == 0
+        # two that change places
+        @borrowck function f3(n::Int, k::Int)
+            a = zeros(n)
+            b = ones(n)
+            for _ in 1:k
+                a, b = b, step_(a)
+            end
+            return sum(a) + 2 * sum(b)
+        end
+        @test f3(1000, 1) == 1000 + 2000
+        @test f3(1000, 3) == f3(500, 3) * 2
+        @test freed(f3, 1000, 10) >= 11
+        # the old value is still in use somewhere else
+        @borrowck function f4(n::Int, k::Int)
+            all_ = Vector{Float64}[]
+            v = zeros(n)
+            for _ in 1:k
+                push!(all_, v)
+                v = step_(v)
+            end
+            s = 0.0
+            for w in all_
+                s += w[n]
+            end
+            return s
+        end
+        @test f4(1000, 10) == 45
+        @test freed(f4, 1000, 10) <= 1
+        # the way out of a loop, and an operand that a branch keeps
+        @borrowck function f5(n::Int, k::Int)
+            r = zeros(n)
+            b = zeros(n)
+            while k > 0
+                isodd(k) && (r = step_(b))
+                b = step_(b)
+                k >>= 1
+            end
+            return r[1]
+        end
+        @test f5(1000, 5) == 3
+        @test f5(1000, 6) == 3
+        @test freed(f5, 1000, 5) >= 5
+        # temporary values of nested calls
+        @borrowck f6(n::Int) = sum(step_(step_(step_(zeros(n)))))
+        @test f6(1000) == 3000
+        @test freed(f6, 1000) == 4
+    end
+    @testset "parts of new values" begin
+        @borrowck f1(n::Int) = (p = pair_(n); sum(p[1]) + sum(p[2]))
+        @test f1(1000) == 3000
+        @test freed(f1, 1000) == 2
+        @borrowck f2(n::Int) = begin a, b = pair_(n); s = sum(a); b[1] = s; b[1] end
+        @test f2(1000) == 1000
+        @test freed(f2, 1000) == 2
+        # one of them is returned: nothing says that the other one is not the same array
+        @borrowck f3(n::Int) = begin a, b = pair_(n); a end
+        @test f3(1000) == ones(1000)
+        @test freed(f3, 1000) == 0
+        # what is in the field when the object dies
+        @borrowck f4(n::Int) = (h = holder_(n); h.v = step_(h.v); length(h.v))
+        @test f4(1000) == 1000
+        @test freed(f4, 1000) >= 1
+        # the object outlives the function, or its field does
+        @borrowck f5(n::Int) = (h = holder_(n); h.v)
+        @test f5(1000) == zeros(Int, 1000)
+        @test freed(f5, 1000) == 0
+        # both fields refer to the same array: the second hint finds nothing
+        @borrowck f6(n::Int) = (p = twice_(n); sum(p[1]) + sum(p[2]))
+        @test f6(1000) == 2000
+        @test freed(f6, 1000) == 1
+        # an array that the caller has too
+        @borrowck f7(v::Vector{Float64}) = (p = with_(v); sum(p[1]) + sum(p[2]))
+        given = ones(1000)
+        @test f7(given) == 2000
+        @test given == ones(1000)
+    end
+    @testset "growth" begin
+        @borrowck f1(n::Int) = (v = Int[]; for i in 1:n; push!(v, i); end; v)
+        @test f1(10000) == 1:10000
+        @test freed(f1, 10000) >= 4
+        # of an array of the caller, in another method
+        @own v=:mut fill_(v::Vector{Int}, n::Int) = (for i in 1:n; push!(v, i); end; nothing)
+        @borrowck f2(n::Int) = (v = Int[]; fill_(v, n); fill_(v, n); sum(v))
+        @test f2(10000) == 2 * sum(1:10000)
+        @test freed(f2, 10000) >= 2
+        @test compiled_hints(fill_, (Vector{Int}, Int)) == (0, 0)
+        # another array uses the same buffer
+        @borrowck function f3(n::Int)
+            v = fill(7, n)
+            m = reshape(v, :, 1)
+            push!(v, 8)
+            return m[1, 1] + m[n, 1] + v[end]
+        end
+        ir = only(Base.code_ircode(f3, (Int,)))[1]
+        @test !any(BC.bck_is_growth, ir.stmts.stmt)
+        @test (try f3(1000) catch e; e end) isa Union{Int,BorrowCheckError}
+        # `append!`, `resize!` and the header of the array
+        @borrowck function f4(n::Int)
+            v = collect(1:n)
+            append!(v, v)
+            resize!(v, 4n)
+            v[4n] = 5
+            h = Holder(v)
+            push!(h.v, 6)
+            return v[1] + v[2n] + v[4n] + length(h.v)
+        end
+        @test_throws BorrowCheckError f4(1000) # `v` is passed twice
+        @borrowck function f5(n::Int)
+            v = collect(1:n)
+            append!(v, copy(v))
+            resize!(v, 4n)
+            v[4n] = 5
+            h = Holder(v)
+            push!(h.v, 6)
+            return v[1] + v[2n] + v[4n] + length(h.v)
+        end
+        @test f5(1000) == 1 + 1000 + 5 + 4001
+        @test freed(f5, 1000) >= 3
+    end
+    @testset "broadcasting" begin
+        @borrowck function f1(n::Int)
+            x = ones(n)
+            y = x .+ 2 .* x
+            z = y .- 1
+            z .= z .* z
+            return sum(z)
+        end
+        @test accepted(f1, (Int,))
+        @test f1(1000) == 4000
+        @test freed(f1, 1000) == 3
+        # user functions are checked, and may not touch the operands
+        @borrowck halve(x::Float64) = x / 2
+        @borrowck f2(n::Int) = sum(halve.(ones(n)))
+        @test accepted(f2, (Int,))
+        @test f2(1000) == 500
+        @test freed(f2, 1000) == 2
+        @borrowck f3(v::Vector{Float64}) = (g = x -> (push!(v, x); x); sum(g.(v)))
+        @test !accepted_quietly(f3, (Vector{Float64},))
+        # an operand that overlaps with the destination
+        @borrowck f4(n::Int) = (v = collect(1:n); view(v, 2:n) .= view(v, 1:n-1); v[n])
+        @test f4(1000) == 999
+        # elements that are not numbers
+        @borrowck f5(v::Vector{Vector{Int}}) = length.(v)
+        @test !accepted_quietly(f5, (Vector{Vector{Int}},))
+        @borrowck f6(x::Vector{Float64}, y::Vector{Float64}) = x .+ y
+        @test accepted(f6, (Vector{Float64}, Vector{Float64}))
+        @test_throws DimensionMismatch f6(ones(1000), ones(999))
+    end
+    @testset "exceptions" begin
+        # an exception that was caught may still refer to an array, also after its handler threw another one
+        @borrowck function f1(n::Int)
+            v = collect(1:n)
+            s = 0
+            try
+                s = v[n+1]
+            catch
+                s = v[2]
+                s == 2 && rethrow()
+            end
+            return s
+        end
+        a = try f1(1000) catch e; e.a end
+        @test a == 1:1000
+        @noinline @borrowck may(s::Int) = (s == 2 && throw(ArgumentError("x")); s)
+        @borrowck function f2(n::Int)
+            v = collect(1:n)
+            s = 0
+            try
+                s = v[n+1]
+            catch
+                s = v[2]
+                s = may(s)
+            end
+            return s
+        end
+        a = try f2(1000) catch; first(current_exceptions()).exception.a end
+        @test a == 1:1000
+        # when the handler ends, the exception is gone
+        @borrowck function f4(n::Int)
+            v = collect(1:n)
+            return try
+                v[n+1]
+            catch
+                0
+            end
+        end
+        @test f4(1000) == 0
+        @test freed(f4, 1000) == 1
+        # a handler gets the value from before or after an assignment
+        @borrowck function f3(n::Int, k::Int)
+            v = zeros(n)
+            try
+                for i in 1:n
+                    v = step_(v)
+                    i == k && v[n+1] == 1.0 && return 1.0
+                end
+            catch
+                return sum(v)
+            end
+            return 0.0
+        end
+        @test f3(1000, 1) == 1000
+        @test f3(1000, 4) == 4000
+    end
+    @testset "literals of a type that allows references" begin
+        # `Leafy(nothing, nothing)` is a literal after constant folding
+        @borrowck f3(d::Int) = leaves(leafy(d))
+        @test accepted(f3, (Int,))
+        @test f3(4) == 31
+    end
+    @testset "`get!` with a function" begin
+        @borrowck function f1(ws::Vector{String})
+            d = Dict{String,Vector{Int}}()
+            for i in 1:length(ws)
+                push!(get!(() -> Int[], d, ws[i]), i)
+            end
+            return length(d)
+        end
+        @test accepted(f1, (Vector{String},))
+        @test f1(["a", "b", "a"]) == 2
     end
     @testset "finalizers" begin
         @borrowck f1(n::Int) = (c = newcell(n); readcell(c))
@@ -975,10 +1298,92 @@ end
         @test CLOSED[] == before
         finalize(cell)
         @test CLOSED[] == before + 1
+        # the finalizer belongs to an object in the result of a callee: the hint has to name that object
+        @borrowck f10(n::Int) = (w = wrapcell(n); w.n + readcell(w.cell))
+        @borrowck f11(n::Int) = (w = wrapwrap(n); w[2].n + readcell(w[2].cell))
+        for f in (f10, f11), k in 1:3
+            before = CLOSED[]
+            @test f(20) == 40
+            @test CLOSED[] == before + 1
+        end
+        # not known where it is: then there is no hint for it, but that of the other one stays
+        @borrowck f12(n::Int) = (w = hidecell(n); c = newcell(n); w.n + readcell(c))
+        before = CLOSED[]
+        @test f12(20) == 40
+        @test CLOSED[] == before + 1
+        # a hint takes constant time, however many finalizers there are
+        others = [finalizer(clearcell, Cell(i)) for i in 1:10^5]
+        f10(1)
+        old = newcell(1)
+        more = [finalizer(clearcell, Cell(i)) for i in 1:200]
+        recent(x) = @ccall jl_gc_finalize_recent(x::Any)::Cint
+        before = CLOSED[]
+        @test recent(old) == 0 && CLOSED[] == before # too far away
+        @test recent(more[1]) == 0 && more[1].x == 1
+        @test recent(more[end-10]) == 1 && more[end-10].x == 0
+        @test recent(more[end-10]) == 0
+        @test all(c -> c.x != 0, others) && count(c -> c.x == 0, more) == 1 # nothing else was finalized
+        finalize(old)
+        @test CLOSED[] == before + 1
+        @test minimum(@elapsed(recent(old)) for _ in 1:100) < 1e-5 # scanning all of them takes 100 μs
+        # it is not run where the collector would not run it, and the program does not notice it
+        before = CLOSED[]
+        GC.enable_finalizers(false)
+        try
+            @test f1(41) == 41
+            @test CLOSED[] == before
+        finally
+            GC.enable_finalizers(true)
+        end
+        GC.gc()
+        @test CLOSED[] > before
+        before = CLOSED[]
+        @test @lock(ReentrantLock(), f1(41)) == 41
+        @test CLOSED[] == before
+        randomly(c::Cell) = (rand(); Libc.errno(5); closecell(c))
+        let c = finalizer(randomly, Cell(1)), rng = copy(Random.default_rng())
+            Libc.errno(0)
+            ran = recent(c)
+            e = Libc.errno()
+            @test ran == 1 && e == 0 && rng == copy(Random.default_rng())
+        end
         # memory that is not managed by the collector
         @borrowck f8(n::Int) = (o = Owned{Int}(n); o[1] = 3; o[1] + length(o))
         @test compiled_hints(f8, (Int,))[2] >= 1
         @test f8(5) == 8
+    end
+    @testset "what a finalizer may use is not freed" begin
+        # It may run long after the hint. A trusted one may use arrays.
+        @borrowck f1(n::Int) = (s = 0; for i in 1:4; x = vecfin(n); s += x.n + sum(x.v); end; s)
+        @borrowck f2(n::Int) = (s = 0; for i in 1:4; x = VecFin(fill(1, n), 1); finalizer(sumfin, x); s += x.n + sum(x.v); end; s)
+        @borrowck f3(n::Int) = (s = 0; for i in 1:4; x, _ = (vecfin(n), i); s += x.n + sum(x.v); end; s)
+        @borrowck f4(n::Int) = (s = 0; for i in 1:4; v = fill(1, n); x = VecFin(v, 1); finalizer(sumfin, x); s += x.n + sum(v); end; s)
+        @borrowck f5(n::Int) = (s = 0; for i in 1:4; v = fill(1, n); x = vecfin(v); s += x.n + sum(v); end; s)
+        # one that was checked may have another method when it runs
+        @borrowck f6(n::Int) = (s = 0; for i in 1:4; x = VecFin(fill(1, n), 1); finalizer(laterfin, x); s += x.n + sum(x.v); end; s)
+        for f in (f1, f2, f3, f4, f5, f6), n in (1000, 100)
+            empty!(SUMS)
+            @test compiled_hints(f, (Int,))[1] == 0
+            GC.enable_finalizers(false)
+            try
+                @test f(n) == 4n + 4
+                f === f6 && @eval @own trusted=:for_a_test laterfin(x::VecFin) = sumfin(x)
+                foreach(i -> fill(3, n), 1:20) # uses the memory again, if it was freed
+            finally
+                GC.enable_finalizers(true)
+            end
+            f(n)
+            GC.gc()
+            @test length(SUMS) == 8 && all(==(n), SUMS)
+        end
+        # one that cannot reach an array does not matter
+        @borrowck f7(n::Int) = (c = newcell(n); v = fill(1, n); x = (c, v); s = sum(x[2]); s + readcell(x[1]))
+        @noinline @borrowck withcell(n::Int) = (newcell(n), fill(1, n))
+        @borrowck f8(n::Int) = (x = withcell(n); s = sum(x[2]); s + readcell(x[1]))
+        for f in (f7, f8)
+            @test compiled_hints(f, (Int,))[1] >= 1
+            @test f(1000) == 2000
+        end
     end
     @testset "validator" begin
         # it must reject hints that are not justified
@@ -1014,6 +1419,59 @@ end
         # the other branch of a phi
         f9(n) = (a = Memory{Int}(undef, n); b = Memory{Int}(undef, n + 1); c = n > 3 ? a : b; ccall(:jl_gc_release_memory, Cint, (Any,), c); a[1])
         @test ok(f9, (Int,), identity)[1] != 0
+        # another one in each iteration, or the one from the iteration before
+        f10(n) = (s = 0; for i in 1:n; m = Memory{Int}(undef, n); m[1] = i; s += m[1]; ccall(:jl_gc_release_memory, Cint, (Any,), m); end; s)
+        @test ok(f10, (Int,), identity)[1] == 0
+        f11(n) = (s = 0; m = Memory{Int}(undef, n); m[1] = 1; for i in 1:n; k = Memory{Int}(undef, n); k[1] = i; ccall(:jl_gc_release_memory, Cint, (Any,), k); s += m[1]; m = k; end; s)
+        @test ok(f11, (Int,), identity)[1] != 0
+        f12(n) = (s = 0; m = Memory{Int}(undef, n); m[1] = 1; for i in 1:n; k = Memory{Int}(undef, n); k[1] = i; s += m[1]; ccall(:jl_gc_release_memory, Cint, (Any,), m); m = k; end; s)
+        @test ok(f12, (Int,), identity)[1] == 0
+        # a function that throws may get it on another way, but not afterwards
+        f13(n) = (m = Memory{Int}(undef, n); n > 5 || throw(BoundsError(m, 1)); m[1] = 1; s = m[1]; ccall(:jl_gc_release_memory, Cint, (Any,), m); s)
+        @test ok(f13, (Int,), identity)[1] == 0
+        f14(n) = (m = Memory{Int}(undef, n); ccall(:jl_gc_release_memory, Cint, (Any,), m); n > 5 || throw(BoundsError(m, 1)); n)
+        @test ok(f14, (Int,), identity)[1] != 0
+        # a handler
+        f15(n) = (m = Memory{Int}(undef, n); s = 0; try; s = parse(Int, string(n)); ccall(:jl_gc_release_memory, Cint, (Any,), m); s += parse(Int, string(n)); catch; s = m[1]; end; s)
+        @test ok(f15, (Int,), identity)[1] != 0
+        f16(n) = (m = Memory{Int}(undef, n); s = 0; try; Base.throw_boundserror(m, n); catch; ccall(:jl_gc_release_memory, Cint, (Any,), m); s = parse(Int, string(n)); end; s)
+        @test ok(f16, (Int,), identity)[1] != 0
+        f17(n) = (m = Memory{Int}(undef, n); s = 0; try; Base.throw_boundserror(m, n); catch; s = 1; end; ccall(:jl_gc_release_memory, Cint, (Any,), m); s)
+        @test ok(f17, (Int,), identity)[1] == 0
+        # the buffer from before a call, although the array still has it
+        f18(v::Vector{Int}) = ccall(:jl_gc_release_memory, Cint, (Any,), v.ref.mem)
+        @test ok(f18, (Vector{Int},), identity)[1] != 0
+        f19(n) = (v = Vector{Int}(undef, n); r = v.ref; m = r.mem; push!(v, 1); Base._growth_hint(1, m, v); unsafe_load(pointer(m)))
+        @test ok(f19, (Int,), identity)[1] != 0
+        f20(n) = (v = Vector{Int}(undef, n); m = v.ref.mem; push!(v, 1); Base._growth_hint(1, m, v); v[1])
+        @test ok(f20, (Int,), identity)[1] == 0
+        # the header of a small array is freed too, so nothing may look at that either
+        okc(f, tt) = BC.bck_validate_hints(only(Base.code_ircode(f, tt))[1], nothing, true)[1] == 0
+        c1(n) = (m = Memory{Int}(undef, n); m[1] = 1; s = m[1]; ccall(:jl_gc_free_inline_memory, Cint, (Any,), m); s)
+        @test okc(c1, (Int,))
+        c2(n) = (m = Memory{Int}(undef, n); ccall(:jl_gc_free_inline_memory, Cint, (Any,), m); length(m))
+        @test !okc(c2, (Int,))
+        c3(n) = (m = Memory{Int}(undef, n); k = length(m); ccall(:jl_gc_free_inline_memory, Cint, (Any,), m); k + 1)
+        @test !okc(c3, (Int,)) # LLVM may load it where it is used
+        c4(n, b) = (m = Memory{Int}(undef, n); ccall(:jl_gc_free_inline_memory, Cint, (Any,), m); b && ccall(:jl_gc_free_inline_memory, Cint, (Any,), m); n)
+        @test !okc(c4, (Int, Bool))
+        c5(n, @nospecialize(x)) = (m = Memory{Int}(undef, n); ccall(:jl_gc_free_inline_memory, Cint, (Any,), m); m === x)
+        @test !okc(c5, (Int, Any))
+        c6(n) = (m = Memory{Int}(undef, n); s = 0; for i in 1:n; s += m[i]; i == 5 && ccall(:jl_gc_free_inline_memory, Cint, (Any,), m); end; s)
+        @test !okc(c6, (Int,))
+        c7(n) = (s = 0; for i in 1:n; m = Memory{Int}(undef, 100); m[1] = i; s += m[1]; ccall(:jl_gc_free_inline_memory, Cint, (Any,), m); end; s)
+        @test okc(c7, (Int,))
+        c8(h::Holder, n) = (m = Memory{Int}(undef, n); h.v = Base.wrap(Array, m, (n,)); ccall(:jl_gc_free_inline_memory, Cint, (Any,), m); nothing)
+        @test !okc(c8, (Holder, Int))
+        c9(m::Memory{Int}) = ccall(:jl_gc_free_inline_memory, Cint, (Any,), m)
+        @test !okc(c9, (Memory{Int},))
+        # another array has the old buffer
+        f21(n) = (v = Vector{Int}(undef, n); w = reshape(v, 1, n); m = v.ref.mem; push!(v, 1); Base._growth_hint(1, m, v); w[1])
+        @test ok(f21, (Int,), identity)[1] != 0
+        f22(n) = (v = Vector{Int}(undef, n); w = permutedims(v); m = v.ref.mem; ccall(:jl_gc_release_memory, Cint, (Any,), m); w[1])
+        @test ok(f22, (Int,), identity)[1] != 0
+        f23(n) = (v = zeros(n, 2); w = repeat(v); ccall(:jl_gc_release_memory, Cint, (Any,), v.ref.mem); w[1])
+        @test ok(f23, (Int,), identity)[1] != 0
     end
     BC.BCK_DEBUG[] = old_debug
 end

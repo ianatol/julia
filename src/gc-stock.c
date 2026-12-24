@@ -587,7 +587,8 @@ static void sweep_weak_refs(void) JL_NOTSAFEPOINT
 // collector that takes each per-thread counter with an exchange, so every update is an atomic add.
 STATIC_INLINE void jl_batch_accum_heap_size(jl_thread_gc_num_common_t *num, uint64_t sz) JL_NOTSAFEPOINT
 {
-    uint64_t alloc_acc = jl_atomic_fetch_add_relaxed(&num->alloc_acc, sz) + sz;
+    // negative if this thread released more than it allocated since then, see `jl_gc_release_memory`
+    int64_t alloc_acc = jl_atomic_fetch_add_relaxed(&num->alloc_acc, sz) + sz;
     if (alloc_acc >= 16*1024)
         jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size,
             jl_atomic_exchange_relaxed(&num->alloc_acc, 0));
@@ -841,8 +842,11 @@ static void combine_thread_gc_counts(jl_gc_num_t *dest) JL_NOTSAFEPOINT
     gc_all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
     for (int i = 0; i < gc_n_threads; i++) {
         jl_ptls_t ptls = gc_all_tls_states[i];
-        if (ptls != NULL)
+        if (ptls != NULL) {
             combine_gc_num(dest, &ptls->gc_tls_common.gc_num);
+            dest->freed += jl_atomic_load_relaxed(&ptls->gc_early.freed);
+            dest->freecall += jl_atomic_load_relaxed(&ptls->gc_early.freecall);
+        }
     }
     combine_gc_num(dest, &foreign_gc_num);
 }
@@ -871,8 +875,12 @@ static void consume_thread_gc_counts(void) JL_NOTSAFEPOINT
     gc_all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
     for (int i = 0; i < gc_n_threads; i++) {
         jl_ptls_t ptls = gc_all_tls_states[i];
-        if (ptls != NULL)
+        if (ptls != NULL) {
             consume_gc_num(&ptls->gc_tls_common.gc_num);
+            // the heap size has been lowered already
+            gc_num.freed += jl_atomic_exchange_relaxed(&ptls->gc_early.freed, 0);
+            gc_num.freecall += jl_atomic_exchange_relaxed(&ptls->gc_early.freecall, 0);
+        }
     }
     consume_gc_num(&foreign_gc_num);
 }
@@ -885,6 +893,18 @@ void jl_gc_reset_alloc_count(void)
     live_bytes += alloc_increment;
     gc_num.allocd = 0;
     gc_num.deferred_alloc = 0;
+}
+
+// Does `gc_managed_malloc` allocate `nbytes` for a `GenericMemory` as whole pages, and maybe start the data later in the
+// first page? `jl_gc_release_memory` relies on this too, so both use this function.
+STATIC_INLINE int gc_managed_malloc_paged(size_t nbytes) JL_NOTSAFEPOINT
+{
+#ifdef MADV_HUGEPAGE
+    return LLT_ALIGN(nbytes, JL_CACHE_BYTE_ALIGNMENT) >= (1u << 18);
+#else
+    (void)nbytes;
+    return 0;
+#endif
 }
 
 static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
@@ -919,8 +939,10 @@ static void sweep_malloced_memory_ptls(jl_ptls_t ptls2, size_t *freed, size_t *n
         }
         else {
             int flags = (uintptr_t)lst[n] & GC_MALLOCD_FLAGS;
-            *freed += jl_gc_free_memory(m, flags);
-            (*nfreed)++;
+            if (m->ptr != NULL) { // null after `jl_gc_release_memory`
+                *freed += jl_gc_free_memory(m, flags);
+                (*nfreed)++;
+            }
             l--;
             lst[n] = lst[l];
         }
@@ -940,6 +962,7 @@ static void gc_account_freed_malloced_memory(size_t freed, size_t nfreed) JL_NOT
 // Set by `JULIA_GC_POISON_RELEASED`: `jl_gc_release_memory` fills the block with 0xdb and leaks
 // it instead of freeing it, and reports when the same `Memory` is released again.
 static int gc_poison_released = 0;
+#define GC_RELEASE_BATCH (1024 * 1024)
 
 JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
 {
@@ -958,24 +981,31 @@ JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
     // A cancellation must not abandon this function halfway.
     if (jl_atomic_load_relaxed(&ct->reset_ctx) != NULL)
         return 0;
-    assert(jl_atomic_load_relaxed(&ct->ptls->gc_state) == JL_GC_STATE_UNSAFE);
+    jl_ptls_t ptls = ct->ptls;
+    assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE);
+    size_t nbytes = jl_genericmemory_nbytes(m);
+    // Rounding down to a page does nothing if the data starts there.
+    int flags = GC_MALLOCD_ALIGNED | (gc_managed_malloc_paged(nbytes) ? GC_MALLOCD_OFFSET : 0);
     // Only this thread, or a collector while this thread is stopped, changes the list.
-    // A new entry is one of the last. After a collection it can be anywhere, so search longer
-    // for larger buffers, where that is still cheap compared to filling the buffer.
-    small_arraylist_t *list = &ct->ptls->gc_tls_common.heap.mallocarrays;
-    size_t limit = 64 + jl_genericmemory_nbytes(m) / 16;
-    size_t end = list->len > limit ? list->len - limit : 0;
-    size_t i = list->len;
-    uintptr_t entry;
-    do {
-        if (i == end)
-            return 0; // allocated by another thread, or too far away
-        entry = (uintptr_t)list->items[--i];
-    } while ((entry & ~(uintptr_t)GC_MALLOCD_FLAGS) != (uintptr_t)m);
-    int flags = entry & GC_MALLOCD_FLAGS;
-    if (!(flags & GC_MALLOCD_ALIGNED))
-        return 0; // passed to `unsafe_wrap`
-    list->items[i] = list->items[--list->len];
+    small_arraylist_t *list = &ptls->gc_tls_common.heap.mallocarrays;
+    uintptr_t last = list->len > 0 ? (uintptr_t)list->items[list->len - 1] : 0;
+    if ((last & ~(uintptr_t)GC_MALLOCD_FLAGS) == (uintptr_t)m) {
+        if (!(last & GC_MALLOCD_ALIGNED))
+            return 0; // passed to `unsafe_wrap`
+        assert(!(last & GC_MALLOCD_OFFSET) || (flags & GC_MALLOCD_OFFSET));
+        flags = last & GC_MALLOCD_FLAGS;
+        list->len--;
+    }
+    else {
+        // The entry is somewhere else in the list, or in that of another thread. It stays there until
+        // the sweep, which ignores it because `m->ptr` is null.
+#if defined(MIMALLOC_ENABLED)
+        if (!mi_is_in_heap_region(m->ptr))
+            return 0; // passed to `unsafe_wrap`
+#else
+        return 0; // cannot tell whether it was passed to `unsafe_wrap`
+#endif
+    }
 
     int last_errno = errno;
 #ifdef _OS_WINDOWS_
@@ -984,7 +1014,7 @@ JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
     size_t freed;
     if (__unlikely(gc_poison_released)) {
         freed = 0;
-        memset(m->ptr, 0xdb, jl_genericmemory_nbytes(m));
+        memset(m->ptr, 0xdb, nbytes);
     }
     else {
         freed = jl_gc_free_memory(m, flags);
@@ -997,18 +1027,119 @@ JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
     m->ptr = NULL;
     jl_genericmemory_data_owner_field(m) = NULL;
 
-    jl_atomic_fetch_add_relaxed((_Atomic(uint64_t) *)&gc_num.freecall, 1);
-    // Lower the heap size at once, which delays the next collection. But the heuristics rely on
-    // it not being lower than after the last collection: account for the rest in the next one.
-    uint64_t heap_size = jl_atomic_load_relaxed(&gc_heap_stats.heap_size);
-    while (heap_size >= old_heap_size + freed) {
-        if (jl_atomic_cmpswap_relaxed(&gc_heap_stats.heap_size, &heap_size, heap_size - freed)) {
-            jl_atomic_fetch_add_relaxed((_Atomic(int64_t) *)&gc_num.freed, freed);
-            return 1;
+    // Undo the accounting of the allocation, without touching anything that threads share. A deficit is
+    // passed on only when it is large; until then the heap looks larger than it is by that much.
+    jl_atomic_store_relaxed(&ptls->gc_early.freed, jl_atomic_load_relaxed(&ptls->gc_early.freed) + freed);
+    jl_atomic_store_relaxed(&ptls->gc_early.freecall, jl_atomic_load_relaxed(&ptls->gc_early.freecall) + 1);
+    _Atomic(uint64_t) *alloc_acc = &ptls->gc_tls_common.gc_num.alloc_acc;
+    int64_t acc = (int64_t)jl_atomic_load_relaxed(alloc_acc) - (int64_t)freed;
+    if (acc <= -(int64_t)GC_RELEASE_BATCH) {
+        jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size, acc);
+        acc = 0;
+    }
+    jl_atomic_store_relaxed(alloc_acc, acc);
+    return 1;
+}
+
+// Header of a cell that was freed early, at the start of a collection: `nothing`, which has no references
+#define GC_FREED_CELL_HEADER ((uintptr_t)jl_nothing_tag << 4)
+
+// Put the pool cell of a young `Memory` of plain data, with its data in it, on the free list of this thread, whichever
+// thread allocated it. Stale roots, and references from dead objects, may still exist: see `gc_retire_freed_cells`.
+JL_DLLEXPORT int jl_gc_free_inline_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
+{
+#ifdef MEMDEBUG
+    return 0; // all objects are big
+#endif
+    if (__unlikely(gc_poison_released) && jl_astaggedvalue(m)->header == GC_FREED_CELL_HEADER) {
+        jl_safe_printf("ERROR: cell of Memory %p released twice\n", (void*)m);
+        jl_fprint_backtracet(ios_safe_stderr, jl_current_task);
+        return 0;
+    }
+    if (jl_genericmemory_how(m) != JL_GENERICMEMORY_INLINED || m->length == 0)
+        return 0;
+    const jl_datatype_layout_t *layout = ((jl_datatype_t*)jl_typetagof(m))->layout;
+    if (layout->flags.arrayelem_isboxed || layout->first_ptr >= 0)
+        return 0;
+    jl_taggedvalue_t *o = jl_astaggedvalue(m);
+    if (o->header & 0xf)
+        return 0; // survived a collection, or is permanent
+    jl_task_t *ct = jl_current_task;
+    if (jl_atomic_load_relaxed(&ct->reset_ctx) != NULL)
+        return 0;
+    jl_ptls_t ptls = ct->ptls;
+    assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE);
+    // big objects are not in a page of the pools
+    jl_gc_pagemeta_t *pg = page_metadata(o);
+    if (pg == NULL)
+        return 0;
+    jl_gc_pool_t *p = &ptls->gc_tls.heap.norm_pools[pg->pool_n];
+    assert(p->osize == pg->osize);
+    if (__unlikely(gc_poison_released)) {
+        // The cell is not used again. As a `nothing`, it cannot be released twice either.
+        memset(m, 0xdb, p->osize - sizeof(jl_taggedvalue_t));
+        o->header = GC_FREED_CELL_HEADER;
+        return 1;
+    }
+    o->next = p->freelist;
+    p->freelist = o;
+    ptls->gc_early.has_cells = 1;
+    jl_atomic_store_relaxed(&ptls->gc_early.freed, jl_atomic_load_relaxed(&ptls->gc_early.freed) + p->osize);
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.pool_live_bytes) - p->osize);
+    return 1;
+}
+
+// Before marking: turn all cells on free lists into garbage objects without references. Marking can reach a freed
+// cell through a stale root, and must find a valid type there; a cell that was used again since is a valid object anyway.
+// After this, the heap looks as if nothing had been freed early, so the sweep needs no changes.
+static void gc_retire_freed_cells(void) JL_NOTSAFEPOINT
+{
+    int any = 0;
+    for (int t_i = 0; t_i < gc_n_threads; t_i++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[t_i];
+        if (ptls2 != NULL) {
+            any |= ptls2->gc_early.has_cells;
+            ptls2->gc_early.has_cells = 0;
         }
     }
-    jl_batch_accum_free_size(&ct->ptls->gc_tls_common.gc_num, freed);
-    return 1;
+    if (!any)
+        return;
+    // the lists of all threads, since a page can be in use by one and have a cell on the list of another
+    for (int t_i = 0; t_i < gc_n_threads; t_i++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[t_i];
+        if (ptls2 == NULL)
+            continue;
+        for (int i = 0; i < JL_GC_N_POOLS; i++) {
+            jl_gc_pool_t *p = &ptls2->gc_tls.heap.norm_pools[i];
+            jl_taggedvalue_t *v = p->freelist;
+            size_t n = 0;
+            while (v != NULL) {
+                jl_taggedvalue_t *next = v->next;
+                v->header = GC_FREED_CELL_HEADER;
+                jl_gc_pagemeta_t *pg = jl_assume(page_metadata_unsafe(v));
+                pg->nfree = 0;
+                pg->has_young = 1;
+                n++;
+                v = next;
+            }
+            p->freelist = NULL;
+            gc_num.freed -= (int64_t)n * p->osize; // garbage again, which the sweep will count as freed
+        }
+    }
+    // Pages that a thread allocates from by bumping a pointer are not full, for `jl_gc_internal_obj_base_ptr`
+    for (int t_i = 0; t_i < gc_n_threads; t_i++) {
+        jl_ptls_t ptls2 = gc_all_tls_states[t_i];
+        if (ptls2 == NULL)
+            continue;
+        for (int i = 0; i < JL_GC_N_POOLS; i++) {
+            jl_gc_pool_t *p = &ptls2->gc_tls.heap.norm_pools[i];
+            char *last_p = (char*)p->newpages;
+            if (last_p != NULL)
+                jl_assume(page_metadata_unsafe(last_p - 1))->nfree =
+                    (GC_PAGE_SZ - (last_p - gc_page_data(last_p - 1))) / p->osize;
+        }
+    }
 }
 
 // pool allocation
@@ -1120,7 +1251,8 @@ static NOINLINE jl_taggedvalue_t *gc_adopt_page(jl_gc_pool_t *p) JL_NOTSAFEPOINT
 }
 
 // Size includes the tag and the tag is not cleared!!
-STATIC_INLINE jl_value_t *jl_gc_small_alloc_inner(jl_ptls_t ptls, int offset,
+// Whether the compiler inlines this into `jl_gc_small_alloc` by itself depends on the rest of the file, and it is worth 10 %.
+FORCE_INLINE jl_value_t *jl_gc_small_alloc_inner(jl_ptls_t ptls, int offset,
                                           int osize) JL_CANSAFEPOINT
 {
     // Use the pool offset instead of the pool address as the argument
@@ -2162,6 +2294,8 @@ STATIC_INLINE void gc_assert_parent_validity(jl_value_t *parent, jl_value_t *chi
         // Skip, since these wouldn't hit the object assert anyway
         return;
     }
+    if (child_vt == jl_buff_tag)
+        return; // see `gc_mark_outrefs`
     if (__unlikely(!jl_is_datatype((jl_datatype_t *)child_vt) || ((jl_datatype_t *)child_vt)->smalltag)) {
         ios_t *const s = ios_safe_stderr;
         jl_safe_fprintf(s, "GC error (probable corruption)\n");
@@ -2925,8 +3059,16 @@ FORCE_INLINE void gc_mark_outrefs(jl_ptls_t ptls, jl_gc_markqueue_t *mq, void *_
         assert(vtag != (uintptr_t)jl_symbol_type && vtag != jl_symbol_tag << 4);
         if (vtag >= jl_max_tags << 4) {
             jl_datatype_t *vt = (jl_datatype_t *)vtag;
-            if (__unlikely(!jl_is_datatype(vt) || vt->smalltag))
+            if (__unlikely(!jl_is_datatype(vt) || vt->smalltag)) {
+                if ((uintptr_t)vt == jl_buff_tag) {
+                    // Stale root of a cell that was freed early, and is a buffer now. If its owner is alive, then
+                    // `gc_setmark_buf` finds it marked and does nothing, so the page has to be kept from here.
+                    if (update_meta)
+                        gc_setmark_pool(ptls, o, bits);
+                    return;
+                }
                 gc_dump_queue_and_abort(ptls, vt);
+            }
         }
         else if (vtag - (jl_gc_generic_tags_first << 4) <=
                  (jl_gc_generic_tags_last - jl_gc_generic_tags_first) << 4) {
@@ -3805,6 +3947,7 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
     jl_gc_markqueue_t *mq = &ptls->gc_tls.mark_queue;
 
     uint64_t gc_start_time = jl_hrtime();
+    gc_retire_freed_cells();
     uint64_t mutator_time = gc_end_time == 0 ? old_mut_time : gc_start_time - gc_end_time;
     uint64_t before_free_heap_size = jl_atomic_load_relaxed(&gc_heap_stats.heap_size);
     uint64_t start_mark_time = jl_hrtime();
@@ -4028,7 +4171,8 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
     size_t heap_size = jl_atomic_fetch_add_relaxed(&gc_heap_stats.heap_size, -(int64_t)freed_in_runtime) - freed_in_runtime;
     freed_in_runtime = 0;
     uint64_t user_max = max_total_memory * 0.8;
-    uint64_t alloc_diff = before_free_heap_size - old_heap_size;
+    // the heap can be smaller than after the last collection, because of `jl_gc_release_memory`
+    uint64_t alloc_diff = before_free_heap_size > old_heap_size ? before_free_heap_size - old_heap_size : 0;
     uint64_t freed_diff = before_free_heap_size - heap_size;
     uint64_t target_heap;
     const char *reason = ""; (void)reason; // for GC_TIME output stats
@@ -4792,7 +4936,7 @@ static void *gc_managed_malloc(size_t sz, int *flags) JL_CANSAFEPOINT
     size_t offs = 0;
     #ifdef MADV_HUGEPAGE
         void *b = NULL;
-        if (allocsz >= 1u<<18u) {
+        if (gc_managed_malloc_paged(sz)) {
             if (flags != NULL) {
                 // stagger the start so that equal-size buffers do not share their low address bits
                 // an odd number of cache lines visits every offset in the page

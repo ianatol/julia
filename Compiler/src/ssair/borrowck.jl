@@ -10,7 +10,7 @@
 #   3. regions and signatures (fixpoint)  bck_unify!, bck_signature!
 #   4. usable variables and the rules     bck_flow!, bck_check!
 #   5. the certificate                    bck_write
-#   6. hints to the collector             bck_place_hints!, bck_insert_hints!, bck_validate_hints
+#   6. hints to the collector             borrowck_hints.jl
 #   7. the compiler's entry point         borrowck_pass!
 
 # Filled by base/borrowck.jl
@@ -29,6 +29,7 @@ const BCK_GUARDED = Any[]                   # `TypeName`s of types with invarian
 const BCK_SHRINK = Any[]                    # functions that may make a `Vector` shorter
 const BCK_FINALIZED = Any[]                 # `TypeName`s of types whose objects always have a finalizer
 const BCK_SYNC = Any[]                      # `TypeName`s of synchronized types that do not look like it
+const BCK_GUARD = RefValue{Any}(:none)    # the function that annotated methods call first, see `abstract_call_known`
 
 ################
 # 1. Kinds     #
@@ -193,8 +194,11 @@ struct BckHint
     id::Int
     var::Int
     after::Int          # the statement after which it goes, or 0
+    before::Int         # else the one before which it goes, or 0
     bb::Int             # else at the start of this basic block
     fin::Bool
+    kind::UInt8         # one of the `HINT_` constants
+    path::Vector{Int}   # the field of `var` that holds the array, or the object with finalizers
 end
 
 mutable struct BckFn
@@ -232,6 +236,7 @@ mutable struct BckFn
     created::Bool               # a new result was created in here
     tainted::Bool               # not proven, here or in a callee
     fins::Bool                  # a new result may have finalizers
+    keeps::Bool                 # registers a finalizer that may reach an array, here or in a callee
     waits::Bool                 # uses `recv`, `send`, `spawn`, `join`, or a `store` to a shared object
     unsteady::Bool              # a model of a function that relies on its container not being changed while it iterates
     violations::Vector{BckViolation}
@@ -247,7 +252,7 @@ function BckFn(name::String, mi::Union{Nothing,MethodInstance}, role::Symbol, st
     fn = BckFn(name, mi, role, status, reason, argtypes, isva, annotated, caller, calleridx, nothing,
         Int[], Int[], Bool[], Bool[], Int[], Int[], Int[], zeros_int(n), fill!(Vector{Any}(undef, n), nothing),
         Int[i for i = 1:n], Symbol[], Any[], IdDict{Any,Int}(), Int[], BckBlock[],
-        zeros_int(n), fill!(Vector{UInt8}(undef, n), M_BORROW), RET_NONE, true, false, false, false, false,
+        zeros_int(n), fill!(Vector{UInt8}(undef, n), M_BORROW), RET_NONE, true, false, false, false, false, false,
         BckViolation[], BckViolation[], BckHint[], false, Symbol[])
     return fn
 end
@@ -758,11 +763,22 @@ function bck_bad!(st::BckExtract, rule::Symbol, msg::String, args::Vector{Any}=A
     return nothing
 end
 
+# Is there nothing in this value that can change? Its type may allow for more, as in `Tree(nothing, nothing)`.
+function bck_immutable_value(@nospecialize(val), depth::Int=0)
+    t = Core.Typeof(val)
+    bck_kind(t) === BCK_PLAIN && return true
+    (depth > 8 || ismutabletype(t)) && return false
+    for i = 1:fieldcount(t)
+        isdefined(val, i) && !bck_immutable_value(getfield(val, i), depth + 1) && return false
+    end
+    return true
+end
+
 function bck_constvar(st::BckExtract, @nospecialize val)
     # A tracked value that is a literal, or a global constant, can be reached by everyone
     k = bck_kind(Core.Typeof(val))
     k === BCK_PLAIN && return 0
-    k === BCK_TRACKED && return V_GLOBAL
+    k === BCK_TRACKED && return bck_immutable_value(val) ? 0 : V_GLOBAL
     fn = st.fn
     v = get(fn.constants, val, 0)
     v == 0 || return v
@@ -1636,6 +1652,7 @@ function bck_trusted_call!(st::BckExtract, idx::Int, e::BckTrusted, args::Vector
         t <: Base.SubArray || continue
         u = unwrap_unionall(t)
         P = isa(u, DataType) ? u.parameters[3] : Any
+        isa(P, TypeVar) && (P = P.ub)
         P <: Base.Matrix || push!(prog.views, (P, st.fn, idx))
     end
     contains_is(BCK_SHRINK, f) && push!(prog.shrinks, (argtypes[2], f))
@@ -1932,6 +1949,9 @@ function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), 
         return true
     elseif what === :unchecked # the guard of `@own`
         return true
+    elseif what === :guard
+        bck_fresh!(st, dst)
+        return true
     elseif what === :pointer
         bck_pointer!(st, idx, f, args, argtypes, dst)
         return true
@@ -1984,6 +2004,10 @@ function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), 
         bck_emit!(st, OP_ALLOC, dst, NO_ARGS)
         x > 0 && bck_emit!(st, OP_SEND, 0, Int[dst, x])
         return true
+    elseif what === :broadcasted
+        return bck_broadcasted!(st, idx, args, argtypes, dst)
+    elseif what === :materialize || what === :materialize!
+        return bck_materialize!(st, idx, what === :materialize!, args, argtypes, dst)
     elseif what === :drop
         na == 1 || return false
         x = bck_use!(st, args[2])
@@ -1991,6 +2015,136 @@ function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), 
         return true
     end
     return false
+end
+
+### broadcasting
+#
+# `x .+ f.(y)` is `materialize(broadcasted(+, x, broadcasted(f, y)))`. Base reads the elements without bounds checks, after
+# it has checked the sizes, and makes a copy if the destination overlaps with an operand. If the operands are arrays of
+# numbers, and the functions are from Base, then nothing else can happen. Another function is checked like a call.
+
+bck_broadcast_function(@nospecialize F) = isa(F, DataType) &&
+    (isType(F) ? (T = type_parameter(F); isa(T, DataType) && T <: Base._BNum) : issingletontype(F) && F <: Function)
+bck_base_function(@nospecialize F) = isType(F) || bck_is_base((F::DataType).name.module)
+
+# May this be an operand, or the whole expression?
+function bck_broadcastable(@nospecialize(t), nested::Bool=true)
+    isa(t, DataType) && isconcretetype(t) || return false
+    if t <: Base.Broadcast.Broadcasted
+        nested || return false
+        t.parameters[1] <: Base.Broadcast.DefaultArrayStyle && bck_broadcast_function(t.parameters[3]) || return false
+        A = t.parameters[4]
+        isa(A, DataType) && A.name === Tuple.name || return false
+        for p in A.parameters
+            bck_broadcastable(p) || return false
+        end
+        return true
+    end
+    t <: Union{Base._BNum,Base._BRange} && return true
+    t <: Base._BArr && return t.parameters[1] <: Base._BNum
+    t <: BitArray && return true
+    if t.name === Base.RefValue.body.name # what Base puts around scalars that are not numbers
+        p = t.parameters[1]
+        return isa(p, DataType) && (p <: Val || bck_broadcast_function(p))
+    end
+    return false
+end
+
+# The type of the elements, if it is known to be a number
+function bck_broadcast_eltype(st::BckExtract, @nospecialize t)
+    if t <: Base.Broadcast.Broadcasted
+        R = bck_broadcast_call(st, t.parameters[3], Any[t.parameters[4].parameters...])
+        return R === nothing ? nothing : R[2]
+    end
+    t <: Base._BNum && return t
+    t.name === Base.RefValue.body.name && return t.parameters[1]
+    return t <: AbstractArray ? eltype(t) : nothing
+end
+# The method that is called for each element, and what it returns
+function bck_broadcast_call(st::BckExtract, @nospecialize(F), args::Vector{Any})
+    types = Any[F]
+    for a in args
+        E = bck_broadcast_eltype(st, a)
+        E === nothing && return nothing
+        push!(types, E)
+    end
+    r = findall(Tuple{types...}, method_table(st.prog.interp); limit=1)
+    (r === nothing || length(r) != 1) && return nothing
+    mi = specialize_method(r[1])
+    rt = bck_return_type(st.prog, mi)
+    return isconcretetype(rt) && rt <: Base._BNum ? (mi, rt) : nothing
+end
+
+function bck_broadcasted!(st::BckExtract, idx::Int, args::Vector{Any}, argtypes::Vector{Any}, dst::Int)
+    t = widenconst(st.ir.stmts[idx][:type])
+    bck_kind(t) === BCK_PLAIN && dst == 0 && isconcretetype(t) && t <: Base._BRange && return true # a range that is computed at once
+    (bck_broadcastable(t) && t <: Base.Broadcast.Broadcasted && length(args) >= 3) || return false
+    F = t.parameters[3]
+    if !bck_base_function(F)
+        c = bck_broadcast_call(st, F, Any[t.parameters[4].parameters...])
+        c === nothing && return false
+        callee = bck_callee!(st.prog, c[1], :call, st.fn, idx)
+        length(callee.params) == length(args) - 1 || return false
+        bck_emit!(st, OP_CALL, 0, zeros_int(length(callee.params)); fn=callee)
+    end
+    dst > 0 || return true
+    A = t.parameters[4]::DataType
+    operands = Any[]
+    for i = 3:length(args)
+        p = bck_parts(st, args[i])
+        v = p === nothing ? bck_use!(st, args[i]) : 0
+        push!(operands, p === nothing ? max(v, 0) : p)
+    end
+    if length(operands) == length(A.parameters) && dst == st.vars[idx]
+        # the fields `style`, `f`, `args` and `axes`
+        st.parts[idx] = BckParts(t, Any[0, 0, BckParts(A, operands), 0])
+    else
+        bck_copy!(st, dst, bck_uses!(st, args, 3))
+    end
+    return true
+end
+
+function bck_broadcast_views!(st::BckExtract, @nospecialize t)
+    if t <: Base.Broadcast.Broadcasted
+        for p in t.parameters[4].parameters
+            bck_broadcast_views!(st, p)
+        end
+    elseif t <: Base.SubArray
+        P = t.parameters[3]
+        P <: Base.Matrix || push!(st.prog.views, (P, st.fn, st.idx))
+    end
+    return
+end
+
+const BCK_BROADCAST = BckTrusted(Tuple, Any[:borrow], :fresh, "checks the sizes, and applies functions to numbers", nothing)
+
+# materialize(bc) or materialize!(dest, bc)
+function bck_materialize!(st::BckExtract, idx::Int, change::Bool, args::Vector{Any}, argtypes::Vector{Any}, dst::Int)
+    b = change ? 3 : 2
+    length(args) == b || return false
+    t = argtypes[b]
+    bck_broadcastable(t) && (change || t <: Base.Broadcast.Broadcasted) || return false
+    rt = widenconst(st.ir.stmts[idx][:type])
+    if change
+        d = argtypes[2]
+        isconcretetype(d) && (d <: Base._BArr && d.parameters[1] <: Base._BNum || d <: BitArray) || return false
+        bck_broadcast_views!(st, d)
+    else
+        isconcretetype(rt) && (rt <: Base._BNum || rt <: BitArray || bck_is_array(rt) && rt.parameters[1] <: Base._BNum) || return false
+    end
+    bck_broadcast_views!(st, t)
+    vs = bck_variables!(Int[0], st, args[b])
+    types = Any[argtypes[1]]
+    for i = 2:length(vs)
+        push!(types, AbstractArray)
+    end
+    fn = bck_table_fn!(st.prog, BCK_BROADCAST, types, change || dst <= 0 ? Nothing : Any, st.fn, idx)
+    bck_emit!(st, OP_CALL, change ? 0 : max(dst, 0), vs; fn)
+    if change
+        bck_write_effect!(st, args[2], nothing, false, args)
+        dst > 0 && bck_copy!(st, dst, bck_uses!(st, args, 2, 2))
+    end
+    return true
 end
 
 function bck_channel_types(@nospecialize(c), @nospecialize(x))
@@ -2064,7 +2218,7 @@ end
 # Is every pattern of bits a value of this type? Not for `Bool`, and not for pointers.
 function bck_any_bits(@nospecialize(T), depth::Int=0)
     isa(T, DataType) && isconcretetype(T) && depth < 8 || return false
-    T <: Base._BNum && return T !== Bool
+    T <: Base._BNum && return T !== Bool # also complex numbers
     (!bck_is_base(T.name.module) || T.name === Tuple.name || T.name === Base.RefValue.body.name) && fieldcount(T) > 0 || return false
     for i = 1:fieldcount(T)
         (isfieldatomic(T, i) || !bck_any_bits(fieldtype(T, i), depth + 1)) && return false
@@ -2212,7 +2366,7 @@ function bck_signature!(fn::BckFn, bad::BitSet=BitSet(), fins::BitSet=BitSet())
             end
         end
     end
-    waits = fn.waits; tainted = fn.tainted
+    waits = fn.waits; tainted = fn.tainted; keeps = fn.keeps
     for b in fn.blocks, op in b.ops
         k = op.kind
         if k === OP_STORE || k === OP_WRITE || k === OP_FIN || (k === OP_PACC && op.w)
@@ -2220,6 +2374,7 @@ function bck_signature!(fn::BckFn, bad::BitSet=BitSet(), fins::BitSet=BitSet())
             k === OP_FIN && push!(fins, bck_region(fn, op.args[1]))
             k === OP_STORE && fn.shared[op.args[1]] && (waits = true)
             k === OP_FIN && (tainted |= (op.fn::BckFn).tainted)
+            k === OP_FIN && (keeps |= bck_finalizer_reaches(bck_vartype(fn, op.args[1])))
         elseif k === OP_SEND
             changed |= bck_raise!(fn, op.args[2], M_MOVE)
             waits = true
@@ -2235,6 +2390,7 @@ function bck_signature!(fn::BckFn, bad::BitSet=BitSet(), fins::BitSet=BitSet())
             end
             waits |= callee.waits | (k === OP_SPAWN)
             tainted |= callee.tainted
+            keeps |= callee.keeps
             if op.dst > 0
                 r = bck_region(fn, op.dst)
                 (k === OP_SPAWN || (callee.ret == RET_NEW && !callee.created) || callee.tainted) && push!(bad, r)
@@ -2262,8 +2418,8 @@ function bck_signature!(fn::BckFn, bad::BitSet=BitSet(), fins::BitSet=BitSet())
             changed = true
         end
     end
-    if waits != fn.waits || tainted != fn.tainted || created != fn.created || hasfins != fn.fins
-        fn.waits = waits; fn.tainted = tainted; fn.created = created; fn.fins = hasfins
+    if waits != fn.waits || tainted != fn.tainted || created != fn.created || hasfins != fn.fins || keeps != fn.keeps
+        fn.waits = waits; fn.tainted = tainted; fn.keeps = keeps; fn.created = created; fn.fins = hasfins
         changed = true
     end
     return changed
@@ -2924,403 +3080,9 @@ may_compress(::BorrowInterpreter) = false
 code_cache(interp::BorrowInterpreter) = BckCodeCache(interp.codes, InternalCodeCache(nothing, WorldRange(interp.world)))
 code_cache(interp::BorrowInterpreter, wr::WorldRange) = BckCodeCache(interp.codes, InternalCodeCache(nothing, wr))
 
-#################
-# 6. Hints      #
-#################
-
-# Is `t` an array or memory whose buffer can be released?
-function bck_has_buffer(@nospecialize t)
-    t = widenconst(t)
-    isa(t, DataType) && isconcretetype(t) || return false
-    bck_is_array(t) || (bck_is_memory(t) && t.parameters[1] === :not_atomic) || return false
-    T = bck_is_array(t) ? t.parameters[1] : t.parameters[2]
-    return isa(T, DataType) && isbitstype(T) && Core.sizeof(T) > 0
-end
-
-"""
-    bck_place_hints!(prog, fn)
-
-Find where regions die that were created in `fn`, and put a `release` there. Only paths that return are considered.
-"""
-function bck_place_hints!(prog::BckProgram, fn::BckFn)
-    (fn.annotated && fn.status === :checked && fn.role === :call && isempty(fn.violations)) || return
-    ir = fn.ir::IRCode
-    bad = BitSet(); fins = BitSet()
-    bck_signature!(fn, bad, fins)
-    # what there is to clear in each region
-    buffers = IdDict{Int,Vector{Int}}()
-    objects = IdDict{Int,Vector{Int}}()
-    # an SSA value, but not a copy that was made for the certificate
-    isssa(v::Int) = (s = fn.ssa[v]; 0 < s <= length(fn.vars) && fn.vars[s] == v)
-    for b in fn.blocks, op in b.ops
-        v = op.kind === OP_FIN ? op.args[1] : op.dst
-        (v > 0 && isssa(v)) || continue
-        # A variable for these has its value earlier than the statement
-        isa(ir.stmts[fn.ssa[v]][:stmt], Union{PhiCNode,UpsilonNode}) && continue
-        r = bck_region(fn, v)
-        (r == 0 || fn.pgroup[r] != 0 || r in bad) && continue
-        t = ir.stmts[fn.ssa[v]][:type]
-        if op.kind === OP_FIN || (op.kind === OP_CALL && (op.fn::BckFn).fins && (op.fn::BckFn).ret == RET_NEW)
-            ismutabletype(unwrap_unionall(widenconst(t))) || continue
-            l = get!(Vector{Int}, objects, r)
-        elseif (op.kind === OP_ALLOC || op.kind === OP_CALL) && bck_has_buffer(t)
-            l = get!(Vector{Int}, buffers, r)
-        else
-            continue
-        end
-        contains_is(l, v) || push!(l, v)
-    end
-    isempty(buffers) && isempty(objects) && return
-    bck_liveness!(fn)
-    nb = length(fn.blocks)
-    # blocks from which the function can return
-    canret = BitSet()
-    ishandler = BitSet()
-    for (i, b) in enumerate(fn.blocks)
-        b.term == 0x01 && push!(canret, i)
-        b.handler == 0 || push!(ishandler, b.handler)
-    end
-    changed = true
-    while changed
-        changed = false
-        for (i, b) in enumerate(fn.blocks)
-            i in canret && continue
-            for s in b.succs
-                s in canret && (push!(canret, i); changed = true; break)
-            end
-        end
-    end
-    regions = BitSet()
-    for r in keys(buffers); push!(regions, r); end
-    for r in keys(objects); push!(regions, r); end
-    islive(L::BitSet, r::Int) = begin
-        for v in L
-            bck_region(fn, v) == r && return true
-        end
-        return false
-    end
-    # The basic blocks that end in each block of the certificate, to find the predecessors of a block
-    endof = zeros_int(length(ir.cfg.blocks))
-    cur = 0
-    for i = 2:nb
-        fn.blocks[i].bb != 0 && (endof[fn.blocks[i].bb] = i)
-    end
-    domtree = construct_domtree(ir)
-    # Is the SSA value `s` defined after statement `after`, or after the phi nodes of `bb`?
-    function defined(s::Int, after::Int, bb::Int)
-        d = block_for_inst(ir, s)
-        b = after == 0 ? bb : block_for_inst(ir, after)
-        d == b && return after == 0 ? isa(ir.stmts[s][:stmt], PhiNode) : s <= after
-        return dominates(domtree, d, b)
-    end
-    inserts = Tuple{Int,Int,BckOp}[] # block, position, operation
-    function put!(i::Int, j::Int, r::Int, U::BitSet, after::Int, bb::Int)
-        vs = Int[]
-        fin = 0
-        # the object that was created last goes first, and buffers after all finalizers
-        for v in Base.sort(get(objects, r, NO_ARGS); by = v -> fn.ssa[v], rev = true)
-            v in U && defined(fn.ssa[v], after, bb) && (push!(vs, v); fin += 1)
-        end
-        for v in get(buffers, r, NO_ARGS)
-            v in U && !contains_is(vs, v) && defined(fn.ssa[v], after, bb) && push!(vs, v)
-        end
-        isempty(vs) && return
-        id = length(inserts) + 1
-        push!(inserts, (i, j, BckOp(OP_RELEASE, after, 0, vs, nothing, id, 0, false)))
-        for (k, v) in enumerate(vs)
-            push!(fn.hints, BckHint(id, v, after, bb, k <= fin))
-        end
-    end
-    for (i, b) in enumerate(fn.blocks)
-        i in canret || continue
-        n = length(b.ops)
-        # liveness after each operation
-        L = bck_live_out(fn, b)
-        after = Vector{BitSet}(undef, n)
-        for j = n:-1:1
-            after[j] = copy(L)
-            bck_op_uses!(L, b.ops[j])
-        end
-        # at the start of a block, if the region was still needed for another way out of all predecessors
-        if b.bb != 0 && !(i in ishandler)
-            preds = ir.cfg.blocks[b.bb].preds
-            for r in regions
-                islive(b.live, r) && continue
-                ok = !isempty(preds)
-                for p in preds
-                    ok = ok && p != 0 && bck_live_at_end(fn, endof, p, r, islive)
-                end
-                ok && put!(i, 0, r, b.usable, 0, b.bb)
-            end
-        end
-        U = copy(b.usable)
-        for (j, op) in enumerate(b.ops)
-            bck_kill!(fn, op, U)
-            op.dst > 0 && push!(U, op.dst)
-            op.idx == 0 && continue
-            j < n && b.ops[j+1].idx == op.idx && continue
-            stmt = ir.stmts[op.idx][:stmt]
-            isa(stmt, Union{PhiNode,PhiCNode,UpsilonNode,EnterNode,GotoIfNot,ReturnNode,GotoNode}) && continue
-            isexpr(stmt, :leave) && continue
-            for r in regions
-                islive(after[j], r) && continue
-                mentions = false
-                for q = j:-1:1
-                    o = b.ops[q]
-                    o.idx == op.idx || break
-                    o.dst > 0 && bck_region(fn, o.dst) == r && (mentions = true)
-                    for a in o.args
-                        a > 0 && bck_region(fn, a) == r && (mentions = true)
-                    end
-                end
-                mentions && put!(i, j, r, U, op.idx, 0)
-            end
-        end
-    end
-    isempty(inserts) && return
-    for (i, j, op) in Base.sort(inserts; by = x -> (x[1], x[2]), rev = true)
-        insert!(fn.blocks[i].ops, j + 1, op)
-    end
-    # The ordinary rules decide whether this is right
-    bck_check!(prog, fn)
-    if !isempty(fn.violations)
-        BCK_DEBUG[] && error(bck_str("borrowck: hints in ", fn.name, " are wrong: ", fn.violations[1].msg))
-        empty!(fn.violations)
-        empty!(fn.hints)
-        for b in fn.blocks
-            filter!(op -> !(op.kind === OP_RELEASE && op.a != 0), b.ops)
-        end
-        bck_flow!(fn)
-    end
-    return
-end
-const BCK_DEBUG = RefValue{Bool}(false)
-const BCK_HINTS = RefValue{Bool}(true) # to measure what hints do: without them, methods are only checked
-
-function bck_live_at_end(fn::BckFn, endof::Vector{Int}, bb::Int, r::Int, islive)
-    # The last block of the basic block is the one whose successors lead out of it
-    i = endof[bb]
-    i == 0 && return false
-    seen = BitSet((i,))
-    while true
-        b = fn.blocks[i]
-        nxt = 0
-        # inside of the basic block, all ways join again
-        for s in b.succs
-            fn.blocks[s].bb == 0 && !bck_is_edge(fn, s) && (nxt = s)
-        end
-        (nxt == 0 || nxt in seen) && return islive(bck_live_out_normal(fn, b), r)
-        push!(seen, nxt)
-        i = nxt
-    end
-end
-# A block that only holds the assignments of phi nodes, on the way to another basic block
-bck_is_edge(fn::BckFn, i::Int) = (b = fn.blocks[i]; length(b.succs) == 1 && fn.blocks[b.succs[1]].bb != 0 &&
-    all(op -> op.kind === OP_COPY || op.kind === OP_ALLOC, b.ops))
-function bck_live_out_normal(fn::BckFn, b::BckBlock)
-    L = BitSet()
-    for s in b.succs
-        union!(L, fn.blocks[s].live)
-    end
-    return L
-end
-
-# Put the hints into the code. They are calls that no pass sees through; the one for buffers is inlined here.
-function bck_insert_hints!(prog::BckProgram, fn::BckFn, ir::IRCode, sv::OptimizationState)
-    interp = prog.interp
-    for h in fn.hints
-        s = fn.ssa[h.var]
-        x = SSAValue(s)
-        t = widenconst(ir.stmts[s][:type])
-        f = h.fin ? Base._finalize_hint : Base._release_hint
-        r = findall(Tuple{typeof(f),Int,t}, method_table(interp); limit=1)
-        (r === nothing || length(r) != 1) && continue
-        stmt = Expr(:invoke, specialize_method(r[1]), GlobalRef(Base, h.fin ? :_finalize_hint : :_release_hint), h.id, x)
-        at = h.after
-        attach_after = at != 0
-        if at == 0
-            range = ir.cfg.blocks[h.bb].stmts
-            at = first(range)
-            while at < last(range) && (isa(ir.stmts[at][:stmt], Union{PhiNode,PhiCNode}) || ir.stmts[at][:stmt] === nothing)
-                at += 1
-            end
-            # a block may consist of phi nodes only
-            attach_after = isa(ir.stmts[at][:stmt], Union{PhiNode,PhiCNode})
-        end
-        insert_node!(ir, SSAValue(at), NewInstruction(stmt, Nothing, NoCallInfo(), ir.stmts[at][:line], IR_FLAG_NOTHROW), attach_after)
-    end
-    ir = compact!(ir)
-    todo = Pair{Int,Any}[]
-    helpers = IdDict{Any,Any}()
-    for idx = 1:length(ir.stmts)
-        stmt = ir.stmts[idx][:stmt]
-        if bck_invokes(stmt, :_release_hint)
-            mi = stmt.args[1]::MethodInstance
-            hir = get(helpers, mi, nothing)
-            if hir === nothing
-                hir, _ = typeinf_ircode(interp, mi, nothing)
-                helpers[mi] = hir
-            end
-            hir, spec_info, di = retrieve_ir_for_inlining(mi, hir::IRCode, true)
-            push!(todo, idx => InliningTodo(mi, hir, spec_info, di, Effects()))
-        elseif bck_invokes(stmt, :_finalize_hint)
-            mi = stmt.args[1]::MethodInstance
-            edge = compileable_specialization(mi, Effects(), InliningEdgeTracker(sv.inlining), NoCallInfo(), sv.inlining)
-            edge isa InvokeCase && (stmt.args[1] = edge.invoke)
-        end
-    end
-    isempty(todo) || (ir = batch_inline!(ir, todo, false, sv.inlining.interp))
-    return ir
-end
-
-### validation of the optimized code
-
-function bck_invokes(@nospecialize(stmt), name::Symbol)
-    isexpr(stmt, :invoke) || return false
-    mi = stmt.args[1]
-    isa(mi, CodeInstance) && (mi = get_ci_mi(mi))
-    isa(mi, MethodInstance) || return false
-    m = mi.def
-    return isa(m, Method) && m.name === name && m.module === Base
-end
-bck_is_finhint(@nospecialize stmt) = bck_invokes(stmt, :_finalize_hint) && length((stmt::Expr).args) == 4
-bck_is_release(@nospecialize stmt) = isexpr(stmt, :foreigncall) &&
-    (n = stmt.args[1]; isa(n, QuoteNode) && (n = n.value); isexpr(n, :tuple) && (n = n.args[1]); isa(n, QuoteNode) && (n = n.value); n === :jl_gc_release_memory)
-
-"""
-    bck_validate_hints(ir) -> (hint, why)
-
-Check the hints in optimized code, without any knowledge of how they got there: after a hint, nothing may be used that
-could be, or point into, what was cleared. Returns the position of a hint that is not justified and the reason, or
-`(0, "")` if all of them are fine.
-
-Everything that a statement connects counts as one object, except what is loaded from it as plain data. An address
-that was computed is followed like a reference.
-"""
-function bck_validate_hints(ir::IRCode)
-    n = length(ir.stmts)
-    na = length(ir.argtypes)
-    parent = Int[i for i = 1:(n + na)]
-    find(i::Int) = (while parent[i] != i; parent[i] = parent[parent[i]]; i = parent[i]; end; i)
-    link!(a::Int, b::Int) = (parent[find(a)] = find(b); nothing)
-    isaddr(@nospecialize t) = (t = widenconst(t); t !== Bottom && (bck_kind(t) === BCK_TRACKED || !Base.isempty(uniontypes(t)) &&
-        any(u -> isa(u, DataType) && (u <: Ptr || bck_holds_ptr(u)), uniontypes(unwrap_unionall(t)))))
-    var = falses(n + na)
-    for i = 1:na
-        var[n+i] = isaddr(ir.argtypes[i])
-    end
-    # addresses as integers: only the result of an intrinsic
-    for i = 1:n
-        var[i] = isaddr(ir.stmts[i][:type]) || isexpr(ir.stmts[i][:stmt], :gc_preserve_begin)
-    end
-    id(@nospecialize x) = isa(x, SSAValue) ? (var[x.id] ? x.id : 0) : isa(x, Argument) ? (var[n+x.n] ? n + x.n : 0) : 0
-    changed = true
-    while changed
-        changed = false
-        for i = 1:n
-            var[i] && continue
-            stmt = ir.stmts[i][:stmt]
-            follows = isa(stmt, Union{PhiNode,PiNode,PhiCNode,UpsilonNode}) ||
-                (isexpr(stmt, :call) && (f = singleton_type(argextype(stmt.args[1], ir)); isa(f, IntrinsicFunction) || f === ifelse) &&
-                 !(widenconst(ir.stmts[i][:type]) === Bool) && f !== Intrinsics.pointerref && f !== Intrinsics.atomic_pointerref)
-            follows || continue
-            for u in userefs(stmt)
-                id(u[]) == 0 || (var[i] = true; changed = true; break)
-            end
-        end
-    end
-    readonly(@nospecialize stmt) = isexpr(stmt, :call) &&
-        (f = singleton_type(argextype(stmt.args[1], ir)); f === (===) || f === isa || f === typeof || f === donotdelete)
-    for i = 1:n
-        stmt = ir.stmts[i][:stmt]
-        readonly(stmt) && continue
-        at = var[i] ? i : 0
-        for u in userefs(stmt)
-            j = id(u[])
-            j == 0 && continue
-            at == 0 ? (at = j) : link!(at, j)
-        end
-    end
-    members = IdDict{Int,Vector{Int}}()
-    for i = 1:(n + na)
-        var[i] && push!(get!(Vector{Int}, members, find(i)), i)
-    end
-    # access to the header of an array, which is still there
-    function header(@nospecialize stmt)
-        isa(stmt, Union{PhiNode,PiNode,PhiCNode,UpsilonNode}) && return true
-        isexpr(stmt, :gc_preserve_end) && return true
-        bck_is_release(stmt) && return true
-        bck_is_finhint(stmt) && return true
-        isexpr(stmt, :call) || return false
-        f = singleton_type(argextype(stmt.args[1], ir))
-        f === Core.sizeof && return bck_is_memory(widenconst(argextype(stmt.args[2], ir)))
-        f === Core.getfield && length(stmt.args) >= 3 || return false
-        t = widenconst(argextype(stmt.args[2], ir))
-        return bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t)
-    end
-    nb = length(ir.cfg.blocks)
-    ins = BitSet[BitSet() for _ = 1:nb]
-    seen = falses(nb)
-    work = BitSet((1,))
-    seen[1] = true
-    killer = zeros_int(n + na) # the hint that cleared a value
-    while !isempty(work)
-        b = popfirst!(work)
-        K = copy(ins[b])
-        for i in ir.cfg.blocks[b].stmts
-            stmt = ir.stmts[i][:stmt]
-            killed = 0
-            if isa(stmt, PhiNode)
-                for k = 1:length(stmt.values)
-                    isassigned(stmt.values, k) && (j = id(stmt.values[k]); j != 0 && j in K && (killed = j))
-                end
-            else
-                for u in userefs(stmt)
-                    j = id(u[])
-                    j != 0 && j in K && (killed = j)
-                end
-            end
-            bck_invokes(stmt, :_release_hint) && return i, "it was not inlined"
-            hint = bck_is_release(stmt) ? stmt.args[6] : bck_is_finhint(stmt) ? stmt.args[4] : nothing
-            if hint !== nothing
-                j = id(hint)
-                j == 0 && return i, "it is not known what it clears"
-                for v in members[find(j)]
-                    v > n && return i, "it clears something that the caller has"
-                    push!(K, v)
-                    killer[v] = i
-                end
-            elseif killed != 0 && !header(stmt)
-                return killer[killed], bck_str("statement ", i, " may use what it clears: ", stmt)
-            end
-            if hint === nothing
-                if killed != 0
-                    push!(K, i)
-                    killer[i] = killer[killed]
-                else
-                    delete!(K, i)
-                end
-            end
-        end
-        for s in ir.cfg.blocks[b].succs
-            if !seen[s] || !issubset(K, ins[s])
-                seen[s] = true
-                union!(ins[s], K)
-                push!(work, s)
-            end
-        end
-    end
-    return 0, ""
-end
-
-function bck_holds_ptr(t::DataType)
-    isconcretetype(t) || return false
-    for i = 1:fieldcount(t)
-        ft = fieldtype(t, i)
-        isa(ft, DataType) && (ft <: Ptr || bck_holds_ptr(ft)) && return true
-    end
-    return false
-end
+##########################################
+# 6. Hints: see borrowck_hints.jl        #
+##########################################
 
 ### replacing the registration of a finalizer
 
@@ -3437,6 +3199,7 @@ function bck_resolve_finalizers!(prog::BckProgram, ir::IRCode, sv::OptimizationS
         # (escapes through aliases are part of this)
         EscapeAnalysis.has_no_escape(estate[x]) || continue
         BCK_STATS[2] += 1
+        add_inlining_edge!(InliningEdgeTracker(sv.inlining), fci) # as `try_resolve_finalizer!` does
         ir.stmts[h][:stmt] = Expr(:invoke, fci, rs.args[2], x)
         ir.stmts[r][:stmt] = nothing
     end
@@ -3497,11 +3260,27 @@ function borrowck_pass!(ir::IRCode, sv::OptimizationState)
         return BorrowckState(prog, fn, bck_reject(ir, prog, fn, v[1], v[2]), true)
     end
     BCK_HINTS[] && bck_place_hints!(prog, fn)
-    isempty(fn.hints) && return BorrowckState(prog, fn, ir, false)
-    # Such a method is not inlined, so that all hints are in code that was checked
-    sv.src.inlining = 0x02
-    BCK_STATS[3] += 1
-    return BorrowckState(prog, fn, bck_insert_hints!(prog, fn, ir, sv), false)
+    if !isempty(fn.hints)
+        # Such a method is not inlined, so that all hints are in code that was checked
+        sv.src.inlining = 0x02
+        BCK_STATS[3] += 1
+        ir = bck_insert_hints!(prog, fn, ir, sv)
+    end
+    return BorrowckState(prog, fn, bck_remove_guard!(ir), false)
+end
+
+# The method was accepted, so the guard has done its work. Without it, the effects that are derived from the optimized code
+# are the same as if there was no annotation.
+function bck_remove_guard!(ir::IRCode)
+    found = false
+    for i = 1:length(ir.stmts)
+        stmt = ir.stmts[i][:stmt]
+        if isexpr(stmt, :call) && length(stmt.args) == 1 && singleton_type(argextype(stmt.args[1], ir)) === BCK_GUARD[]
+            ir.stmts[i][:stmt] = true
+            found = true
+        end
+    end
+    return found ? compact!(ir, true) : ir # removes the branch
 end
 
 # After the other passes: remove hints that are not justified in the optimized code. The passes do not know what a hint
@@ -3509,9 +3288,14 @@ end
 function borrowck_finish!(st::BorrowckState, ir::IRCode, sv::OptimizationState)
     (st.rejected || isempty(st.fn.hints)) && return ir
     ir = compact!(ir)
+    cells = false
     while true
-        hint, why = bck_validate_hints(ir)
-        hint == 0 && break
+        hint, why = bck_validate_hints(ir, st.prog, cells)
+        if hint == 0
+            cells && break
+            cells = true # once more, for the hints that need more
+            continue
+        end
         BCK_STATS[4] += 1
         BCK_DEBUG[] && Core.println("borrowck: a hint in ", st.fn.name, " was removed: ", why)
         ir.stmts[hint][:stmt] = bck_is_release(ir.stmts[hint][:stmt]) ? Int32(0) : nothing

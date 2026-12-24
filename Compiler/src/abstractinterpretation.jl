@@ -3126,6 +3126,13 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
     end
     atype = argtypes_to_type(argtypes)
     call = abstract_call_gf_by_type(interp, f, arginfo, si, atype, vtypes, sv, max_methods)::Future
+    if la == 1 && f === BCK_GUARD[]
+        # Returns true if the borrow checker accepted the method that calls it, which is not known yet: until then the method
+        # may throw. But that is the same each time, so other effects of the method are not changed.
+        return Future{CallMeta}(call, interp, sv) do call, _, _
+            return CallMeta(Bool, Bottom, EFFECTS_TOTAL, call.info)
+        end
+    end
     # Improve some results with custom tfuncs,
     # now that we've inferred the target function to generate source code,
     # which might be needed for inlining / invoke / dispatch.

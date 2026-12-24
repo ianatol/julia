@@ -194,7 +194,8 @@ void run_finalizer(jl_task_t *ct, void *o, void *ff)
 
 // if `need_sync` is true, the `list` is the `finalizers` list of another
 // thread and we need additional synchronizations
-static void finalize_object(arraylist_t *list, jl_value_t *o,
+// Entries before `start` are not looked at.
+static void finalize_object(arraylist_t *list, jl_value_t *o, size_t start,
                             arraylist_t *copied_list, int need_sync) JL_NOTSAFEPOINT
 {
     // The acquire load makes sure that the first `len` objects are valid.
@@ -207,8 +208,8 @@ static void finalize_object(arraylist_t *list, jl_value_t *o,
     size_t len = need_sync ? jl_atomic_load_acquire((_Atomic(size_t)*)&list->len) : list->len;
     size_t oldlen = len;
     void **items = list->items;
-    size_t j = 0;
-    for (size_t i = 0; i < len; i += 2) {
+    size_t j = start;
+    for (size_t i = start; i < len; i += 2) {
         void *v = items[i];
         int move = 0;
         if (o == (jl_value_t*)gc_ptr_clear_tag(v, GC_FIN_CFUNC_TAG)) {
@@ -297,6 +298,39 @@ JL_DLLEXPORT void jl_gc_init_finalizer_rng_state(void)
     jl_rng_split(finalizer_rngState, jl_current_task->rngState);
 }
 
+static int finalizers_allowed(jl_ptls_t ptls) JL_NOTSAFEPOINT
+{
+    return !ptls->in_finalizer && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 && ptls->engine_nqueued == 0;
+}
+
+// Run the finalizers in `list`, and free it. They shouldn't affect the rng, errno, or floating-point control state.
+// Requires the finalizers lock to be held for the current thread and will release it.
+static void run_finalizers_isolated(jl_task_t *ct, arraylist_t *list, int in_finalizer) JL_NOTSAFEPOINT_LEAVE_WITH_CANSAFEPOINT
+{
+    uint64_t save_rngState[JL_RNG_SIZE];
+    memcpy(&save_rngState[0], &ct->rngState[0], sizeof(save_rngState));
+    jl_rng_split(ct->rngState, finalizer_rngState);
+    int last_errno = errno;
+#ifdef _OS_WINDOWS_
+    DWORD last_error = GetLastError();
+#endif
+    uint64_t last_fpctrl = jl_fpctrl_enter_default();
+
+    // This releases the finalizers lock.
+    int8_t was_in_finalizer = ct->ptls->in_finalizer;
+    ct->ptls->in_finalizer = in_finalizer;
+    jl_gc_run_finalizers_in_list(ct, list);
+    ct->ptls->in_finalizer = was_in_finalizer;
+    arraylist_free(list);
+
+    memcpy(&ct->rngState[0], &save_rngState[0], sizeof(save_rngState));
+#ifdef _OS_WINDOWS_
+    SetLastError(last_error);
+#endif
+    errno = last_errno;
+    jl_fpctrl_restore(last_fpctrl);
+}
+
 void run_finalizers(jl_task_t *ct, int finalizers_thread)
 {
     // Racy fast path:
@@ -320,29 +354,7 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
     jl_gc_wb_finalizer_queue(&to_finalize);
     arraylist_new(&to_finalize, 0);
 
-    // Finalizers shouldn't affect the rng, errno, or floating-point control state
-    uint64_t save_rngState[JL_RNG_SIZE];
-    memcpy(&save_rngState[0], &ct->rngState[0], sizeof(save_rngState));
-    jl_rng_split(ct->rngState, finalizer_rngState);
-    int last_errno = errno;
-#ifdef _OS_WINDOWS_
-    DWORD last_error = GetLastError();
-#endif
-    uint64_t last_fpctrl = jl_fpctrl_enter_default();
-
-    // This releases the finalizers lock.
-    int8_t was_in_finalizer = ct->ptls->in_finalizer;
-    ct->ptls->in_finalizer = !finalizers_thread;
-    jl_gc_run_finalizers_in_list(ct, &copied_list);
-    ct->ptls->in_finalizer = was_in_finalizer;
-    arraylist_free(&copied_list);
-
-    memcpy(&ct->rngState[0], &save_rngState[0], sizeof(save_rngState));
-#ifdef _OS_WINDOWS_
-    SetLastError(last_error);
-#endif
-    errno = last_errno;
-    jl_fpctrl_restore(last_fpctrl);
+    run_finalizers_isolated(ct, &copied_list, !finalizers_thread);
 }
 
 JL_DLLEXPORT void jl_gc_run_pending_finalizers(jl_task_t *ct)
@@ -350,7 +362,7 @@ JL_DLLEXPORT void jl_gc_run_pending_finalizers(jl_task_t *ct)
     if (ct == NULL)
         ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
-    if (!ptls->in_finalizer && ptls->locks.len == 0 && ptls->finalizers_inhibited == 0 && ptls->engine_nqueued == 0) {
+    if (finalizers_allowed(ptls)) {
         run_finalizers(ct, 0);
     }
 }
@@ -519,9 +531,9 @@ JL_DLLEXPORT void jl_finalize_th(jl_task_t *ct, jl_value_t *o)
     for (int i = 0; i < gc_n_threads; i++) {
         jl_ptls_t ptls2 = gc_all_tls_states[i];
         if (ptls2 != NULL)
-            finalize_object(&ptls2->finalizers, o, &copied_list, jl_atomic_load_relaxed(&ct->tid) != i);
+            finalize_object(&ptls2->finalizers, o, 0, &copied_list, jl_atomic_load_relaxed(&ct->tid) != i);
     }
-    finalize_object(&finalizer_list_marked, o, &copied_list, 0);
+    finalize_object(&finalizer_list_marked, o, 0, &copied_list, 0);
     if (copied_list.len > 0) {
         // This releases the finalizers lock.
         jl_gc_run_finalizers_in_list(ct, &copied_list);
@@ -535,6 +547,35 @@ JL_DLLEXPORT void jl_finalize_th(jl_task_t *ct, jl_value_t *o)
 JL_DLLEXPORT void jl_finalize(jl_value_t *o)
 {
     jl_finalize_th(jl_current_task, o);
+}
+
+// How many of the last entries of a thread's list `jl_gc_finalize_recent` looks at
+#define GC_RECENT_FINALIZERS 64
+
+// Hint that `o` is dead: run its finalizers now if they were registered by this thread a short time ago, and since the
+// last collection. Otherwise they run later, as usual, so this takes constant time, unlike `jl_finalize_th`.
+// The program did not ask for this, so they run under the same conditions as after a collection.
+// Returns whether it ran any.
+JL_DLLEXPORT int jl_gc_finalize_recent(jl_value_t *o)
+{
+    jl_task_t *ct = jl_current_task;
+    arraylist_t *list = &ct->ptls->finalizers;
+    // Only this thread adds entries, so an empty list needs no lock.
+    // Finalizers cannot run while a cancellation may abandon what is running.
+    if (jl_atomic_load_relaxed((_Atomic(size_t)*)&list->len) == 0 || jl_atomic_load_relaxed(&ct->reset_ctx) != NULL ||
+            !finalizers_allowed(ct->ptls))
+        return 0;
+    arraylist_t copied_list;
+    arraylist_new(&copied_list, 0);
+    JL_LOCK_NOGC(&finalizers_lock); // `jl_finalize_th` on another thread may change this list
+    size_t len = list->len;
+    finalize_object(list, o, len > 2 * GC_RECENT_FINALIZERS ? len - 2 * GC_RECENT_FINALIZERS : 0, &copied_list, 0);
+    if (copied_list.len == 0) {
+        JL_UNLOCK_NOGC(&finalizers_lock);
+        return 0;
+    }
+    run_finalizers_isolated(ct, &copied_list, 1); // This releases the finalizers lock.
+    return 1;
 }
 
 // =========================================================================== //

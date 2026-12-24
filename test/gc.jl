@@ -394,6 +394,23 @@ end
             GC.gc(false); GC.gc()
             @test length(old) == 10^5 && !any(released, ms[2:9])
         end
+        # on both sides of the size from which the data may start later than its allocation
+        for n in (2^18 - 65, 2^18 - 64, 2^18 - 63, 2^18, 2^18 + 1), _ in 1:70
+            a, b = Memory{UInt8}(undef, n), Memory{UInt8}(undef, n)
+            fill!(a, 0x01); fill!(b, 0x02)
+            freed(a) && all(==(0x02), b) && freed(b) || error("size $n") # `a` is not the last entry of the list
+        end
+        # by another thread, which has no entry for it
+        let ms = [Memory{Int}(undef, 1000) for _ in 1:200]
+            foreach(m -> fill!(m, 7), ms)
+            before = Base.gc_num().freecall
+            @test all(fetch, [Threads.@spawn(freed(ms[i])) for i in 1:2:200])
+            @test Base.gc_num().freecall - before >= 100
+            GC.gc()
+            @test all(i -> all(==(7), ms[i]), 2:2:200)
+            GC.gc(false); GC.gc()
+            @test all(released, ms[1:2:200]) && !any(released, ms[2:2:200])
+        end
         let m = Memory{Int}(undef, 10^7) # large enough to be unmapped
             Libc.errno(77)
             r, e = release(m), Libc.errno()
@@ -427,4 +444,71 @@ end
         @test readchomp(pipeline(cmd; stderr=err)) == "(1, 0xdb, 0xdb, 0)"
         @test occursin("released twice", String(take!(err)))
     end
+end
+
+@testset "jl_gc_free_inline_memory" begin
+    # Here the header is freed as well, so the object must not be used at all after that.
+    free(m) = @ccall jl_gc_free_inline_memory(m::Any)::Cint
+    if Base.USING_STOCK_GC
+        # the next object of that size gets the cell
+        function reused(n)
+            k = 0
+            for i in 1:1000
+                m = Memory{Int}(undef, n)
+                p = pointer(m)
+                free(m) == 1 || error("not freed")
+                m2 = Memory{Int}(undef, n)
+                k += pointer(m2) == p
+                fill!(m2, i)
+                all(==(i), m2) || error("wrong contents")
+            end
+            return k
+        end
+        reused(100)
+        @test reused(100) >= 990
+        # among others that stay, with collections
+        function mixed(k)
+            keep = Any[]
+            for i in 1:k
+                n = 60 + i % 180
+                a, b = fill!(Memory{Int}(undef, n), i), fill!(Memory{Int}(undef, n), -i)
+                i % 1000 == 0 && GC.gc(i % 3000 != 0)
+                i % 5 == 0 && push!(keep, b => i)
+                free(a)
+            end
+            return all(((b, i),) -> length(b) == 60 + i % 180 && all(==(-i), b), keep)
+        end
+        @test mixed(20000)
+        @test all(fetch, [Threads.@spawn(mixed(5000)) for _ in 1:4])
+        # A stale root may find a buffer of the runtime in the cell, here the exception stacks of tasks. This must not hide from
+        # the sweep that their pages are in use.
+        @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -e '
+            free(m) = @ccall jl_gc_free_inline_memory(m::Any)::Cint
+            @noinline deep(n) = n == 0 ? error("x") : deep(n - 1) + 1
+            function run(n, depth, first)
+                stale = Any[Memory{UInt8}(undef, n) for _ in 1:300]
+                foreach(free, stale)
+                ev, good = Threads.Event(), Ref(0)
+                tasks = Any[Task(() -> try deep(depth) catch; wait(ev); good[] += length(current_exceptions()) == 1; end) for _ in 1:300]
+                foreach(t -> (schedule(t); yield()), tasks)
+                far = foldl((x, _) -> Any[x], 1:100; init = Any[tasks])
+                global hold = first ? Any[stale, far] : Any[far, stale]
+                GC.gc(false)
+                junk = [fill!(Memory{UInt8}(undef, n), 0xaa) for _ in 1:1200]
+                GC.gc()
+                notify(ev)
+                foreach(wait, tasks)
+                good[] == 300 && length(junk) == 1200 || exit(1)
+            end
+            for depth in (100, 200), first in (true, false)
+                run(8depth + 48, depth, first)
+            end'`; stderr))
+        old = Memory{Int}(undef, 100)
+        GC.gc()
+        @test free(old) == 0 && length(old) == 100
+    end
+    @test free(Memory{Int}(undef, 0)) == 0
+    @test free(Memory{Int}(undef, 1000)) == 0
+    @test free(fill!(Memory{Any}(undef, 100), nothing)) == 0
+    @test free(Base.StringMemory(800)) == 0
 end

@@ -268,6 +268,9 @@ void *jl_gc_malloc_genericmemory_data(size_t sz, int *flags) JL_CANSAFEPOINT;
 // it at once. Returns 1 if it did; `m` then has its old length and no data. Returns 0 if
 // it ignored the hint, which it always may. Must be called in the gc-unsafe state.
 JL_DLLEXPORT int jl_gc_release_memory(struct _jl_genericmemory_t *m) JL_NOTSAFEPOINT;
+// The same for a `Memory` whose data is in the object itself. The object is freed too, so nothing may look at its header
+// after this, compare its address, or free it again. Returns 0 if the data is elsewhere.
+JL_DLLEXPORT int jl_gc_free_inline_memory(struct _jl_genericmemory_t *m) JL_NOTSAFEPOINT;
 // Allocates a new weak-reference, assigns its value and increments Julia allocation
 // counters. If thread-local allocators are used, then this function should allocate in the
 // thread-local allocator of the thread referenced by the first jl_ptls_t argument.

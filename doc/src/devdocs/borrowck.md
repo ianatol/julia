@@ -198,6 +198,7 @@ has not removed is still present. So the verdict does not depend on the optimize
 | `ccall` of a function in the table | `pres` of its rooted arguments, `call`, `unpres` |
 | `try` | `handler`; the exception itself has no operation, see below |
 | `===`, `isa`, `typeof`, `isdefined`, branches, plain values | `read` of tracked operands |
+| `f.(x, y)` for arrays, ranges and scalars of numbers | `materialize` is a trusted `call` that borrows all operands and returns something new. If `f` is not from Base, then there is also a `call` of the method for the elements, which gets plain values |
 
 A closure is an object that holds what it captures, and its call has the closure as first argument. But if a closure,
 tuple, `Generator` or `Filter` has several parts that hold references, then it has no variable of its own. Its parts have
@@ -231,8 +232,8 @@ ignore it.
 
 * **Array buffers.** `jl_gc_release_memory(m)` lets the collector free the block of a large `Memory` at once. See
   below.
-* **Objects with a finalizer.** `finalize(x)` runs the finalizers and removes them. If the registration is visible as
-  well, both are replaced by a call of the finalizer.
+* **Objects with a finalizer.** `jl_gc_finalize_recent(x)` runs the finalizers and removes them, if they were registered
+  recently. If the registration is visible as well, both are replaced by a call of the finalizer.
 
 Nothing is inserted for other objects. The public `finalize(array)` keeps its meaning.
 
@@ -249,11 +250,68 @@ methods can be called from there:
 * **Nothing unknown has seen it.** No statement of the kind "not proven" has a variable of the region as operand.
 
 Then a hint is valid in any checked method, whether or not the whole program is proven. It is inserted only on paths
-that return, at the last use or at the start of a block. On exceptional paths, and where the region is given away on
-some path only, it is left to the collector.
+that return, at the last use, at the start of a block, or at the end of a predecessor if the object is dead already on
+another way into the block. On exceptional paths it is left to the collector. What a caught exception may refer to is released
+only after `pop_exception`, and only if the handler is a single block.
 
-There is no hint for the old buffer when an array grows. The method that grows it cannot know that no other array
-shares the buffer. This may become an extension.
+### Objects that die before their region
+
+A region is alive as long as any of its variables is. In `x = f(x)` in a loop, all values of `x` are in one region, since
+the phi node links them, although each old value dies at the assignment. So hints for buffers are placed for single
+objects. They use the same operations and signatures, with a second analysis, `BckReach` in `borrowck_hints.jl`: at
+each position, which pairs of variables may *reach a common tracked object*? One more variable, `EXT`, stands for everything
+that other code can reach.
+
+* At the start, all parameters are related to each other and to `EXT`.
+* A variable that gets a value forgets what it was related to. It is then related to whatever its operands are related
+  to: for `copy`, `load` and `ptr` these are the operands, for a call the arguments in the region of the result. It is
+  related to nothing if a call returns something *new*, and to `EXT` after `recv` or `join`, and for the result of a callee
+  that did not create it.
+* `store` relates all that reaches the object to all that reaches the value. A call does the same with the arguments
+  of each `:mut` region, but only if one of them has a type that can hold a new reference. `send`, `spawn` and `:move`
+  relate them to `EXT`, and something unknown relates all of its operands to `EXT`.
+* Where paths meet, the pairs are united. A handler gets the pairs from before and after each operation that can go to it.
+
+This over-approximates sharing. Each rule adds all pairs that the operation can create, given a correct relation before it,
+and the signature of a callee says which regions it can link. The only pairs that are removed are those of a variable that is
+overwritten. An array `v` is released at a point where no live variable is related to it, nor `EXT`. Then no
+execution can reach its buffer from there on: it would need a variable, or outside code, that reaches it.
+
+What is released there:
+
+* The buffer of `v`, if every value that `v` can have was allocated here or is new from a callee. Values loaded from a
+  container do not count, because the container may have other references that this relation does not separate. If
+  several variables can be the same array, then one of them gets the hint: the one that was needed last.
+* **Fields.** The buffers of arrays in the fields of `v` at that time, if `v` is new and of a user type or a tuple, `Dict`,
+  `Set` or `BitArray`, up to three levels deep. All objects in these fields are reached from `v`, so they are dead by the
+  same argument. Two fields may hold the same array. The second release finds an `m` that owns nothing. Fields of other
+  types of Base are left alone, as are objects with pointers, and atomic fields.
+* **Growth.** After a call that may grow the vector `v`, the `Memory` that `v` had before the call, if `v` has another one
+  now. `m === v.ref.mem` is tested at run time, so nothing is needed about when a vector grows. The question is whether
+  another *array* shares the `Memory`; other references to `v` do not matter, since they see its new buffer. The region of `v`
+  is searched for everything that can make one: `reshape`, `vec`, any other function that is not on a list, a `load`
+  of a `MemoryRef`, or a container or callee from which an unknown array comes. If there is any, there is no hint. It
+  must be in a region that was created here, so a method that grows its argument cannot free the old buffer, but its caller
+  can, after the call.
+
+These hints go **beyond what the proof covers**. If the region dies as well, then the hint is a `release` in the typed
+certificate. All others are not in it, and are justified only by the argument above and by the check of the
+optimized code. The certificate without them is still accepted, so `proven` means the same as before, but for a program that
+does not free these buffers early. The abstract machine has no operation for replacing the buffer of an array.
+
+If the `release` operations make the certificate wrong, as when a loop has released one value of the region already, then
+those for buffers are left out of it.
+
+These buffers get no hint, although they may be dead:
+
+* what belongs to a parameter, even a `:move` one;
+* arrays that were taken out of a container (`pop!`, an entry of a cache that is replaced), and elements of a container that
+  dies. Nothing says that a container is the only one that refers to its elements. [`Owned`](@ref) is for that;
+* buffers of references (step 2 below), and those allocated by another thread, such as results of tasks (step 4);
+* what is allocated and dropped inside of functions of Base: scratch space of `sort`, growth in `collect` of an iterator without
+  length;
+* one of several new values from the same callee, if another one is still in use. They may be the same array;
+* the last value of a variable that a loop replaces, if it is not used after the loop and the loop may also run zero times.
 
 ### Array buffers
 
@@ -272,18 +330,16 @@ JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT;
 2. Return 0 if the element type holds references (`arrayelem_isboxed` or `first_ptr >= 0`).
 3. Return 0 if the current task has a published `reset_ctx`. A cancellation could otherwise leave the function by
    `longjmp`, in the middle of `free`.
-4. Search `m` in `mallocarrays` of the current thread, from the end, for at most `64 + nbytes/16` entries. (A collection
-   moves the last entries into the gaps, so a buffer that survived one can be anywhere.) Return 0 if it is not there,
-   which is always the case if another thread allocated it. Return 0 if the entry lacks `GC_MALLOCD_ALIGNED`:
-   `unsafe_wrap` with `own=true` made it.
-5. Move the last entry into its place and shorten the list. This is what the sweep does, so the list stays valid.
-6. Free the block with `jl_gc_free_memory(m, flags)`, and preserve `errno`. Count it in `gc_num.freecall`, add its size
-   to `gc_num.freed` and subtract it from the heap size, which delays the next collection. The heap size must not get
-   lower than it was after the last collection, because the heuristics compute the difference. In that case, use
-   `jl_batch_accum_free_size` as `jl_free` does, so that the next collection does the accounting.
+4. If `m` is the last entry in `mallocarrays` of the current thread, remove it. Otherwise leave the entry where it is; it may
+   also be in the list of another thread. The next sweep skips and removes entries whose `m->ptr` is null.
+5. Without an entry, the flags are not known. They follow from the size, except for `unsafe_wrap` with `own=true`. So return 0
+   if the block is not one that Julia's own `malloc` gave out (`mi_is_in_heap_region`), or if this cannot be found out.
+6. Free the block, and preserve `errno`. The number of blocks and bytes is counted in the thread (`ptls->gc_early`). It
+   reaches the global counters after each `GC_RELEASE_BATCH` bytes and at each collection. Allocation and release use
+   the same counters, so buffers that are released at once do not bring the next collection closer.
 7. Set `m->ptr` and the owner field to `NULL`. Leave `m->length` alone.
 
-Only the owning thread changes the list between collections, and sweeps happen while all threads are stopped. So the
+Sweeps happen while all threads are stopped, and only the owning thread changes its list between collections. So the
 function must be called from a thread in the GC-unsafe state, as compiled code is, and needs no lock. With MMTk it
 returns 0.
 
@@ -299,27 +355,96 @@ loads are ordered by the call itself: it is an opaque foreign call, elements are
 are read, and neither the data, `m.ptr` nor `m.length` are marked `invariant.load`. No LLVM intrinsic is needed. Data
 read with `const_memoryrefget` is the exception, and gets no hint.
 
-The inserted Julia code is `sizeof(m) > 2000 && ccall(:jl_gc_release_memory, Cint, (Any,), m)`, so that it folds away
+The inserted Julia code compares the size with 2000, and calls `jl_gc_release_memory` for more, so that it folds away
 for small constant sizes, and does not keep LLVM from removing the allocation.
 
-For debugging, `JULIA_GC_POISON_RELEASED=1` fills the block with `0xdb` and leaks it instead of freeing it, and reports a
+A hint costs something where it frees nothing. For arrays of unknown size there is a test of the size, which can also keep
+LLVM from removing the header of a small array. In a short loop with `push!` the test for growth took about 0.5 ns for each
+element. It compares the buffers first, so that LLVM can fold it on the path without growth.
+
+**Arrays of 500 to 2000 bytes.** The data of these is in the same cell of a pool as the header of the `Memory`.
+`jl_gc_free_inline_memory(m)` puts the cell on the free list of the current thread, unless `m` survived a collection. The next
+allocation of that size gets it. So this hint is stricter, and it is checked on its own (`cells` in `bck_validate_hints`):
+
+* after it nothing may read the header, not even the length, or compare the address. Numbers computed from the header before count as
+  well, because LLVM may load them later;
+* no path has two of them for one object, or one after a `release`. The second one would free another object;
+* it is not used for fields and growth.
+
+A stale root, or a dead object, may still refer to the cell. When a collection starts, `gc_retire_freed_cells` makes
+an object without references of each cell on a free list, so marking finds something valid there, and either way the cell stays or is
+swept as usual. A cell that was used again is an ordinary object, which may live longer because of the stale root. It may also be a
+buffer of the runtime by then, like the exception stack of a task. Such a buffer has no type and is normally marked by its owner,
+which does nothing if it is marked already, so marking it through a stale root has to keep its page as well. The abstract machine
+of the proof releases regions, and has no objects that share an address with an older one. So this extends the trusted code.
+
+Below 500 bytes a free costs about as much as it saves.
+
+For debugging, `JULIA_GC_POISON_RELEASED=1` fills the block or cell with `0xdb` and leaks it instead of freeing it, and reports a
 second release of the same `Memory`.
+
+### When early frees pay off
+
+These are medians for the programs in `test/borrowck/perf`, precompiled as packages, relative to an unmodified Julia with default
+settings, on one virtual machine with 4 cores. Differences below about 7 % are noise there. "By hand" is the same program without
+annotations, but with calls that release buffers above 2 kB. "In place" allocates nothing in the loop.
+
+| what the program does | with hints | by hand | in place |
+|:--|:--|:--|:--|
+| temporary arrays above 2 kB, while a large live heap has to be marked (`bigheap`) | 0.25 | 0.27 | 0.24 |
+| objects with finalizers that own memory outside of Julia (`handles`) | 0.43 | 0.44 | 0.43 |
+| temporary arrays in 4 threads (`threads`), 40 kB / 800 B | 0.44 / 0.34 | 0.50 / 0.98 | 0.38 / 0.26 |
+| temporary arrays above 2 kB in 1 thread (`cg`, `ode`, `matrices`, `batches`) | 0.67 to 0.74 | 0.68 to 0.76 | 0.57 to 0.79 |
+| temporary arrays of 800 bytes in 1 thread (`ode:short`) | 0.64 to 0.79 | 0.98 | 0.66 |
+| growing vectors (`growth`) | 0.88 | 0.95 | 0.96 |
+| cache that replaces its entries (`lru`) | no gain | 0.78 | 0.54 |
+| small objects, small arrays, containers, buffers of references | no gain | no gain | 0.05 to 0.67 |
+
+`bigheap` stores into its large live index all the time, so that each collection has to scan it again. Without these stores it is 0.66.
+
+Little of the time saved is that of the collector, which takes 3 % of the time in some of the programs that get 25 % faster. The likely
+reason is that the next array gets the same block, which is still in the cache. This was not measured with hardware counters, and the
+gain may differ on machines with other caches.
+
+**Compared to collecting more often.** With one thread, a small `--heap-target-increment` (such as 12M) also keeps memory in the cache.
+Relative to the best of the increments that were tried, the hints give 0.6 to 0.85 for `ode` and `cg`, and about 0.95 for `matrices`
+and `batches`, so nearly all of the gain of the latter is available without annotations. With 4 threads, small increments are 1.2 to 3.5
+times slower than the default, and hints have no substitute.
+
+**What they cost.** The first annotated method that is compiled in a process takes about 1.5 s more, most of it to compile the checker,
+if that is not in the system image as native code. Programs that run for about a second are therefore slower as a whole, if they are not
+precompiled. This also happens in a precompiled package if dynamic dispatch reaches an annotated method that was not compiled before.
+After that, the first call of an annotated method takes about 1.8 times as long as without annotations. The hints are about 1 % of that.
+
+Functions of LinearAlgebra, such as `*` and `mul!` for matrices, have no signatures, so code that uses them gets no hints for these arrays.
 
 ### Finalizers
 
 * **Which.** Julia functions, registered in the method or in a callee. A callee whose result has finalizers says so in
-  its summary, since `finalize` searches the finalizer lists of all threads: it took 0.07 µs with no other finalizers
-  registered, and 0.85 ms with a million. C functions are only used by trusted code. `finalize` runs these too.
+  its summary, with the fields that lead to the object, so that the hint can name the object itself. If the path is not known,
+  there is no hint.
+* **Constant time.** `finalize` searches the finalizer lists of all threads: it took 0.07 µs with no other finalizers
+  registered, and 0.85 ms with a million. `jl_gc_finalize_recent` looks only at the last 64 entries of the current thread's
+  list. What was registered longer ago, or by another thread, is left to the collector.
+* **Conditions.** The program did not ask for the finalizer at this point, so it runs like one that is due after a collection: not
+  while a lock is held, finalizers are disabled or another one runs, and it does not change the state of the random number generator.
+  Otherwise it is left to the collector.
+* **Nothing else is freed.** The finalizer may run long after the hint, and in the newest world, where the function may have
+  another method than the one that was checked. A trusted finalizer may read arrays from the start. So the list of finalizers counts as
+  a reference from outside: an object with a finalizer, and what it may refer to, get no hint to free a buffer. The same holds for the
+  arguments and results of a function that registers such a finalizer. This does not apply if the type of the object has no field
+  that can lead to an array, like a handle with a number or a pointer. A trusted function must not register a finalizer that uses
+  its arguments.
 * **Effects.** The certificate of the finalizer never contains `recv`, `send`, `join` or `spawn`, so it does not wait for a
   lock that its caller holds. The effect `notaskstate` is not required.
-* **Exceptions.** `finalize` catches and prints them. The direct call is used only if the finalizer is `nothrow`.
+* **Exceptions.** The runtime catches and prints them. The direct call is used only if the finalizer is `nothrow`.
 * **Replacing the registration** needs, after inlining: exactly one registration of the object in this method, which
   dominates the hint; nothing that can throw between them; no cycle through either that avoids the allocation. If
-  anything is missing, `finalize(x)` is used.
-* **Order.** Finalizers of one object run in reverse order of registration, as `finalize` does it. If several objects
+  anything is missing, the runtime is called.
+* **Order.** Finalizers of one object run in the order that `finalize` uses. If several objects
   die at once, the hints are ordered so that the object that was created last goes first, and buffers come after all
-  finalizers. Memory safety does not depend on this, since a finalizer cannot reach any other tracked object.
-* **Once.** `finalize` removes a finalizer before it runs it. A second hint for the same object finds nothing.
+  finalizers. Memory safety does not depend on this, since nothing that a finalizer may reach is freed.
+* **Once.** The runtime removes a finalizer before it runs it. A second hint for the same object finds nothing.
 * **No resurrection.** The object is in a `fin` region of the finalizer, and cannot be stored, sent or returned from
   there.
 
@@ -349,10 +474,40 @@ They are connected as follows:
 3. Each `release` must have an `ID` that the typed certificate has for the same method, or for one that was inlined
    into it. Hints may be missing or duplicated.
 4. The compiler's own validator checks each hint in the optimized code by itself, and **removes those that it cannot
-   justify**. The others stay. The program is still proven: the typed certificate without some of its `release` operations is
+   justify**. The others stay. See below. The program is still proven: the typed certificate without some of its `release` operations is
    accepted as well.
 
 The optimized certificate is not written to a file at present, so this second check is not repeated by the verified checker.
+
+### The validator
+
+`bck_validate_hints` does not look at how a hint got there. It computes the relation of `BckReach` again, on the
+optimized code, where values computed from an address are variables too. A hint for `m` is wrong if `m` is related to `EXT`,
+and otherwise everything that is related to `m` is *cleared*. What is computed from a cleared value is cleared as well. The
+hint is removed if a cleared value is used on some path after it. What makes this precise enough:
+
+* **Positions.** A variable forgets its value where it gets another one, and phi nodes are evaluated for each edge. So
+  in a loop, the object of one iteration is not that of the next. A `PhiCNode` is a slot that its upsilon nodes write to.
+* **Throwing calls** do not return, so they link nothing in the code after them. They still count as a use.
+* **Exceptions.** From a statement in a `try` block, the handler gets the relation and the cleared values from before and
+  after it. The exception may refer to all operands of the statement, and stays on the exception stack until the handler ends,
+  where `rethrow` and `current_exceptions` find it. So another special variable stands for caught exceptions, and a hint
+  for something related to it is removed.
+* **Callees** that were checked, or that are in the table, have their signatures. For others, all operands and the result are
+  linked, with three exceptions that are facts about Base:
+  - Functions of Base do not make two arrays of plain data share a buffer if both exist already. Only `_take!` does
+    it, for a private buffer of a stream.
+  - The functions in `BCK_FRESH`, such as `collect` and `vcat`, return an array that nobody else has, if its elements are plain.
+    This includes that `similar` returns a new array.
+  - Those in `BCK_FIRST`, such as `copyto!`, return their first array.
+* **Headers.** After the buffer is gone, objects that refer to it are still there. Loading fields, the length of a `Memory`,
+  comparison with `===` and arithmetic with the address are allowed, and what they return is followed. A load or store of
+  an element, a call, or storing it somewhere is not.
+* **Growth hints** have the array as an additional root, and clear only values that can hold the old `Memory` itself:
+  a `Memory`, `MemoryRef` or address that was loaded before. That no other array has it was decided before inlining, and is
+  not repeated here.
+
+If a method is too large for this, then it loses its hints.
 
 That the optimizer preserves the meaning of the program is assumed, not proven. The second check catches errors in how
 passes treat the hints. It cannot catch errors in codegen or LLVM.
@@ -378,7 +533,7 @@ So the borrow checker gives it summaries, and it decides whether a registration 
 * These summaries are used only when the caller is checked, through a wrapper around `get_escape_cache`. Otherwise
   they would change unannotated code.
 * If it finds that the object does not escape, and the conditions above hold, then the registration is replaced.
-  Otherwise the hint stays `finalize(x)`. Both are correct, so a wrong answer does not affect safety.
+  Otherwise the hint stays a call of the runtime. Both are correct, so a wrong answer does not affect safety.
 
 Escape analysis is not verified, and never turns a violation into an accepted program. In debug mode, each region that
 dies in a method is compared with its result, and a case in which it claims *less* escape than the checker derives is
@@ -396,6 +551,7 @@ The guarantee assumes, and does not prove, that
 * the translation from Julia code to the certificate is faithful, including the kinds of types;
 * inference with its effects, the optimizer, codegen, LLVM, the collector and the C runtime are correct;
 * trusted functions keep their signatures, and do the same as their models;
+* hints for buffers that are not in the certificate are right, by the arguments above;
 * the caller of the entry point keeps its signature;
 * the operating system and the hardware behave.
 
@@ -412,9 +568,9 @@ Regions are coarse. These programs are safe but not accepted, or not without a c
 * Parallel loops that share an array.
 
 In this order, these may be added later. Each needs a rule, a proof and an entry here, and none is needed for the
-guarantee: parallel calls that borrow (`par`); accesses that a dominating comparison shows to be in bounds; hints for
-the old buffer after growth; hints for buffers of references, which needs the optimized certificate to treat
-`m.length` as an address.
+guarantee: parallel calls that borrow (`par`); accesses that a dominating comparison shows to be in bounds; a proof
+for hints of single objects and after growth; containers that own their elements; hints for buffers of references, which
+needs the optimized certificate to treat `m.length` as an address.
 
 ## Examples
 
