@@ -1798,3 +1798,11 @@ end
         @test                    valtype(D{K,    V}) == V
     end
 end
+
+@testset "a failed allocation in rehash! leaves the Dict intact" begin
+    # `slots` and `keys` are small enough to be allocated, but `vals` is not
+    d = Dict{Int8,NTuple{128,NTuple{1024,Int}}}()
+    @test_throws Union{OutOfMemoryError,ArgumentError} Base.rehash!(d, 2^27)
+    @test length(d.slots) == length(d.keys) == length(d.vals)
+    @test isempty(d) && !haskey(d, Int8(1))
+end

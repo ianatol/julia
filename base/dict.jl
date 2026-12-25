@@ -145,21 +145,22 @@ end
     h.age += 1
     h.idxfloor = 1
     h.popcursor = 1
+
+    # Do all allocations before `h` gets any of the new memories: if one of them fails, `h` must stay as it was
+    slots = Memory{UInt8}(undef, newsz)
+    keys = Memory{K}(undef, newsz)
+    vals = Memory{V}(undef, newsz)
+    fill!(slots, 0x0)
     if h.count == 0
         # TODO: tryresize
-        h.slots = Memory{UInt8}(undef, newsz)
-        fill!(h.slots, 0x0)
-        h.keys = Memory{K}(undef, newsz)
-        h.vals = Memory{V}(undef, newsz)
+        h.slots = slots
+        h.keys = keys
+        h.vals = vals
         h.ndel = 0
         h.maxprobe = 0
         return h
     end
 
-    slots = Memory{UInt8}(undef, newsz)
-    fill!(slots, 0x0)
-    keys = Memory{K}(undef, newsz)
-    vals = Memory{V}(undef, newsz)
     age0 = h.age
     count = 0
     maxprobe = 0
