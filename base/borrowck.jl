@@ -452,6 +452,15 @@ function _model_test(f, xs)
     end
     return n
 end
+# `any` and `all` go on if `f` returns `missing`, and the caller sees the error for something else
+function _model_anyall(f, xs)
+    n = 0
+    for x in _model_items(xs)
+        f(x) === true && (n += 1)
+    end
+    return n == 1 ? missing : n == 0
+end
+_model_anyall(g::Generator) = _model_anyall(g.f, g.iter)
 function _model_filter(f, xs::Vector{T}) where {T}
     out = T[]
     for x in _model_items(xs)
@@ -501,7 +510,7 @@ const _BIndex = Union{Int,CartesianIndex}
 
 function _borrowck_table!()
     Compiler.eval(:(empty!(BCK_TRUSTED); empty!(BCK_SPECIAL); empty!(BCK_SYNC); empty!(BCK_FINALIZED); empty!(BCK_GUARDED); empty!(BCK_SHRINK);
-                    empty!(BCK_WAITING); empty!(BCK_HARMLESS_TESTS); empty!(BCK_HARMLESS_VALUES)))
+                    empty!(BCK_WAITING); empty!(BCK_HARMLESS_TESTS); empty!(BCK_HARMLESS_VALUES); empty!(BCK_FIELDS); empty!(BCK_PLAIN_TYPES)))
     T = Compiler.BCK_TRUSTED
     # Tuple of the argument types, without the function, but with the type for a constructor
     function t(f, @nospecialize(sig), modes, @nospecialize(ret), reason::String; model=nothing)
@@ -542,15 +551,15 @@ function _borrowck_table!()
     t(deleteat!, Tuple{Vector,Union{Int,UnitRange{Int}}}, (m, b), 1, "checks the index and moves elements")
     t(append!, Tuple{Vector{E},Vector{E}} where E, (m, -1), 1, "grows the array and copies elements")
     t(append!, Tuple{Vector{<:_BNum},Union{Vector{<:_BNum},_BRange}}, (m, b), 1, "grows the array and copies numbers")
-    t(resize!, Tuple{Vector,Int}, (m, b), 1, "grows or shrinks the array, throws if the length is negative")
+    t(resize!, Tuple{Vector,Int}, (m, b), 1, "grows or shrinks the array, throws if the length is negative; any bits are a proper element")
     t(sizehint!, Tuple{Vector,Int}, (m, b), 1, "may reallocate the buffer")
     t(empty!, Tuple{Vector}, (m,), 1, "shrinks the array")
     t(copy, Tuple{Array}, (b,), -1, "copies the elements to a new array")
     t(copyto!, Tuple{Array{E},Array{E}} where E, (m, -1), 1, "checks the lengths and copies elements")
     t(copyto!, Tuple{Array{E},Int,Array{E},Int,Int} where E, (m, b, -1, b, b), 1, "checks the ranges and copies elements")
-    t(similar, Tuple{Array}, (b,), :fresh, "allocates an array")
-    t(similar, Tuple{Array,Union{Int,Tuple{Vararg{Int}}}}, (b,), :fresh, "allocates an array")
-    t(similar, Tuple{Array,Type,Vararg{Int}}, (b,), :fresh, "allocates an array")
+    t(similar, Tuple{Array}, (b,), :fresh, "allocates an array; any bits are a proper element")
+    t(similar, Tuple{Array,Union{Int,Tuple{Vararg{Int}}}}, (b,), :fresh, "allocates an array; any bits are a proper element")
+    t(similar, Tuple{Array,Type,Vararg{Int}}, (b,), :fresh, "allocates an array; any bits are a proper element")
     t(fill!, Tuple{_BArr{E},E} where E, (m, 1), 1, "writes all elements")
     t(fill!, Tuple{_BArr{<:_BNum},_BNum}, (m, b), 1, "converts a number and writes all elements")
     t(fill, Tuple{Any,Vararg{Int}}, (b,), 1, "allocates an array and writes all elements")
@@ -558,7 +567,7 @@ function _borrowck_table!()
     t(zeros, Tuple{Type{<:_BNum},Vararg{Int}}, (b,), :fresh, "allocates an array of zeros")
     t(ones, Tuple{Vararg{Int}}, (b,), :fresh, "allocates an array of ones")
     t(ones, Tuple{Type{<:_BNum},Vararg{Int}}, (b,), :fresh, "allocates an array of ones")
-    t(Array, Tuple{Type{<:Array},UndefInitializer,Vararg{Int}}, (b,), :fresh, "allocates an array; reading an undefined reference throws")
+    t(Array, Tuple{Type{<:Array},UndefInitializer,Vararg{Int}}, (b,), :fresh, "allocates an array; any bits are a proper element, and reading an undefined reference throws")
     t(Array, Tuple{Type{Vector{E}}} where E, (b,), :fresh, "allocates an empty array")
     t(Array, Tuple{Type{<:Array{E}},Array{E}} where E, (b,), -1, "copies the elements to a new array")
     t(vect, Tuple{Vararg{E}} where E, (:link,), :link, "allocates an array of its arguments")
@@ -569,7 +578,7 @@ function _borrowck_table!()
     t(vcat, Tuple{Vararg{Union{_BNum,Vector{<:_BNum}}}}, (b,), :fresh, "allocates an array of numbers")
     t(hvcat, Tuple{Tuple{Vararg{Int}},Vararg{_BNum}}, (b,), :fresh, "allocates a matrix of numbers")
     t(vcat, Tuple{Vararg{Vector{E}}} where E<:_BStr, (b,), :fresh, "allocates an array of strings")
-    t(collect, Tuple{_BRange}, (b,), :fresh, "allocates an array of integers")
+    t(collect, Tuple{_BRange}, (b,), :fresh, "allocates an array of integers; their number is known not to overflow")
     t(collect, Tuple{Array}, (b,), -1, "copies the elements to a new array")
     t(collect, Tuple{String}, (b,), :fresh, "allocates an array of characters")
     t(reshape, Tuple{Array,Vararg{Union{Int,Colon}}}, (b,), 1, "checks the length; the result shares the buffer")
@@ -688,8 +697,8 @@ function _borrowck_table!()
     # A vector that shares the buffer could change the string later, so all of them are taken
     t(String, Tuple{Type{String},Vector{UInt8}}, (:move,), :fresh, "takes the buffer of the vector, or copies it")
     t(IOBuffer, Tuple{Type{IOBuffer}}, (b,), :fresh, "allocates a buffer")
-    t(take!, Tuple{IOBuffer}, (m,), 1, "takes the contents, which may be the array that the buffer was made from")
-    t(takestring!, Tuple{IOBuffer}, (m,), :fresh, "takes the contents, and leaves nothing of them in the buffer")
+    t(take!, Tuple{IOBuffer}, (m,), :fresh, "takes the contents, and leaves nothing of them in the buffer; it was not made from an array")
+    t(takestring!, Tuple{IOBuffer}, (m,), :fresh, "takes the contents, and leaves nothing of them in the buffer; it was not made from an array")
     for f in (print, println)
         t(f, Tuple{IOBuffer,Vararg{_BPrint}}, (m, b), :fresh, "prints values of Base to a buffer")
     end
@@ -721,7 +730,7 @@ function _borrowck_table!()
     for f in (wait, notify, reset)
         t(f, Tuple{Threads.Event}, (b,), :fresh, "synchronized")
     end
-    t(schedule, Tuple{Task}, (m,), 1, "starts a task, throws if it was started already")
+    t(schedule, Tuple{Task}, (m,), 1, "starts a task that the same method created, once")
     t(Threads._spawn_set_thrpool, Tuple{Task,Symbol}, (m, b), :fresh, "sets the thread pool of a task")
     t(istaskdone, Tuple{Task}, (b,), :fresh, "reads the state atomically")
     t(istaskfailed, Tuple{Task}, (b,), :fresh, "reads the state atomically")
@@ -753,10 +762,12 @@ function _borrowck_table!()
         t(f, Tuple{G}, (), :fresh, "", model = _model_sum)
     end
     t(mapreduce, Tuple{Any,Union{typeof(+),typeof(*),typeof(min),typeof(max)},X}, (), :fresh, "", model = _model_mapreduce)
-    for f in (any, all, count)
-        t(f, Tuple{Any,X}, (), :fresh, "", model = _model_test)
-        t(f, Tuple{G}, (), :fresh, "", model = _model_test)
+    for f in (any, all)
+        t(f, Tuple{Any,X}, (), :fresh, "", model = _model_anyall)
+        t(f, Tuple{G}, (), :fresh, "", model = _model_anyall)
     end
+    t(count, Tuple{Any,X}, (), :fresh, "", model = _model_test)
+    t(count, Tuple{G}, (), :fresh, "", model = _model_test)
     t(findfirst, Tuple{Any,_BArr}, (), :fresh, "", model = _model_test)
     t(filter, Tuple{Any,Vector}, (), :fresh, "", model = _model_filter)
     for K in (NamedTuple{(:by,)}, NamedTuple{(:by, :rev),<:Tuple{Any,Bool}}, NamedTuple{(:rev, :by),<:Tuple{Bool,Any}})
@@ -780,8 +791,14 @@ function _borrowck_table!()
         push!(Compiler.BCK_SYNC, unwrap_unionall(T).name)
     end
     push!(Compiler.BCK_FINALIZED, unwrap_unionall(Owned).name)
-    for T in (Array, GenericMemory, GenericMemoryRef, SubArray, ReshapedArray, ReinterpretArray, BitArray, Dict, IdDict, SubString, Owned)
+    for T in (Array, GenericMemory, GenericMemoryRef, SubArray, ReshapedArray, ReinterpretArray, BitArray, Dict, IdDict, SubString, Owned,
+              GenericIOBuffer, Locked, LazyString)
         push!(Compiler.BCK_GUARDED, unwrap_unionall(T).name)
+    end
+    append!(Compiler.BCK_FIELDS, Tuple{Any,Symbol}[(unwrap_unionall(RefValue).name, :x), (Core.Box.name, :contents), (Task.name, :sticky),
+                                                   (unwrap_unionall(Threads.Atomic).name, :value)])
+    for T in (Complex, Pair, CartesianIndex, Some)
+        push!(Compiler.BCK_PLAIN_TYPES, unwrap_unionall(T).name)
     end
     append!(Compiler.BCK_SHRINK, Any[pop!, popfirst!, resize!, empty!, deleteat!])
     append!(Compiler.BCK_WAITING, Any[Task, WaitEntry1, WaitEntry2, WaitEntryN])
