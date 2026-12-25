@@ -510,7 +510,8 @@ const _BIndex = Union{Int,CartesianIndex}
 
 function _borrowck_table!()
     Compiler.eval(:(empty!(BCK_TRUSTED); empty!(BCK_SPECIAL); empty!(BCK_SYNC); empty!(BCK_FINALIZED); empty!(BCK_GUARDED); empty!(BCK_SHRINK);
-                    empty!(BCK_WAITING); empty!(BCK_FIELDS); empty!(BCK_PLAIN_TYPES)))
+                    empty!(BCK_WAITING); empty!(BCK_FIELDS); empty!(BCK_PLAIN_TYPES);
+                    empty!(BCK_MAKERS); empty!(BCK_FREE_TYPES); empty!(BCK_TASK_SETUP)))
     T = Compiler.BCK_TRUSTED
     # Tuple of the argument types, without the function, but with the type for a constructor
     function t(f, @nospecialize(sig), modes, @nospecialize(ret), reason::String; model=nothing)
@@ -775,6 +776,62 @@ function _borrowck_table!()
         t(Core.kwcall, Tuple{K,typeof(sort),Vector}, (), :fresh, "", model = _model_sorted)
     end
 
+    # Functions that return something on whose fields functions of Base rely, a range for example, and that are known to make only proper
+    # values, for any arguments of these types that are proper. With `counted`, a length is computed of each range in the arguments,
+    # and the result is only proper if that does not wrap around.
+    function p(f, @nospecialize(sig); counted::Bool=false)
+        q = unwrap_unionall(sig)::DataType
+        push!(Compiler.BCK_MAKERS, Pair{Any,Bool}(rewrap_unionall(Tuple{f isa Type ? Type{<:f} : typeof(f),q.parameters...}, sig), counted))
+        nothing
+    end
+    # The constructors compute the last element of a range, or replace a negative length by 0. What others compute goes through them.
+    R = _BRange
+    for S in (Tuple{_BNum,_BNum}, Tuple{_BNum,_BNum,_BNum}, Tuple{Char,Char}, Tuple{Char,Int,Char})
+        p(:, S)
+    end
+    p(UnitRange, Tuple{Int,Int}); p(UnitRange, Tuple{R})
+    p(StepRange, Tuple{Int,Int,Int}); p(StepRange, Tuple{R})
+    p(OneTo, Tuple{_BInt}); p(oneto, Tuple{_BInt})
+    p(range, Tuple{_BNum,_BNum})
+    for K in (:length, :stop, :step)
+        p(Core.kwcall, Tuple{NamedTuple{(K,),<:Tuple{_BNum}},typeof(range),_BNum})
+        K === :stop || p(Core.kwcall, Tuple{NamedTuple{(K,),<:Tuple{_BNum}},typeof(range),_BNum,_BNum})
+    end
+    p(reverse, Tuple{R}); p(Iterators.reverse, Tuple{R})
+    p(intersect, Tuple{R,R})
+    p(getindex, Tuple{R,R}) # checks that the second is in the bounds of the first
+    # arguments that are taken as sizes or as they are
+    p(LinearIndices, Tuple{Tuple{Vararg{Union{Int,OneTo{Int}}}}})
+    p(CartesianIndices, Tuple{Tuple{Vararg{Union{Int,OneTo{Int},UnitRange{Int}}}}})
+    for f in (axes, eachindex, keys)
+        p(f, Tuple{Tuple})
+    end
+    p(eachindex, Tuple{CartesianIndices{N,<:Tuple{Vararg{Union{OneTo{Int},UnitRange{Int}}}}} where N})
+    for f in (axes, eachindex, keys, pairs, LinearIndices, CartesianIndices)
+        p(f, Tuple{R}; counted=true)
+    end
+    p(axes, Tuple{R,Int}; counted=true)
+    # these only wrap their arguments, or return a part of them
+    for f in (enumerate, zip, Iterators.product, Iterators.take, Iterators.drop, Iterators.filter, Iterators.takewhile,
+              Iterators.dropwhile, Iterators.map, Iterators.flatten, Iterators.repeated, Iterators.cycle, Pair, RefValue)
+        p(f, Tuple{Vararg{Any}})
+    end
+    for f in (first, last, identity, iterate, indexed_iterate)
+        p(f, Tuple{Tuple,Vararg{Int}})
+    end
+    p(getindex, Tuple{Tuple,Int}); p(getindex, Tuple{NamedTuple,Union{Int,Symbol}})
+    p(indexed_iterate, Tuple{Pair,Vararg{Int}})
+    p(NamedTuple, Tuple{Tuple})
+    p(identity, Tuple{Any})
+    p(convert, Tuple{Type{T},T} where T)
+    p(eachsplit, Tuple{_BStr}); p(eachsplit, Tuple{_BStr,Union{Char,_BStr}})
+    p(codeunits, Tuple{_BStr})
+    # Types of Base that have no invariant of their own
+    for T in (Rational, Fix, ComposedFunction, Returns)
+        push!(Compiler.BCK_FREE_TYPES, unwrap_unionall(T).name)
+    end
+
+    append!(Compiler.BCK_TASK_SETUP, Any[Threads._spawn_set_thrpool, istaskstarted, istaskdone, istaskfailed])
     Compiler.BCK_GUARD[] = _borrowck_guard
     S = Compiler.BCK_SPECIAL
     for (f, s) in Any[getproperty => :getproperty, setproperty! => :setproperty, rethrow => :rethrow,

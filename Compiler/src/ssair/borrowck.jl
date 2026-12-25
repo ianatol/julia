@@ -32,6 +32,9 @@ const BCK_SYNC = Any[]                      # `TypeName`s of synchronized types 
 const BCK_WAITING = Any[]                   # types of tasks and their entries in queues, see `bck_own_type`
 const BCK_FIELDS = Tuple{Any,Symbol}[]       # the fields of types of Base that anybody can use, though the objects can change
 const BCK_PLAIN_TYPES = Any[]               # `TypeName`s of types of Base that are proper values with any bits in their fields
+const BCK_MAKERS = Pair{Any,Bool}[]         # signatures of functions of Base whose results are proper, see `bck_is_maker`
+const BCK_FREE_TYPES = Any[]                # `TypeName`s of types of Base without an invariant of their own, see `bck_is_free`
+const BCK_TASK_SETUP = Any[]                # functions that may see a task before it is started, as they neither start nor keep it
 const BCK_GUARD = RefValue{Any}(:none)    # the function that annotated methods call first, see `abstract_call_known`
 # To collect the reasons for everything that was refused, also what only costs a hint: set this to a vector, which gets
 # `signature => reason`. Each reason starts with one of a few fixed phrases, the `BCK_WHY_` constants, so they can be counted.
@@ -1337,7 +1340,13 @@ function bck_table_fn!(prog::BckProgram, e::BckTrusted, argtypes::Vector{Any}, @
     return fn
 end
 
-bck_is_finalized(@nospecialize t) = (t = unwrap_unionall(widenconst(t)); isa(t, DataType) && contains_is(BCK_FINALIZED, t.name))
+function bck_is_finalized(@nospecialize t)
+    for u in uniontypes(unwrap_unionall(widenconst(t)))
+        u = unwrap_unionall(u)
+        isa(u, DataType) && contains_is(BCK_FINALIZED, u.name) && return true
+    end
+    return false
+end
 
 bck_callee_name(@nospecialize ft) = begin
     f = singleton_type(ft)
@@ -1949,8 +1958,8 @@ function bck_has_pointer(@nospecialize U)
     U = unwrap_unionall(U)
     isa(U, DataType) && !isabstracttype(U) && !bck_is_base(U.name.module) || return false
     (isbitstype(U) || Base.startswith(Base.String(U.name.name), "#")) && return false
-    for t in U.types
-        isa(t, Type) && t !== Bottom && t <: Ptr && return true
+    for t in U.types, u in uniontypes(t)
+        isa(u, Type) && u !== Bottom && u <: Ptr && return true
     end
     return false
 end
@@ -2056,7 +2065,7 @@ function bck_getfield!(st::BckExtract, args::Vector{Any}, dst::Int)
     ts = uniontypes(unwrap_unionall(xt))
     if !isa(bck_type(st, SSAValue(st.idx)), Const)
         for t in ts
-            bck_is_field(st, t, fc) || return bck_bad!(st, :unsupported, bck_field_msg(t, fc, "used"), args)
+            bck_is_field(st, t, args[3]) || return bck_bad!(st, :unsupported, bck_field_msg(t, fc, "used"), args)
         end
     end
     v = bck_use!(st, x)
@@ -2068,7 +2077,7 @@ function bck_getfield!(st::BckExtract, args::Vector{Any}, dst::Int)
         bck_kind(t) === BCK_PLAIN && continue
         if contains_is(BCK_GUARDED, t.name) && !(bck_is_array(t) || bck_is_memoryref(t) || t <: Base.SubArray)
             f = isa(fc, Const) ? try_compute_fieldidx(t, fc.val) : nothing
-            f !== nothing && bck_kind(fieldtype(t, f)) !== BCK_TRACKED && !(fieldtype(t, f) <: Ptr) ||
+            f !== nothing && bck_kind(fieldtype(t, f)) !== BCK_TRACKED && !hasintersect(fieldtype(t, f), Ptr) ||
                 return bck_bad!(st, :unsupported, bck_field_msg(t, fc, "used"), args)
         end
         t === Task && return bck_bad!(st, :unsupported, "a field of a task is read; use `fetch`, `wait` or `istaskdone`", args)
@@ -2093,9 +2102,10 @@ end
 
 # Objects of Base that can change have fields that belong together, and functions of Base rely on that. Code of others uses only
 # those fields that are listed, as nothing depends on them.
-function bck_is_field(st::BckExtract, @nospecialize(t), @nospecialize(fc), write::Bool=false)
+function bck_is_field(st::BckExtract, @nospecialize(t), @nospecialize(name_), write::Bool=false)
     t = unwrap_unionall(t)
     isa(t, DataType) && !isabstracttype(t) && ismutabletype(t) && bck_is_base(t.name.module) || return true
+    fc = bck_type(st, name_)
     f = isa(fc, Const) ? try_compute_fieldidx(t, fc.val) : nothing
     known = f === nothing ? nothing : fieldname(t, f)
     if known !== nothing
@@ -2104,7 +2114,8 @@ function bck_is_field(st::BckExtract, @nospecialize(t), @nospecialize(fc), write
         end
         # There is only one way to use a `Locked`
         contains_is(BCK_SYNC, t.name) && (write || t.name === Base.Locked.body.name) && return false
-        bck_is_base((st.fn.mi::MethodInstance).def::Method) && return true
+        # Base knows what it does if the name is in its code, and was not given to it
+        bck_is_base((st.fn.mi::MethodInstance).def::Method) && (isa(name_, QuoteNode) || isa(name_, Int)) && return true
     end
     return false
 end
@@ -2129,19 +2140,28 @@ function bck_write_effect!(st::BckExtract, @nospecialize(x), @nospecialize(w), a
     return
 end
 
-function bck_setfield!(st::BckExtract, args::Vector{Any}, dst::Int)
-    x, w = args[2], args[4]
-    t = bck_object_type(st, x)
+# Why this code may not change the field `args[3]` of `args[2]`, or `nothing`
+function bck_not_settable(st::BckExtract, args::Vector{Any})
+    t = bck_object_type(st, args[2])
     fc = bck_type(st, args[3])
     f = t !== nothing && isa(fc, Const) ? try_compute_fieldidx(t, fc.val) : nothing
-    if f === nothing
-        return bck_bad!(st, :unsupported, "an unknown field, or one of an object of unknown type, is changed", args)
-    end
-    bck_is_field(st, t, fc, true) || return bck_bad!(st, :unsupported, bck_field_msg(t, fc, "changed"), args)
-    contains_is(BCK_GUARDED, (t::DataType).name) && return bck_bad!(st, :unsupported, bck_field_msg(t, fc, "changed"), args)
+    f === nothing && return "an unknown field, or one of an object of unknown type, is changed"
+    (!bck_is_field(st, t, args[3], true) || contains_is(BCK_GUARDED, (t::DataType).name)) && return bck_field_msg(t, fc, "changed")
     bck_has_pointer(t) &&
-        return bck_bad!(st, :unsupported, bck_str("a field of a `", t, "` is changed. It has a pointer, so only functions with `@own trusted=:reason` may do that"), args)
-    t === Task && fieldname(t, f) !== :sticky && return bck_bad!(st, :unsupported, "a field of a task is changed", args)
+        return bck_str("a field of a `", t, "` is changed. It has a pointer, so only functions with `@own trusted=:reason` may do that")
+    if t === Task
+        fieldname(t, f) === :sticky || return "a field of a task is changed"
+        bck_unstarted(st, st.idx, args[2]) || return "a task that may have been started: its field `sticky` is changed"
+    end
+    return nothing
+end
+
+function bck_setfield!(st::BckExtract, args::Vector{Any}, dst::Int)
+    x, w = args[2], args[4]
+    why = bck_not_settable(st, args)
+    why === nothing || return bck_bad!(st, :unsupported, why, args)
+    t = bck_object_type(st, x)::DataType
+    f = try_compute_fieldidx(t, (bck_type(st, args[3])::Const).val)::Int
     bck_write_effect!(st, x, w, isfieldatomic(t, f), args)
     if dst > 0
         q = bck_use!(st, w)
@@ -2174,7 +2194,7 @@ function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{A
             v = bck_lookup(st, args[3])
             t = widenconst(st.ir.stmts[idx][:type])
             v > 0 && st.fn.ptrk[v] != -1 && t !== Bottom && t <: Ptr && bck_cast!(st, idx, args[3])
-            bck_keeps_invariants(st, t) || return bck_bad!(st, :unsupported, bck_bits_msg(t), args)
+            bck_any_bits_fine(t) || bck_is_named(st, args[2]) || return bck_bad!(st, :unsupported, bck_bits_msg(t), args)
         end
         return bck_fresh!(st, dst)
     elseif f === Core.getfield
@@ -2241,21 +2261,121 @@ function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{A
     return bck_bad!(st, :unsupported, bck_str("the builtin `", f, "` is not supported"), args)
 end
 
-# Code of others makes values of Base types only with functions for everybody, which check what they are given
-function bck_keeps_invariants(st::BckExtract, @nospecialize t)
-    bck_is_base((st.fn.mi::MethodInstance).def::Method) && return true
+# Can these bits be made a value of type `t`? (That a `Bool` is made from a number is common, and they are 0 or 1 in practice.)
+function bck_any_bits_fine(@nospecialize t)
     for u in uniontypes(t)
         u = unwrap_unionall(u)
-        u === Bool || isa(u, DataType) && u <: Ptr || bck_undef_fine(u) || return false
+        u === Bool || isa(u, DataType) && (u <: Ptr || !isabstracttype(u)) && (u <: Ptr || bck_undef_fine(u)) || return false
     end
     return true
 end
+
+# Is the operand `x` the name of a constant of Base in the code of a method of Base? Then whoever wrote this method knows which function
+# or type it is, and what to give to it. It is not if it comes from an argument, a captured value or a type parameter.
+function bck_is_named(st::BckExtract, @nospecialize x)
+    bck_is_base((st.fn.mi::MethodInstance).def::Method) || return false
+    x = bck_base(st, x)
+    isa(x, SSAValue) && (x = st.ir[x][:stmt])
+    # `F{T}(...)` names the type, whatever `T` is
+    isexpr(x, :call) && length(x.args) >= 2 && singleton_type(bck_type(st, x.args[1])) === Core.apply_type && return bck_is_named(st, x.args[2])
+    return isa(x, GlobalRef) && bck_is_base(x.mod) && isa(bck_type(st, x), Const)
+end
+
+# Is a value of this type proper whatever is in its fields, as long as these are proper values of their types? Unlike `bck_undef_fine`
+# this is about values that some function made, so a `Bool` is one, and references are not null.
+function bck_is_free(@nospecialize(t), depth::Int=0)
+    depth > 20 && return false
+    t === Bottom && return true
+    isa(t, Union) && return bck_is_free(t.a, depth + 1) && bck_is_free(t.b, depth + 1)
+    isType(t) && return true
+    isa(t, DataType) || return false
+    (t === DataType || t === Bool || t === Symbol || t === String || t === Char || t <: Ptr || issingletontype(t)) && return true
+    isconcretetype(t) && !ismutabletype(t) || return false
+    n = t.name
+    isprimitivetype(t) && return t <: Base._BNum || !bck_is_base(n.module)
+    n === Tuple.name || n === Core.NamedTuple.body.body.name || contains_is(BCK_PLAIN_TYPES, n) || contains_is(BCK_FREE_TYPES, n) || !bck_is_base(n.module) || return false
+    for i = 1:fieldcount(t)
+        bck_is_free(fieldtype(t, i), depth + 1) || return false
+    end
+    return true
+end
+
+# Is the call of this signature, with the operands `args`, one of a function of Base that is known to return proper values, for any
+# arguments that are proper values? Some need in addition that the length of a range in the arguments does not wrap around.
+# Returns `nothing` for one that is not listed, or whether what it needs is known.
+function bck_is_maker(st::BckExtract, @nospecialize(sig), args::Vector{Any})
+    listed = false
+    for (s, _) in BCK_MAKERS
+        sig <: s && (listed = true; break)
+    end
+    # If one entry needs more, then all that overlap with it do
+    for (s, counted) in BCK_MAKERS
+        counted && hasintersect(sig, s) || continue
+        ps = (unwrap_unionall(sig)::DataType).parameters
+        for i = 2:length(ps)
+            p = ps[i]
+            hasintersect(isvarargtype(p) ? unwrapva(p) : p, Base.AbstractRange) || continue
+            i <= length(args) && !isvarargtype(p) && bck_range_counted(st, args[i], p, true) || return false
+        end
+        return listed
+    end
+    return listed ? true : nothing
+end
+
+# Why the result of this call of a method of Base need not be a proper value, or `nothing`. If the call is `pure`, then nobody looks at
+# the code of the method, else it is checked as a part of the program.
+function bck_not_proper(st::BckExtract, idx::Int, args::Vector{Any}, match::MethodMatch, edge, pure::Bool)
+    t = st.ir.stmts[idx][:type]
+    isa(t, Const) && return bck_proper_value(t.val) ? nothing : bck_bits_msg(typeof(t.val))
+    t = widenconst(t)
+    bck_is_free(t) && return nothing
+    isa(edge, CodeInstance) && isdefined(edge, :rettype) && (t = widenconst(edge.rettype); bck_is_free(t)) && return nothing
+    sig = match.spec_types
+    known = bck_is_maker(st, sig, args)
+    known === true && return nothing
+    name = match.method.name
+    known === false && return bck_str(BCK_WHY_LENGTH, ": it may be too long to be counted, and then `", name, "` makes a range with a negative length")
+    # A method of Base that names the function knows what to give to it. Without a check of the code, the same is needed for each
+    # function in the arguments.
+    bck_is_named(st, args[1]) && (!pure || Base.all(a -> bck_is_named(st, a), bck_given_operands(args, sig))) && return nothing
+    bck_is_for_all(match.method) || return bck_str(BCK_WHY_INTERNAL, ": `", name, "` makes a `", t, "`, and may not check it")
+    return pure ? bck_str(BCK_WHY_UNLISTED, ": `", name, "` makes a `", t, "`, and is not known to return only proper ones") : nothing
+end
+const BCK_WHY_INTERNAL = "an internal function of Base"
+const BCK_WHY_UNLISTED = "a function of Base that is not listed"
+# The operands that are or may hold functions, except for the one that is called
+function bck_given_operands(args::Vector{Any}, @nospecialize(sig))
+    fs = Any[]
+    ps = (unwrap_unionall(sig)::DataType).parameters
+    for i = 2:max(length(args), length(ps))
+        p = ps[min(i, length(ps))]
+        bck_may_hold_function(isvarargtype(p) ? unwrapva(p) : p) && push!(fs, i <= length(args) ? args[i] : nothing)
+    end
+    return fs
+end
+function bck_may_hold_function(@nospecialize(t), depth::Int=0)
+    depth > 8 && return true
+    t === Bottom && return false
+    isa(t, Union) && return bck_may_hold_function(t.a, depth + 1) || bck_may_hold_function(t.b, depth + 1)
+    (isa(t, DataType) && isconcretetype(t)) || return true # includes `Type{T}`
+    t <: Union{Function,Type} && return true
+    (isprimitivetype(t) || t === String || t === Symbol) && return false
+    for p in t.parameters
+        isa(p, Type) || isa(p, Union{Int,Bool,Symbol}) || bck_is_field_names(p) || return true
+    end
+    for i = 1:fieldcount(t)
+        bck_may_hold_function(fieldtype(t, i), depth + 1) && return true
+    end
+    return false
+end
+bck_is_field_names(@nospecialize p) = isa(p, Tuple{Vararg{Symbol}})
+
 # Inference may have called such functions already. Do the ranges in this constant have the fields that their constructors make?
 function bck_proper_value(@nospecialize(x), depth::Int=0)
-    if isa(x, Base.OneTo{Int})
-        return x.stop >= 0
-    elseif isa(x, UnitRange{Int})
-        return x.stop >= x.start || x.stop === Base.sub_int(x.start, 1)
+    if isa(x, Base.OneTo)
+        return isa(x.stop, Base._BInt) && x.stop >= 0
+    elseif isa(x, UnitRange)
+        return isa(x.start, Base._BInt) && (x.stop >= x.start || x.stop === Base.unitrange_last(x.start, x.stop))
     elseif isa(x, StepRange{Int,Int})
         x.step == 0 && return false
         return x.stop === Base.steprange_last(x.start, x.step, x.stop)
@@ -2303,7 +2423,8 @@ function bck_call!(st::BckExtract, idx::Int, args::Vector{Any}, @nospecialize(in
         end
         if f === reinterpret && !(argtypes[end] <: AbstractArray)
             t = widenconst(st.ir.stmts[idx][:type])
-            bck_keeps_invariants(st, t) || return bck_bad!(st, :unsupported, bck_bits_msg(t), args)
+            bck_any_bits_fine(t) || length(args) == 3 && bck_is_named(st, args[1]) && bck_is_named(st, args[2]) ||
+                return bck_bad!(st, :unsupported, bck_bits_msg(t), args)
         end
         s = get(BCK_SPECIAL, f, nothing)
         s === nothing || (bck_special!(st, idx, s, f, args, argtypes, info, dst) && return)
@@ -2373,7 +2494,7 @@ function bck_is_pure(st::BckExtract, idx::Int, match::MethodMatch, edge::Union{N
     for p in t.parameters
         bck_kind(p) === BCK_TRACKED && return false
         q = isvarargtype(p) ? unwrapva(p) : p
-        isa(q, Type) && q !== Bottom && q <: Ptr && return false
+        isa(q, Type) && hasintersect(q, Ptr) && return false
         bck_kind(q) === BCK_SHARED && bck_may_change(q) && return false # it may read a field of it, such as the lock
         bck_base_types(p) || return false
     end
@@ -2398,31 +2519,34 @@ end
 function bck_is_for_all(m::Method)
     t = unwrap_unionall(m.sig)::DataType
     F = unwrap_unionall(t.parameters[1])
-    isa(F, DataType) && isType(F) && (F = unwrap_unionall(F.parameters[1]))
-    isa(F, DataType) || return false
     F === typeof(Core.kwcall) && length(t.parameters) >= 3 && (F = unwrap_unionall(t.parameters[3]))
+    isType(F) && (F = unwrap_unionall(type_parameter(F)))
     isa(F, DataType) || return false
     n = F.name
     name = F <: Function ? n.singletonname : n.name
-    return Base.ispublic(n.module, name) || contains_is(BCK_LOWERED, name)
+    (contains_is(BCK_LOWERED, name) || Base.ispublic(n.module, name)) && return true
+    # The name can be public in Base only
+    n.module === Core && Base.ispublic(Base, name) && isdefined(Base, name) || return false
+    x = getglobal(Base, name)
+    F <: Function && return x === F.instance
+    x = unwrap_unionall(x)
+    return isa(x, DataType) && x.name === n
 end
-const BCK_LOWERED = Symbol[:indexed_iterate, :literal_pow, :structdiff, :broadcasted, :dotgetproperty]
+const BCK_LOWERED = Symbol[:indexed_iterate, :literal_pow, :structdiff, :broadcasted, :materialize, :materialize!, :dotgetproperty,
+                           :Generator, :Filter, :Flatten, :Box]
 
 function bck_match_call!(st::BckExtract, idx::Int, call::Pair, match::MethodMatch, edge, dst::Int)
     prog = st.prog
+    args = Any[call.first..., call.second...]
     if bck_is_pure(st, idx, match, edge)
-        t = widenconst(st.ir.stmts[idx][:type])
-        name = match.method.name
-        bck_keeps_invariants(st, t) || bck_is_for_all(match.method) ||
-            return bck_bad!(st, :unsupported, bck_str("an internal function of Base: `", name, "` makes a `", t, "`, and may not check it"),
-                            Any[call.first..., call.second...])
+        why = bck_not_proper(st, idx, args, match, edge, true)
+        why === nothing || return bck_bad!(st, :unsupported, why, args)
         return bck_fresh!(st, dst)
     end
-    args = Any[call.first..., call.second...]
     # One case of a union split may be in the table
     ps = (unwrap_unionall(match.spec_types)::DataType).parameters
     if !isempty(ps) && !isvarargtype(ps[end]) && length(ps) == length(args) && !isa(match.spec_types, UnionAll)
-        f = singleton_type(bck_type(st, args[1]))
+        f = singleton_type(ps[1])
         types = Any[ps...]
         e = f === nothing ? nothing : bck_table_entry(prog, f, types)
         isa(e, String) && return bck_bad!(st, :unsupported, e, args, dst)
@@ -2430,12 +2554,19 @@ function bck_match_call!(st::BckExtract, idx::Int, call::Pair, match::MethodMatc
     end
     bck_inbounds(st, idx) && bck_violation!(st.fn, :bounds, idx,
         bck_str("`@inbounds` may turn off bounds checks in `", match.method.name, "`"))
+    if bck_is_base(match.method) && bck_method_meta(prog, match.method) === nothing
+        why = bck_not_proper(st, idx, args, match, edge, false)
+        why === nothing || return bck_bad!(st, :unsupported, why, args)
+    end
     mi = specialize_method(match)
     return bck_emit_call!(st, idx, OP_CALL, bck_callee!(prog, mi, :call, st.fn, idx; split=bck_split_args(st, mi, args)), args, dst)
 end
 
 function bck_trusted_call!(st::BckExtract, idx::Int, e::BckTrusted, args::Vector{Any}, argtypes::Vector{Any}, dst::Int)
     prog = st.prog
+    f = singleton_type(argtypes[1])
+    msg = bck_not_for_arguments(st, idx, f, args, argtypes)
+    msg === nothing || return bck_bad!(st, :unsupported, msg, args)
     if e.model !== nothing
         push!(prog.trusted, (bck_callee_name(argtypes[1]), Tuple{argtypes...}, e.model))
         caught = bck_catches(prog, Tuple{argtypes...}, GIVEN_CHECKED)
@@ -2447,15 +2578,8 @@ function bck_trusted_call!(st::BckExtract, idx::Int, e::BckTrusted, args::Vector
         callee = bck_callee!(prog, mi, :call, st.fn, idx; model=true, split=bck_split_args(st, mi, args))
         return bck_emit_call!(st, idx, OP_CALL, callee, args, dst, caught)
     end
-    f = singleton_type(argtypes[1])
-    msg = bck_not_for_arguments(st, idx, f, args, argtypes)
-    msg === nothing || return bck_bad!(st, :unsupported, msg, args)
     for t in argtypes
-        t <: Base.SubArray || continue
-        u = unwrap_unionall(t)
-        P = isa(u, DataType) ? u.parameters[3] : Any
-        isa(P, TypeVar) && (P = P.ub)
-        P <: Base.Matrix || push!(prog.views, (P, st.fn, idx))
+        bck_views!(prog, t, st.fn, idx)
     end
     contains_is(BCK_SHRINK, f) && push!(prog.shrinks, (argtypes[2], f))
     if f === iterate && length(argtypes) == 3 && !(argtypes[2] <: Union{AbstractArray,Base.AbstractString}) && !bck_is_state(st, args[2], args[3])
@@ -2469,17 +2593,29 @@ function bck_trusted_call!(st::BckExtract, idx::Int, e::BckTrusted, args::Vector
     return bck_emit_call!(st, idx, OP_CALL, fn, args, dst)
 end
 
+# Remember the arrays below the views that a value of type `t` may be
+function bck_views!(prog::BckProgram, @nospecialize(t), fn::BckFn, idx::Int)
+    for u in uniontypes(unwrap_unionall(t))
+        hasintersect(u, Base.SubArray) || continue
+        u = unwrap_unionall(u)
+        P = isa(u, DataType) && u.name === Base.SubArray.body.body.body.body.body.name ? u.parameters[3] : Any
+        isa(P, TypeVar) && (P = P.ub)
+        P <: Base.Matrix || push!(prog.views, (P, fn, idx))
+    end
+    return
+end
+
 # What entries of the table need of their arguments, besides the types. Returns why that is not known to hold.
 function bck_not_for_arguments(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{Any}, argtypes::Vector{Any})
     f === nothing && isType(argtypes[1]) && (f = type_parameter(argtypes[1]))
     if isa(f, Type)
         T = f
-        if T <: Array && length(argtypes) >= 2 && argtypes[2] === UndefInitializer
+        if T <: Array && length(argtypes) >= 2 && hasintersect(argtypes[2], UndefInitializer)
             for i = 3:length(args)
                 n = bck_type(st, args[i])
                 isa(n, Const) && n.val === 0 && return nothing
             end
-            bck_undef_eltype_fine(T) || return bck_undef_msg(bck_str("the elements of a new `", T, "`"))
+            bck_undef_eltype_fine(T) || bck_filled_next(st, idx, T) || return bck_undef_msg(bck_str("the elements of a new `", T, "`"))
         end
     elseif f === Base.similar
         T = widenconst(st.ir.stmts[idx][:type])
@@ -2488,9 +2624,9 @@ function bck_not_for_arguments(st::BckExtract, idx::Int, @nospecialize(f), args:
         n = bck_type(st, args[3])
         isa(n, Const) && n.val === 0 || bck_undef_eltype_fine(argtypes[2]) ||
             return bck_undef_msg(bck_str("the elements that `resize!` adds to a `", argtypes[2], "`"))
-    elseif f === Base.collect && argtypes[2] <: Base.AbstractRange
-        bck_range_counted(st, args[2], argtypes[2]) ||
-            return bck_str("the length of a range: it may be too long to be counted, and then `collect` writes outside of its result; ",
+    elseif f === Base.collect && hasintersect(argtypes[2], Base.AbstractRange)
+        bck_range_counted(st, args[2], argtypes[2], false) ||
+            return bck_str(BCK_WHY_LENGTH, ": it may be too long to be counted, and then `collect` writes outside of its result; ",
                            "write `[i for i in r]`, or give it a constant start or end")
     elseif f === Base.schedule || f === Threads._spawn_set_thrpool
         bck_unstarted(st, idx, args[2]) || return "a task that may have been started: only the method that created it can start it, once"
@@ -2501,15 +2637,31 @@ function bck_undef_eltype_fine(@nospecialize T)
     T = unwrap_unionall(T)
     return isa(T, DataType) && bck_is_array(T) && bck_undef_fine(T.parameters[1])
 end
+# Is the new array filled with a `Bool` by the next statement? That cannot throw, so nobody sees what was in the memory.
+function bck_filled_next(st::BckExtract, idx::Int, @nospecialize T)
+    T <: Base.Array{Bool} || return false
+    for i = idx+1:last(st.ir.cfg.blocks[block_for_inst(st.ir, idx)].stmts)
+        s = st.ir.stmts[i][:stmt]
+        (s === nothing || isa(s, GlobalRef)) && continue
+        return isexpr(s, :call, 3) && singleton_type(bck_type(st, s.args[1])) === Base.fill! && s.args[2] === SSAValue(idx) &&
+            widenconst(bck_type(st, s.args[3])) === Bool
+    end
+    return false
+end
 
-# `length` of a range of `Int` wraps around to 0 if it has all of them. Is it known to be another one?
-function bck_range_counted(st::BckExtract, @nospecialize(r), @nospecialize(t))
-    t <: Base.OneTo && return true
+const BCK_WHY_LENGTH = "the length of a range"
+
+# `length` of a range of `Int` is computed modulo 2^64. Is it known that this one has not exactly 2^64 elements, which gives 0, or with
+# `strict`, that it has less than 2^63, so that the result is right? A wrong result that is negative is good enough for a function that
+# checks it.
+function bck_range_counted(st::BckExtract, @nospecialize(r), @nospecialize(t), strict::Bool)
+    t <: Base.OneTo{Int} && return true
+    t <: Union{UnitRange{Int},StepRange{Int,Int}} || return false
     c = bck_type(st, r)
     if isa(c, Const)
         r = c.val
-        return isa(r, UnitRange{Int}) ? !(r.start == typemin(Int) && r.stop == typemax(Int)) :
-               isa(r, StepRange{Int,Int}) && !(r.step == 1 || r.step == -1)
+        isa(r, Union{UnitRange{Int},StepRange{Int,Int}}) && bck_proper_value(r) || return false
+        return bck_few(r.start, r.start, r.stop, r.stop, isa(r, UnitRange{Int}) ? 1 : r.step, strict)
     end
     r = bck_base(st, r)
     isa(r, SSAValue) || return false
@@ -2520,45 +2672,69 @@ function bck_range_counted(st::BckExtract, @nospecialize(r), @nospecialize(t))
     for i = 1:n
         widenconst(bck_type(st, s.args[i+1])) === Int || return false
     end
-    first, last = s.args[2], s.args[n+1]
-    up = bck_is_not(st, first, typemin(Int)) || bck_is_not(st, last, typemax(Int))
-    n == 2 && return up
+    lo, hi = bck_bounds(st, s.args[2])
+    lo2, hi2 = bck_bounds(st, s.args[n+1])
+    n == 2 && return bck_few(lo, hi, lo2, hi2, 1, strict)
     step = bck_type(st, s.args[3])
-    if isa(step, Const) && isa(step.val, Int)
-        step.val == 1 && return up
-        step.val == -1 || return true
-    end
-    # it can be 1 or -1
-    down = bck_is_not(st, first, typemax(Int)) || bck_is_not(st, last, typemin(Int))
-    return isa(step, Const) ? down : up && down
+    isa(step, Const) && return bck_few(lo, hi, lo2, hi2, step.val::Int, strict)
+    # A longer step gives fewer elements
+    return !strict && bck_few(lo, hi, lo2, hi2, 1, strict) && bck_few(lo, hi, lo2, hi2, -1, strict)
 end
-# Is the integer `x` never the smallest or largest one, `m`?
-function bck_is_not(st::BckExtract, @nospecialize(x), m::Int)
-    c = bck_type(st, x)
-    isa(c, Const) && return c.val !== m
-    x = bck_base(st, x)
-    isa(x, SSAValue) || return false
-    s = st.ir[x][:stmt]
-    isexpr(s, :call) || return false
-    for i = 2:length(s.args)
-        t = widenconst(bck_type(st, s.args[i]))
-        t === Int || t <: Base._BArr || t <: Base._BStr || return false
-    end
-    f = singleton_type(bck_type(st, s.args[1]))
-    if f === Base.length || f === Base.lastindex || f === Base.firstindex || f === Base.ncodeunits || f === Base.size
-        return m < 0 # they are not negative
-    elseif length(s.args) == 3 && f === (*)
-        m > 0 || return false # the largest one is odd
-        a, b = bck_type(st, s.args[2]), bck_type(st, s.args[3])
-        return isa(a, Const) && (a.val::Int) & 1 == 0 || isa(b, Const) && (b.val::Int) & 1 == 0
-    elseif length(s.args) == 3 && (f === Base.div || f === Base.rem || f === Base.mod)
-        b = bck_type(st, s.args[3])
-        return isa(b, Const) && !(b.val === -1 || b.val === 1)
-    end
-    return false
+# The same for all ranges with this step, a start in `lo:hi` and an end in `lo2:hi2`
+function bck_few(lo::T, hi::T, lo2::T, hi2::T, step::T, strict::Bool) where T<:Union{Int,Int8}
+    step == 0 && return true # throws
+    step == typemin(T) && return !strict
+    a, b = step > 0 ? (lo, hi2) : (lo2, hi)
+    b < a && return true # empty
+    d = Core.bitcast(unsigned(T), Core.Intrinsics.sub_int(b, a)) # the largest difference
+    strict || return !(d == typemax(d) && (step == 1 || step == -1))
+    return div(d, Core.bitcast(unsigned(T), step > 0 ? step : -step)) < Core.bitcast(unsigned(T), typemax(T))
 end
 
-# Is `x` a task that this method creates, which is started at most by this statement and not before it?
+# The smallest and the largest integer that `x`, an `Int`, may be
+function bck_bounds(st::BckExtract, @nospecialize(x))
+    all_ = (typemin(Int), typemax(Int))
+    c = bck_type(st, x)
+    isa(c, Const) && return (c.val::Int, c.val::Int)
+    x = bck_base(st, x)
+    isa(x, SSAValue) || return all_
+    s = st.ir[x][:stmt]
+    isexpr(s, :call) && length(s.args) >= 2 || return all_
+    f = singleton_type(bck_type(st, s.args[1]))
+    if f === Base.length || f === Base.lastindex || f === Base.ncodeunits || f === Base.size
+        t = widenconst(bck_type(st, s.args[2]))
+        return t !== Bottom && t <: Union{Base._BArr,Base._BStr} ? (0, typemax(Int)) : all_
+    elseif length(s.args) == 3 && (f === (*) || f === Base.div || f === Base.rem || f === Base.mod)
+        a, b = bck_type(st, s.args[2]), bck_type(st, s.args[3])
+        widenconst(a) === Int && widenconst(b) === Int || return all_
+        f === (*) && isa(a, Const) && ((a, b) = (b, a))
+        isa(b, Const) || return all_
+        return bck_bounds_by(f === (*) ? :* : f === Base.div ? :div : f === Base.rem ? :rem : :mod, b.val::Int)
+    end
+    return all_
+end
+# What `x * c`, `div(x, c)`, `rem(x, c)` and `mod(x, c)` can be, for any `x`
+function bck_bounds_by(f::Symbol, c::T) where T<:Union{Int,Int8}
+    m, n = typemin(T), typemax(T)
+    if f === :*
+        return c & T(1) == T(0) ? (m, n - T(1)) : (m, n) # an even number, also if it wraps around; the largest one is odd
+    elseif c == 0 # throws
+        return (m, n)
+    elseif f === :div
+        c == -1 && return (m, n) # for the smallest one it throws
+        x, y = div(m, c), div(n, c) # monotonic
+        return x < y ? (x, y) : (y, x)
+    elseif f === :rem # it has the sign of `x`, and is nearer to 0 than `c`
+        c == m && return (-n, n)
+        k = (c < 0 ? -c : c) - T(1)
+        return (-k, k)
+    else # it has the sign of `c`
+        return c < 0 ? (c + T(1), T(0)) : (T(0), c - T(1))
+    end
+end
+
+# Is `x` a task that this method creates, and is it certain that it was not started before the statement `idx`, which starts it or
+# changes it? So everything that this method does with it before, which includes a loop back to `idx`, has to be known.
 function bck_unstarted(st::BckExtract, idx::Int, @nospecialize(x))
     ir = st.ir
     x = bck_base(st, x)
@@ -2567,22 +2743,57 @@ function bck_unstarted(st::BckExtract, idx::Int, @nospecialize(x))
     isexpr(s, :call) && length(s.args) == 2 && bck_is_type_task(bck_type(st, s.args[1])) || return false
     made = block_for_inst(ir, x.id)
     here = block_for_inst(ir, idx)
+    caught = nothing
     for i = 1:length(ir.stmts)
         s = ir.stmts[i][:stmt]
-        isexpr(s, :call) && length(s.args) >= 2 && singleton_type(bck_type(st, s.args[1])) === Base.schedule || continue
-        bck_base(st, s.args[2]) === x || continue
-        # Can it run between the start of the task, `i`, and this statement, without another task in between?
+        (isa(s, PiNode) || isa(s, SSAValue)) && continue # the same task, see `bck_base`
+        used = false
+        for u in userefs(s)
+            y = u[]
+            isa(y, SSAValue) && bck_base(st, y) === x && (used = true)
+        end
+        used && !bck_is_task_setup(st, s, x) || continue
+        # Can this run after the task was made and before the statement `idx`?
         b = block_for_inst(ir, i)
         i < idx && b == here && return false
+        caught === nothing && (caught = bck_catch_blocks(st))
         for j in ir.cfg.blocks[b].succs
-            bck_leads_to(ir.cfg, j, here, made) && return false
+            bck_leads_to(ir.cfg, caught, j, here, made) && return false
+        end
+        for j in caught[b]
+            bck_leads_to(ir.cfg, caught, j, here, made) && return false
         end
     end
     return true
 end
 bck_is_type_task(@nospecialize t) = (t = isa(t, Const) ? t.val : isType(t) ? type_parameter(t) : nothing; t === Task)
+# Does this statement only look at the new task `x`, or change how it is started?
+function bck_is_task_setup(st::BckExtract, @nospecialize(s), x::SSAValue)
+    isexpr(s, :call) && length(s.args) >= 2 && bck_base(st, s.args[2]) === x || return false
+    for i = 1:length(s.args)
+        i == 2 || bck_base(st, s.args[i]) !== x || return false
+    end
+    f = singleton_type(bck_type(st, s.args[1]))
+    if f === Core.setfield! || f === Base.setproperty!
+        name = length(s.args) >= 4 ? bck_type(st, s.args[3]) : nothing
+        return isa(name, Const) && name.val === :sticky
+    end
+    return contains_is(BCK_TASK_SETUP, f)
+end
+# For each block, the handlers that an exception in it may lead to
+function bck_catch_blocks(st::BckExtract)
+    to = Vector{Int}[Int[] for _ = 1:length(st.ir.cfg.blocks)]
+    st.handlers === nothing && return to
+    for b = 1:length(to), i in st.ir.cfg.blocks[b].stmts
+        h = gethandler(st.handlers, i)
+        h === nothing && continue
+        dest = (st.ir.stmts[h.enter_idx][:stmt]::EnterNode).catch_dest
+        dest == 0 || dest in to[b] || push!(to[b], dest)
+    end
+    return to
+end
 # Is there a path from the start of block `a` to block `b` that does not go through `through`?
-function bck_leads_to(cfg::CFG, a::Int, b::Int, through::Int)
+function bck_leads_to(cfg::CFG, caught::Vector{Vector{Int}}, a::Int, b::Int, through::Int)
     seen = BitSet()
     work = Int[a]
     while !isempty(work)
@@ -2591,6 +2802,7 @@ function bck_leads_to(cfg::CFG, a::Int, b::Int, through::Int)
         x == b && return true
         push!(seen, x)
         append!(work, cfg.blocks[x].succs)
+        append!(work, caught[x])
     end
     return false
 end
@@ -2600,7 +2812,7 @@ end
 function bck_is_state(st::BckExtract, @nospecialize(c), @nospecialize(x))
     ir = st.ir
     c = bck_base(st, c)
-    same = widenconst(bck_type(st, c)) <: Base.SplitIterator
+    same = hasintersect(widenconst(bck_type(st, c)), Base.SplitIterator)
     # `c` can be a new object each time that its statement is executed. A value whose definition is strictly dominated by
     # that statement is newer than the object.
     same && !(isa(c, Argument) || isa(c, SSAValue)) && return false
@@ -2762,12 +2974,28 @@ function bck_part_of!(st::BckExtract, v::Int, shared::Bool)
 end
 
 function bck_emit_call!(st::BckExtract, idx::Int, kind::UInt8, fn::BckFn, args::Vector{Any}, dst::Int, caught::Bool=false)
+    if fn.mi !== nothing && kind === OP_CALL
+        why = bck_owned_undef(fn.mi::MethodInstance)
+        why === nothing || return bck_bad!(st, :unsupported, why, args)
+    end
     vs = bck_arguments!(st, idx, fn, args)
     if vs === nothing
         return bck_bad!(st, :unsupported, "this call is not checked", args)
     end
     bck_emit!(st, kind, max(dst, 0), vs; fn, a=Int(caught))
     return
+end
+
+# The elements of a new `Owned{T}` are not initialized either
+function bck_owned_undef(mi::MethodInstance)
+    F = unwrap_unionall((unwrap_unionall(mi.specTypes)::DataType).parameters[1])
+    isType(F) || return nothing
+    for T in uniontypes(unwrap_unionall(type_parameter(F)))
+        T = unwrap_unionall(T)
+        isa(T, DataType) && T.name === Base.Owned.body.name && !bck_undef_fine(T.parameters[1]) &&
+            return bck_undef_msg(bck_str("the elements of a new `", T, "`"))
+    end
+    return nothing
 end
 
 # f(xs...)
@@ -2856,10 +3084,8 @@ function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), 
         if na == 3 && argtypes[2] === Task && argtypes[4] === Bool # it has a method of its own
             fc = bck_type(st, args[3])
             isa(fc, Const) && fc.val === :sticky || return false
-            if !bck_unstarted(st, idx, args[2])
-                bck_bad!(st, :unsupported, "a task that may have been started: its field `sticky` is changed", args)
-                return true
-            end
+            why = bck_not_settable(st, args)
+            why === nothing || (bck_bad!(st, :unsupported, why, args); return true)
             bck_write_effect!(st, args[2], nothing, false, args)
             return true
         end
@@ -2874,6 +3100,8 @@ function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), 
             bck_setfield!(st, args, dst)
         else
             # setfield!(x, f, convert(ft, v))
+            why = bck_not_settable(st, args)
+            why === nothing || (bck_bad!(st, :unsupported, why, args); return true)
             r = findall(Tuple{typeof(convert),Type{ft},argtypes[4]}, method_table(st.prog.interp); limit=1)
             (r === nothing || length(r) != 1) && return false
             k = bck_kind(ft)
@@ -3068,9 +3296,8 @@ function bck_broadcast_views!(st::BckExtract, @nospecialize t)
         for p in t.parameters[4].parameters
             bck_broadcast_views!(st, p)
         end
-    elseif t <: Base.SubArray
-        P = t.parameters[3]
-        P <: Base.Matrix || push!(st.prog.views, (P, st.fn, st.idx))
+    else
+        bck_views!(st.prog, t, st.fn, st.idx)
     end
     return
 end
@@ -4452,25 +4679,97 @@ function bck_message(fn::BckFn, v::BckViolation)
 end
 
 # Can there be an `IOBuffer` in a value of this type?
-function bck_may_hold_buffer(@nospecialize(t), depth::Int=0)
+function bck_may_hold_buffer(@nospecialize(t), seen::IdSet{Any}=IdSet{Any}())
     t = unwrap_unionall(widenconst(t))
-    isa(t, Union) && return bck_may_hold_buffer(t.a, depth) || bck_may_hold_buffer(t.b, depth)
-    isvarargtype(t) && return !isdefined(t, :T) || bck_may_hold_buffer(t.T, depth)
+    isa(t, Union) && return bck_may_hold_buffer(t.a, seen) || bck_may_hold_buffer(t.b, seen)
+    isvarargtype(t) && return !isdefined(t, :T) || bck_may_hold_buffer(t.T, seen)
     bck_kind(t) === BCK_PLAIN && return false
-    (depth > 8 || !isa(t, DataType)) && return true
+    isa(t, DataType) || return true
     hasintersect(t, Base.GenericIOBuffer) && return true
-    (isabstracttype(t) || t === Task) && return true
     t === String && return false
+    (t in seen) && return false
+    (length(seen) > 100 || !isconcretetype(t) || t === Task) && return true
+    push!(seen, t)
     for p in t.parameters
-        isa(p, Union{Type,TypeVar}) && bck_may_hold_buffer(isa(p, TypeVar) ? p.ub : p, depth + 1) && return true
+        isa(p, Type) && bck_may_hold_buffer(p, seen) && return true
     end
     (bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t)) && return false
+    contains_is(BCK_SYNC, t.name) && bck_is_base(t.name.module) && return false # they also hold tasks and exceptions, but do not give them out
     t.name.module === Core && t.name !== Tuple.name && return true
-    bck_is_base(t.name.module) && return false
     for i = 1:fieldcount(t)
-        bck_may_hold_buffer(fieldtype(t, i), depth + 1) && return true
+        bck_may_hold_buffer(fieldtype(t, i), seen) && return true
     end
     return false
+end
+
+# `take!` and `takestring!` return the memory of the buffer. If the buffer was made from an array, then somebody else may have this
+# array. So each buffer has to be followed back to a call of `IOBuffer()`, and no trusted function of a user may get hold of one.
+function bck_check_buffers!(prog::BckProgram, entry::BckFn)
+    for i = 1:length(prog.fns)
+        f = prog.fns[i]
+        for b in f.blocks, op in b.ops
+            op.kind === OP_CALL || continue
+            g = op.fn::BckFn
+            g.mi === nothing && g.status === :trusted && length(g.argtypes) == 2 || continue
+            what = singleton_type(g.argtypes[1])
+            what === Base.take! || what === Base.takestring! || continue
+            why = bck_buffer_origin(prog, entry, f, op.args[2])
+            for h in prog.fns
+                why === nothing && h.status === :trusted && h.mi !== nothing && Base.any(bck_may_hold_buffer, h.argtypes) || continue
+                why = bck_str("the trusted function `", (h.mi.def::Method).name, "` may have changed it")
+            end
+            why === nothing || bck_violation!(f, :unsupported, op.idx, bck_str("a buffer from outside of the program: `", what,
+                "` returns its contents, which may be an array that somebody else has; ", why))
+        end
+    end
+    return nothing
+end
+# Where may the buffer in variable `v` of `fn` come from, other than from `IOBuffer()`? Returns `nothing` if that is all.
+function bck_buffer_origin(prog::BckProgram, entry::BckFn, fn::BckFn, v::Int)
+    todo = Tuple{BckFn,Int}[(fn, v)]
+    seen = IdDict{BckFn,BitSet}()
+    while !isempty(todo)
+        f, v = pop!(todo)
+        v > 0 || return "it comes from an unknown place"
+        vs = get!(BitSet, seen, f)::BitSet
+        v in vs && continue
+        push!(vs, v)
+        known = false
+        for k = 1:length(f.params)
+            f.params[k] == v || continue
+            f === entry && return "it is an argument of the entry point"
+            f.role === :call || return "it is an argument of a task or finalizer"
+            for g in prog.fns, b in g.blocks, op in b.ops
+                op.kind === OP_CALL && op.fn === f || continue
+                known = true
+                k <= length(op.args) || return "it comes from an unknown place"
+                push!(todo, (g, op.args[k]))
+            end
+        end
+        for b in f.blocks, op in b.ops
+            op.dst == v || continue
+            known = true
+            if op.kind === OP_COPY
+                for a in op.args
+                    push!(todo, (f, a))
+                end
+            elseif op.kind === OP_CALL
+                g = op.fn::BckFn
+                if g.status === :trusted
+                    g.mi === nothing && length(g.argtypes) == 1 && isType(g.argtypes[1]) && type_parameter(g.argtypes[1]) === Base.IOBuffer ||
+                        return bck_str("it comes from `", bck_fn_name(g), "`")
+                else
+                    for c in g.blocks
+                        c.term == 0x01 && push!(todo, (g, c.retv))
+                    end
+                end
+            else
+                return "it was taken out of another object"
+            end
+        end
+        known || return "it comes from an unknown place"
+    end
+    return nothing
 end
 
 """
@@ -4487,17 +4786,7 @@ function borrowck_program(mi::MethodInstance, world::UInt)
         end
     end
     bck_solve!(prog)
-    for f in prog.fns
-        isempty(f.argtypes) && continue
-        g = singleton_type(f.argtypes[1])
-        f.status === :trusted && f.mi === nothing && (g === Base.take! || g === Base.takestring!) || continue
-        if any(bck_may_hold_buffer, fn.argtypes) || any(x -> bck_may_hold_buffer(typeof(x)), prog.constants)
-            caller = f.caller === nothing ? fn : f.caller::BckFn
-            bck_violation!(caller, :unsupported, f.calleridx, bck_str("a buffer from outside of the program: `", g,
-                "` returns its contents, which may be an array that somebody else has"))
-        end
-        break
-    end
+    bck_check_buffers!(prog, fn)
     for f in prog.fns
         f.status === :trusted || f.ir === nothing || bck_check!(prog, f)
     end
