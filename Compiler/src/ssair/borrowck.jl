@@ -202,7 +202,8 @@ struct BckHint
 end
 
 mutable struct BckFn
-    const name::String
+    const sig                   # with `role` and `number`, this makes the name, see `bck_fn_name`
+    const number::Int           # position in `BckProgram.fns`
     const mi::Union{Nothing,MethodInstance}
     const role::Symbol          # :call, :spawn or :fin
     const status::Symbol        # :checked, :library, :model or :trusted
@@ -246,10 +247,10 @@ mutable struct BckFn
     names::Vector{Symbol}
 end
 
-function BckFn(name::String, mi::Union{Nothing,MethodInstance}, role::Symbol, status::Symbol, reason::String,
+function BckFn(@nospecialize(sig), number::Int, mi::Union{Nothing,MethodInstance}, role::Symbol, status::Symbol, reason::String,
                argtypes::Vector{Any}, isva::Bool, annotated::Bool, caller, calleridx::Int)
     n = length(argtypes)
-    fn = BckFn(name, mi, role, status, reason, argtypes, isva, annotated, caller, calleridx, nothing,
+    fn = BckFn(sig, number, mi, role, status, reason, argtypes, isva, annotated, caller, calleridx, nothing,
         Int[], Int[], Bool[], Bool[], Int[], Int[], Int[], zeros_int(n), fill!(Vector{Any}(undef, n), nothing),
         Int[i for i = 1:n], Symbol[], Any[], IdDict{Any,Int}(), Int[], BckBlock[],
         zeros_int(n), fill!(Vector{UInt8}(undef, n), M_BORROW), RET_NONE, true, false, false, false, false, false,
@@ -264,7 +265,7 @@ struct BckProgram{I<:AbstractInterpreter}
     bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries
     metas::IdDict{Method,Any}
     constants::Vector{Any}      # shared values that are literals or global constants
-    trusted::Vector{Any}        # what the proof relies on: (name, signature type, reason)
+    trusted::Vector{Any}        # what the proof relies on: (function or its name, signature type, reason or model)
     views::Vector{Tuple{Any,BckFn,Int}}     # use of a view of a `Vector`, whose type is given
     shrinks::Vector{Tuple{Any,Any}}         # calls that may shrink a `Vector`: (its type, function)
 end
@@ -534,11 +535,12 @@ function bck_is_default(prog::BckProgram, m::Method)
     return false
 end
 
-bck_fn_name(prog::BckProgram, @nospecialize(sig), role::Symbol) = begin
-    s = bck_str(sig)
-    role === :call || (s = bck_str(role, "_", s))
+# For the certificate and messages. It is only made on demand, because printing types takes longer than all of the analysis.
+function bck_fn_name(fn::BckFn)
+    s = bck_str(fn.sig)
+    fn.role === :call || (s = bck_str(fn.role, "_", s))
     s = bck_str(Base.join(Base.split(s), "_"))
-    return bck_str(s, "#", length(prog.fns) + 1)
+    return bck_str(s, "#", fn.number)
 end
 
 function bck_init_params!(fn::BckFn, split::BitSet=BitSet())
@@ -600,7 +602,7 @@ function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller,
     # The real functions behind these models allocate the result or check the length only once. (`foreach` does not.)
     unsteady = m.module === Base && (m.name === :_model_map || m.name === :_model_sum || m.name === :_model_test ||
                                      m.name === :_model_filter || m.name === :_model_sort!) && m.nargs >= 3
-    fn = BckFn(bck_fn_name(prog, mi.specTypes, role), mi, role, status, reason, bck_param_types(mi), m.isva,
+    fn = BckFn(mi.specTypes, length(prog.fns) + 1, mi, role, status, reason, bck_param_types(mi), m.isva,
                annotated, caller, idx)
     fn.unsteady = unsteady
     byrole[key] = fn
@@ -620,7 +622,7 @@ function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller,
         bck_link_params!(fn)
         fn.fins = fn.ret == RET_NEW && bck_is_finalized(rt)
         fn.done = true
-        push!(prog.trusted, (bck_str(m.name), mi.specTypes, reason))
+        push!(prog.trusted, (m.name, mi.specTypes, reason))
     end
     return fn
 end
@@ -659,10 +661,10 @@ function bck_table_fn!(prog::BckProgram, e::BckTrusted, argtypes::Vector{Any}, @
     key = Tuple{argtypes..., k === BCK_PLAIN ? Nothing : k === BCK_SHARED ? String : Any}
     fn = get(byrole::IdDict{Any,Any}, key, nothing)
     fn === nothing || return fn::BckFn
-    fn = BckFn(bck_fn_name(prog, Tuple{argtypes...}, :call), nothing, :call, :trusted, e.reason, copy(argtypes), false, true, caller, idx)
+    fn = BckFn(Tuple{argtypes...}, length(prog.fns) + 1, nothing, :call, :trusted, e.reason, copy(argtypes), false, true, caller, idx)
     byrole[key] = fn
     push!(prog.fns, fn)
-    push!(prog.trusted, (bck_str(bck_callee_name(argtypes[1])), Tuple{argtypes...}, e.reason))
+    push!(prog.trusted, (bck_callee_name(argtypes[1]), Tuple{argtypes...}, e.reason))
     bck_init_params!(fn)
     n = length(argtypes)
     modes = e.modes
@@ -1638,7 +1640,7 @@ end
 function bck_trusted_call!(st::BckExtract, idx::Int, e::BckTrusted, args::Vector{Any}, argtypes::Vector{Any}, dst::Int)
     prog = st.prog
     if e.model !== nothing
-        push!(prog.trusted, (bck_str(bck_callee_name(argtypes[1])), Tuple{argtypes...}, bck_str("does what `Base.", e.model, "` does")))
+        push!(prog.trusted, (bck_callee_name(argtypes[1]), Tuple{argtypes...}, e.model))
         mt = Any[argtypes...]
         mt[1] = Core.Typeof(e.model)
         r = findall(Tuple{mt...}, method_table(prog.interp); limit=1)
@@ -2940,7 +2942,7 @@ function bck_write(io, prog::BckProgram, entry::BckFn; stage::String="typed", fn
     p(@nospecialize(xs...)) = Base.println(io, xs...)
     p("borrowck 2")
     p("stage ", stage)
-    p("entry ", entry.name)
+    p("entry ", bck_fn_name(entry))
     for fn in fns
         fn.role === :fin && !(fn.status === :trusted) && isempty(fn.blocks) && continue
         bck_write_fn(io, prog, fn)
@@ -2953,7 +2955,7 @@ function bck_write_fn(io, prog::BckProgram, fn::BckFn)
     p(@nospecialize(xs...)) = Base.println(io, xs...)
     list(xs) = Base.join(xs, " ")
     region(v::Int) = bck_region(fn, v)
-    p("fn ", fn.name, " ", fn.status, fn.status === :trusted ? bck_str(" ", Base.join(Base.split(fn.reason), "_")) : "")
+    p("fn ", bck_fn_name(fn), " ", fn.status, fn.status === :trusted ? bck_str(" ", Base.join(Base.split(fn.reason), "_")) : "")
     modename(m::UInt8) = m === M_BORROW ? "borrow" : m === M_MUT ? "mut" : m === M_MOVE ? "move" : "fin"
     for i = 1:length(fn.params)
         fn.group[i] == i && p("region ", region(fn.params[i]), " ", modename(fn.mode[i]))
@@ -3028,14 +3030,14 @@ function bck_write_op(p, list, arg, fn::BckFn, op::BckOp)
     elseif k === OP_PTR;     p("ptr ", op.dst, " ", a[1])
     elseif k === OP_PACC;    p("pacc ", a[1], " ", op.a, " ", op.b, op.w ? " w" : " r")
     elseif k === OP_UNPRES;  p("unpres ", a[1])
-    elseif k === OP_FIN;     p("fin ", a[1], " ", (op.fn::BckFn).name)
+    elseif k === OP_FIN;     p("fin ", a[1], " ", bck_fn_name(op.fn::BckFn))
     elseif k === OP_RELEASE; p(list(Any["release", op.a, a...]))
     elseif k === OP_SPAWN || k === OP_CALL
         callee = op.fn::BckFn
         d = op.dst
         none = k === OP_CALL && callee.ret == RET_NONE
         vs = Any[callee.params[i] == 0 ? "_" : arg(a[i]) for i = 1:length(a)]
-        p(list(Any[k === OP_CALL ? "call" : "spawn", none || d == 0 ? "_" : d, callee.name, vs...]))
+        p(list(Any[k === OP_CALL ? "call" : "spawn", none || d == 0 ? "_" : d, bck_fn_name(callee), vs...]))
         # this case of a union split returns plain data
         none && d > 0 && p("alloc ", d)
     end
@@ -3218,6 +3220,12 @@ bck_has_meta(ir::IRCode) = begin
     return false
 end
 
+# The checker runs in the world of the rest of the compiler, so that later definitions do not invalidate its native code.
+# While the system image is built, that world does not have the parts of Base that the checker needs. Then, and if this is not
+# the compiler that Julia uses, the newest world is used. (Set this to `false` to try a changed checker with `Base.include`.)
+const BCK_IN_TYPEINF_WORLD = RefValue{Bool}(false) # set by `set_typeinf_world!`
+bck_world() = BCK_IN_TYPEINF_WORLD[] ? unsafe_load(cglobal(:jl_typeinf_world, UInt)) : get_world_counter()
+
 struct BorrowckState
     prog::BckProgram
     fn::BckFn
@@ -3297,7 +3305,7 @@ function borrowck_finish!(st::BorrowckState, ir::IRCode, sv::OptimizationState)
             continue
         end
         BCK_STATS[4] += 1
-        BCK_DEBUG[] && Core.println("borrowck: a hint in ", st.fn.name, " was removed: ", why)
+        BCK_DEBUG[] && Core.println("borrowck: a hint in ", bck_fn_name(st.fn), " was removed: ", why)
         ir.stmts[hint][:stmt] = bck_is_release(ir.stmts[hint][:stmt]) ? Int32(0) : nothing
     end
     return bck_resolve_finalizers!(st.prog, ir, sv)

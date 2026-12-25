@@ -411,10 +411,14 @@ Relative to the best of the increments that were tried, the hints give 0.6 to 0.
 and `batches`, so nearly all of the gain of the latter is available without annotations. With 4 threads, small increments are 1.2 to 3.5
 times slower than the default, and hints have no substitute.
 
-**What they cost.** The first annotated method that is compiled in a process takes about 1.5 s more, most of it to compile the checker,
-if that is not in the system image as native code. Programs that run for about a second are therefore slower as a whole, if they are not
-precompiled. This also happens in a precompiled package if dynamic dispatch reaches an annotated method that was not compiled before.
-After that, the first call of an annotated method takes about 1.8 times as long as without annotations. The hints are about 1 % of that.
+**What they cost.** The checker is in the system image as native code, whatever `JULIA_PRECOMPILE` is. `set_typeinf_world!` compiles its
+entry points, and the methods in `base/borrowck_precompile.jl` are checked while the image is built, which compiles what is reached
+by dynamic dispatch. It runs in the world of the rest of the compiler, so definitions in packages do not invalidate it. The first annotated
+method in a process therefore costs no more than the others: a few milliseconds at most for a small method.
+
+To compile an annotated method takes 1.1 to 1.6 times as long as without annotations for small methods. For the workloads in
+`test/borrowck/perf` together it is 2 times, and up to 3.6 times for one that calls many methods without a signature. Three quarters
+of that time are spent on their inference, which is repeated for each annotated method, since its results are not kept.
 
 Functions of LinearAlgebra, such as `*` and `mul!` for matrices, have no signatures, so code that uses them gets no hints for these arrays.
 

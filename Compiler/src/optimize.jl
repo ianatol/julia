@@ -1168,7 +1168,7 @@ function run_passes_ipo_safe(
     @pass "CC: COMPACT_1" ir = compact!(ir)
     # A method with an ownership signature is checked here, while its calls still have the names that signatures belong to
     checked = bck_has_meta(ir)
-    hinted = checked ? Core.invokelatest(borrowck_pass!, ir, sv)::Union{Nothing,BorrowckState} : nothing
+    hinted = checked ? Core.invoke_in_world(bck_world(), borrowck_pass!, ir, sv)::Union{Nothing,BorrowckState} : nothing
     hinted === nothing || (ir = hinted.ir)
     @pass "CC: INLINING"  ir = ssa_inlining_pass!(ir, sv.inlining, ci.propagate_inbounds)
     # @zone "CC: VERIFY 2" verify_ir(ir)
@@ -1180,7 +1180,7 @@ function run_passes_ipo_safe(
         @pass "CC: COMPACT_3" ir = compact!(ir, true)
     end
     if hinted !== nothing
-        ir = Core.invokelatest(borrowck_finish!, hinted, ir, sv)::IRCode
+        ir = Core.invoke_in_world(bck_world(), borrowck_finish!, hinted, ir, sv)::IRCode
     end
     if is_asserts()
         @zone "CC: VERIFY_3" begin

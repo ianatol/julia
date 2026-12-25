@@ -1784,3 +1784,28 @@ end
     @test_throws BoundsError checked_pointer([1], 2)
     @test_throws BoundsError checked_pointer([1], -1)
 end
+
+# The checker is in the system image as native code, and definitions that would invalidate it do not matter
+@testset "the checker is not compiled at run time" begin
+    script = """
+        struct MyInt <: Integer; x::Int; end
+        Base.:(==)(a::MyInt, b::Integer) = false
+        Base.isempty(::MyInt) = true
+        Base.convert(::Type{Int}, a::MyInt) = a.x
+        @borrowck function f(n::Int)
+            v = zeros(n)
+            for i in eachindex(v)
+                v[i] = i
+            end
+            w = v .* 2.0
+            return sum(w)
+        end
+        f(3) == 12.0 || exit(2)
+        """
+    mktemp() do path, _
+        @test success(Base.pipeline(`$(Base.julia_cmd()) --startup-file=no --trace-compile=$path -e $script`; stderr))
+        trace = readlines(path)
+        @test any(contains("Main.f"), trace)
+        @test filter(contains(r"bck_|borrowck|BorrowInterpreter"), trace) == []
+    end
+end

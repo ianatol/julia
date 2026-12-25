@@ -898,7 +898,7 @@ function check_program(@nospecialize(f), @nospecialize(types = Tuple{}); verifie
     match, _ = Compiler._findsup(tt, nothing, world)
     match === nothing && throw(ArgumentError("check_program: no unique method matches $tt"))
     mi = specialize_method(match)
-    prog, entry = Compiler.borrowck_program(mi, world)
+    prog, entry = invoke_in_world(Compiler.bck_world(), Compiler.borrowck_program, mi, world)::Tuple{Compiler.BckProgram,Compiler.BckFn}
     violations = BorrowCheckError[]
     lints = BorrowCheckError[]
     hints = @NamedTuple{func::String, variable::String, line::Int, finalizer::Bool}[]
@@ -931,7 +931,8 @@ function check_program(@nospecialize(f), @nospecialize(types = Tuple{}); verifie
             accepted && (status = :proven)
         end
     end
-    trusted = unique(Tuple{String,Any,String}[t for t in prog.trusted])
+    trusted = unique(Tuple{String,Any,String}[(string(f), sig, reason isa String ? reason : string("does what `Base.", reason, "` does"))
+                                              for (f, sig, reason) in prog.trusted])
     keys_ = [(t[1], string(t[2])::String) for t in trusted]
     trusted = trusted[sortperm(keys_)]
     name = string(match.method.name, _borrowck_sig(tt))

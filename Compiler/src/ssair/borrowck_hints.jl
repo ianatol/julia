@@ -832,7 +832,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
         bck_check!(prog, fn)
         isempty(fn.violations) && return
         if BCK_DEBUG[]
-            why = bck_str("borrowck: hints in ", fn.name, " are wrong: ", fn.violations[1].msg)
+            why = bck_str("borrowck: hints in ", bck_fn_name(fn), " are wrong: ", fn.violations[1].msg)
             buffers ? error(why) : Core.println(why)
         end
         empty!(fn.violations)
@@ -1463,11 +1463,13 @@ function bck_live_variables(ir::IRCode, gid, catchof, slots::IdDict{Int,Vector{I
         for b = nb:-1:1
             S = copy(atend[b])
             for s in ir.cfg.blocks[b].succs
-                T = copy(live[s])
+                T = live[s]
                 for i in ir.cfg.blocks[s].stmts # these get their value on the way
                     isa(ir.stmts[i][:stmt], PhiNode) || (ir.stmts[i][:stmt] === nothing && continue; break)
                     d = gid(SSAValue(i))
-                    d == 0 || delete!(T, d)
+                    d == 0 && continue
+                    T === live[s] && (T = copy(T))
+                    delete!(T, d)
                 end
                 union!(S, T)
             end

@@ -140,4 +140,18 @@ end
 
 @eval Base BUILDROOT = ""
 Base.Compiler.set_typeinf_world!()
+
+# Compile the borrow checker. This does not depend on JULIA_PRECOMPILE, like that of the rest of the compiler.
+let m = Module(:BorrowckWorkload), file = joinpath(@__DIR__, "borrowck_precompile.jl")
+    # not with `include`, which would add the file to the sources of Base
+    Base.include_string(m, read(file, String), file)
+    Base.Compiler.precompile_borrowck!(Base.invokelatest(getglobal, m, :WORKLOAD))
+    for name in Base.names(m; all=true)
+        f = Base.invokelatest(getglobal, m, name)
+        f isa Union{Function,Type} || continue
+        for method in Base.methods(f)
+            Base.moduleroot(method.module) === m && Base.delete_method(method)
+        end
+    end
+end
 end

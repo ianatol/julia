@@ -23,8 +23,64 @@ function set_typeinf_world!()
     # and compile that code without inference, which slows down all inference after.
     args = Any[compile_invalidated!, tls_world_age()]
     ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
+    args = Any[compile_borrowck!, tls_world_age()]
+    ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
     ccall(:jl_set_typeinf_func, Cvoid, (Any,), typeinf_ext_toplevel)
+    BCK_IN_TYPEINF_WORLD[] = true
     return nothing
+end
+
+# Infer and compile the borrow checker for `world`. The first compilation of the compiler does not
+# include it, since it needs a complete Base and is called with `Core.invoke_in_world`. It has its own
+# interpreter, so this includes another copy of inference.
+function compile_borrowck!(world::UInt)
+    I = BorrowInterpreter
+    for tt in Any[
+            Tuple{typeof(borrowck_pass!), IRCode, OptimizationState{NativeInterpreter}},
+            Tuple{typeof(borrowck_finish!), BorrowckState, IRCode, OptimizationState{NativeInterpreter}},
+            Tuple{typeof(borrowck_program), MethodInstance, UInt},
+            Tuple{typeof(typeinf_ircode), I, MethodInstance, Nothing},
+            Tuple{typeof(typeinf), I, InferenceState{I}},
+            Tuple{typeof(typeinf_edge), I, Method, Any, SimpleVector, InferenceState{I}, Bool, Bool, Bool}]
+        compile_matches!(tt, world)
+    end
+    return nothing
+end
+
+# Check these methods, given as pairs of a function and a tuple of argument types, to compile what is
+# only reached by dynamic dispatch. Nothing is stored for the methods themselves. To be called after
+# `set_typeinf_world!`.
+function precompile_borrowck!(entries::Vector{Any})
+    args = Any[check_methods!, entries, tls_world_age()]
+    ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))
+    return nothing
+end
+
+function check_methods!(entries::Vector{Any}, world::UInt)
+    for (f, types) in entries
+        tt = Tuple{Core.Typeof(f), (types::DataType).parameters...}
+        for match in _methods_by_ftype(tt, 1, world)::Vector
+            typeinf_frame(NativeInterpreter(world), specialize_method(match::MethodMatch), #=run_optimizer=#true)
+        end
+    end
+    return nothing
+end
+
+# Infer and compile all methods that match the signature `tt`. Returns whether there are any.
+function compile_matches!(@nospecialize(tt), world::UInt)
+    matches = _methods_by_ftype(tt, 10, world)::Vector
+    for m in matches
+        # remove any TypeVars from the intersection
+        m = m::MethodMatch
+        params = Any[m.spec_types.parameters...]
+        for i = 1:length(params)
+            params[i] = unwraptv(params[i])
+        end
+        mi = specialize_method(m.method, Tuple{params...}, m.sparams)
+        #isa_compileable_sig(mi) || println(stderr, "WARNING: inferring `", mi, "` which isn't expected to be called.")
+        typeinf_ext_toplevel(mi, world, isa_compileable_sig(mi) ? SOURCE_MODE_ABI : SOURCE_MODE_NOT_REQUIRED)
+    end
+    return !isempty(matches)
 end
 
 # Infer and compile for `world` all code that has native code in the current world but is
@@ -102,22 +158,7 @@ function bootstrap!()
             else
                 tt = Tuple{typeof(f), Vararg{Any}}
             end
-            matches = _methods_by_ftype(tt, 10, world)::Vector
-            if isempty(matches)
-                println(stderr, "WARNING: no matching method found for `", tt, "`")
-            else
-                for m in matches
-                    # remove any TypeVars from the intersection
-                    m = m::MethodMatch
-                    params = Any[m.spec_types.parameters...]
-                    for i = 1:length(params)
-                        params[i] = unwraptv(params[i])
-                    end
-                    mi = specialize_method(m.method, Tuple{params...}, m.sparams)
-                    #isa_compileable_sig(mi) || println(stderr, "WARNING: inferring `", mi, "` which isn't expected to be called.")
-                    typeinf_ext_toplevel(mi, world, isa_compileable_sig(mi) ? SOURCE_MODE_ABI : SOURCE_MODE_NOT_REQUIRED)
-                end
-            end
+            compile_matches!(tt, world) || println(stderr, "WARNING: no matching method found for `", tt, "`")
         end
         endtime = time()
         println("Base.Compiler ──── ", sub_float(endtime,starttime), " seconds")
