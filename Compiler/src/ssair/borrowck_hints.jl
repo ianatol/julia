@@ -364,7 +364,28 @@ struct BckCandidate
 end
 
 # The variables that hints are for, once each
-function bck_candidates(fn::BckFn)
+# The values that are undefined if the code came from some of the blocks before: a hint would read an array that is not there.
+# Phi nodes only have that on ways where the variable is not used.
+function bck_maybe_undefined(ir::IRCode)
+    U = BitSet()
+    undef(vals::Vector{Any}) = any(k -> !isassigned(vals, k) || undef(vals[k]), 1:length(vals))
+    undef(@nospecialize v) = isa(v, SSAValue) && v.id in U
+    changed = true
+    while changed
+        changed = false
+        for i = 1:length(ir.stmts)
+            i in U && continue
+            stmt = ir.stmts[i][:stmt]
+            u = isa(stmt, PhiNode) || isa(stmt, PhiCNode) ? undef(stmt.values) :
+                isa(stmt, UpsilonNode) ? !isdefined(stmt, :val) || undef(stmt.val) :
+                isa(stmt, PiNode) ? undef(stmt.val) : undef(stmt)
+            u && (push!(U, i); changed = true)
+        end
+    end
+    return U
+end
+
+function bck_candidates(fn::BckFn, undefined::BitSet)
     ir = fn.ir::IRCode
     # Variables of one class may be the same object. Others are not, unless one was loaded from somewhere.
     n = length(fn.parent)
@@ -404,6 +425,7 @@ function bck_candidates(fn::BckFn)
         bck_isssa(fn, v) && !fn.shared[v] && !fn.token[v] && fn.ptrk[v] == -1 || continue
         # A variable for these has its value earlier than the statement
         isa(ir.stmts[fn.ssa[v]][:stmt], Union{PhiCNode,UpsilonNode}) && continue
+        fn.ssa[v] in undefined && continue
         r = find(v)
         made[r] && !other[r] || continue
         t = bck_vartype(fn, v)
@@ -527,6 +549,7 @@ region dies, there is also a `release` in the certificate.
 function bck_place_hints!(prog::BckProgram, fn::BckFn)
     (fn.annotated && fn.status === :checked && fn.role === :call && isempty(fn.violations)) || return
     ir = fn.ir::IRCode
+    undefined = bck_maybe_undefined(ir)
     bad = BitSet(); fins = BitSet()
     bck_signature!(fn, bad, fins)
     # objects with finalizers in each region: a variable, and where the object is in its value
@@ -537,6 +560,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
             v = op.kind === OP_FIN ? op.args[1] : op.dst
             (v > 0 && bck_isssa(fn, v)) || continue
             isa(ir.stmts[fn.ssa[v]][:stmt], Union{PhiCNode,UpsilonNode}) && continue
+            fn.ssa[v] in undefined && continue
             r = bck_region(fn, v)
             (r == 0 || fn.pgroup[r] != 0 || r in bad) && continue
             paths = op.kind === OP_FIN ? BckFinPath[(Int[], 0)] :
@@ -548,7 +572,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
             end
         end
     end
-    cands = bck_candidates(fn)
+    cands = bck_candidates(fn, undefined)
     bck_reach_size(length(fn.parent) + 1, length(fn.blocks)) > BCK_MAX_REACH && empty!(cands)
     isempty(cands) && isempty(objects) && return
     bck_liveness!(fn)
@@ -1284,7 +1308,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 isa(f, IntrinsicFunction) && t !== Bottom && t <: Ptr && isempty(args) && (result = Int[ext])
                 f === Intrinsics.pointerref && isaddr(t) && (result = Int[args..., ext])
             else
-                incatch && push!(args, exc)
+                incatch && push!(args, exc, ext)
                 bck_join!(R, args, args)
             end
         elseif isexpr(stmt, :invoke) && !bck_is_finhint(stmt) && ir.stmts[i][:type] !== Bottom
@@ -1314,12 +1338,15 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
             else
                 mi = stmt.args[1]
                 isa(mi, CodeInstance) && (mi = get_ci_mi(mi))
-                incatch && push!(args, exc)
-                (isa(mi, MethodInstance) && isa(mi.def, Method) && bck_is_base(mi.def.module) && mi.def.name !== :_take! && !any(v -> v != exc && bck_can_refer(typeof_(v)), args)) ||
-                    bck_join!(R, args, args)
+                closed = isa(mi, MethodInstance) && isa(mi.def, Method) && bck_is_base(mi.def.module) &&
+                    (prog === nothing || bck_closed(prog::BckProgram, mi.specTypes))
+                plain = closed && (mi::MethodInstance).def.name !== :_take! && !any(v -> bck_can_refer(typeof_(v)), args)
+                incatch && push!(args, exc, ext)
+                plain && !incatch ||
+                    bck_join!(R, args, closed ? args : Int[args..., ext])
                 isa(mi, MethodInstance) && isa(mi.def, Method) && mi.def.name === :finalizer &&
                     any(v -> v != exc && bck_finalizer_reaches(typeof_(v)), args) && bck_join!(R, Int[kept], args)
-                if isa(mi, MethodInstance)
+                if closed
                     of = bck_base_result(mi, widenconst(ir.stmts[i][:type]), stmt.args[3:end], ir)
                     of === nothing || (result = Int[id(x) for x in of if id(x) != 0])
                 end
@@ -1331,7 +1358,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
             elseif contains_is(BCK_FOREIGN, name) || name === :jl_alloc_string
                 contains_is(BCK_FOREIGN_NEW, name) && !any(v -> bck_can_refer(typeof_(v)), args) && (result = Int[])
             else
-                incatch && push!(args, exc)
+                incatch && push!(args, exc, ext)
                 bck_join!(R, args, args)
                 # not known where this comes from
                 result = name === :malloc || name === :calloc ? Int[] : Int[args..., ext]

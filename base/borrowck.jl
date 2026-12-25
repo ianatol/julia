@@ -687,7 +687,7 @@ function _borrowck_table!()
     # A vector that shares the buffer could change the string later, so all of them are taken
     t(String, Tuple{Type{String},Vector{UInt8}}, (:move,), :fresh, "takes the buffer of the vector, or copies it")
     t(IOBuffer, Tuple{Type{IOBuffer}}, (b,), :fresh, "allocates a buffer")
-    t(take!, Tuple{IOBuffer}, (m,), :fresh, "takes the contents, and leaves nothing of them in the buffer")
+    t(take!, Tuple{IOBuffer}, (m,), 1, "takes the contents, which may be the array that the buffer was made from")
     t(takestring!, Tuple{IOBuffer}, (m,), :fresh, "takes the contents, and leaves nothing of them in the buffer")
     for f in (print, println)
         t(f, Tuple{IOBuffer,Vararg{_BPrint}}, (m, b), :fresh, "prints values of Base to a buffer")

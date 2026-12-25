@@ -118,7 +118,9 @@ not for memory safety, and are not part of the certificate.
 * Modes of arguments with plain or shared types have no effect, as this can depend on type parameters.
 * `self` names the called object of a closure or functor.
 * A checked `@borrowck` or `@own` method that has a violation throws a `BorrowCheckError` when called. `unsupported`
-  alone does not have this effect; it only prevents a proof.
+  alone does not have this effect; it only prevents a proof. The compiler does this, so methods that it does not optimize
+  are not rejected, and get no hints: those run with `--compile=min` or `--compile=no`, or in a module with these options or
+  `infer=false`. `check_program` works there as usual.
 * Anonymous functions, closures, methods of Base without a signature, and generated keyword and default-argument
   methods are *inferred*: they get the weakest modes that their bodies allow.
 
@@ -160,6 +162,16 @@ for them. `sort!(::Vector{Float64})` can be an entry, and `sort!` for elements w
 entry for a function that takes functions names a **model**: a checked method that does the same with plain loops, and
 is put into the certificate in its place, so that the calls are checked. `map`, `foreach`, `sum(f, v)`, `filter`,
 comprehensions and `with_lock` need one.
+
+Somebody can define a method of a function that Base calls internally, like `fill!` or `similar` for a type of element, or
+`copyto!` for a function that is broadcast. Such a method could keep the array, or return one that others have. So an entry
+is only used if this cannot be the case for the types at hand (`bck_closed`). Inference knows in which world ages it is right
+about a function, and this covers everything that the function calls. If that starts before any package was loaded, then
+no such method is involved. If not, then the functions that it calls are searched, and a method from outside of Base is
+accepted only if neither its arguments nor its result can lead to an array. The functions that were passed as arguments
+are left out, since they are checked as calls. A later definition of such a method invalidates the code that relied on the
+entry, like all code that calls the function. Two things are taken for granted: that nobody replaces methods of Base
+itself, and that a call in Base which inference cannot resolve does not lead to such a method.
 
 The table needs at least: for `Array` of any element type `length`, `size`, `isempty`, `eachindex`, `iterate`,
 `getindex`, `setindex!` (value `into` the array), `push!` (likewise), `pop!` and `view` and `reshape` (result in the
@@ -496,11 +508,12 @@ hint is removed if a cleared value is used on some path after it. What makes thi
 * **Exceptions.** From a statement in a `try` block, the handler gets the relation and the cleared values from before and
   after it. The exception may refer to all operands of the statement, and stays on the exception stack until the handler ends,
   where `rethrow` and `current_exceptions` find it. So another special variable stands for caught exceptions, and a hint
-  for something related to it is removed. Any function that is called while there is one can get it that way, so it is treated
-  as an operand of each call.
+  for something related to it is removed. Any function that is called while there is one can get it that way, and may store
+  it, so it is treated as an operand of each call, together with `EXT`.
 * **Globals and literals** can be reached by everyone, and so can the scope of a `try` block (`Core.current_scope`). They count as `EXT`.
 * **Callees** that were checked, or that are in the table, have their signatures. For others, all operands and the result are
-  linked, with three exceptions that are facts about Base:
+  linked, and with `EXT` too if they are not functions of Base or can call a method of others (`bck_closed`). There are
+  three exceptions that are facts about Base:
   - Functions of Base do not make two arrays of plain data share a buffer if both exist already. Only `_take!` does
     it, for a private buffer of a stream.
   - The functions in `BCK_FRESH`, such as `collect` and `vcat`, return an array that nobody else has, if its elements are plain.

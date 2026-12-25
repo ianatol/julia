@@ -146,12 +146,10 @@ let m = Module(:BorrowckWorkload), file = joinpath(@__DIR__, "borrowck_precompil
     # not with `include`, which would add the file to the sources of Base
     Base.include_string(m, read(file, String), file)
     Base.Compiler.precompile_borrowck!(Base.invokelatest(getglobal, m, :WORKLOAD))
-    for name in Base.names(m; all=true)
-        f = Base.invokelatest(getglobal, m, name)
-        f isa Union{Function,Type} || continue
-        for method in Base.methods(f)
-            Base.moduleroot(method.module) === m && Base.delete_method(method)
-        end
-    end
+    # Its methods are of no use to anyone. Look for them in the method table, since some belong to functions without a name.
+    workload = Method[]
+    Base.visit(method -> (Base.moduleroot(method.module) === m && push!(workload, method); nothing), Core.methodtable)
+    isempty(workload) && error("the methods of the borrow checker's workload were not found")
+    foreach(Base.delete_method, workload)
 end
 end

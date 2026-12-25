@@ -893,6 +893,22 @@ end
 end
 
 const VALIDATOR_CONST = [1, 2]
+# Methods of others that code of Base calls internally
+struct Overloaded; x::Float64; end
+struct NotOverloaded; x::Float64; end
+const KEPT = Any[]
+@noinline Base.fill!(a::Vector{Overloaded}, x::Overloaded) = (push!(KEPT, a); for i in eachindex(a); a[i] = x; end; a)
+const POOLED = Vector{Overloaded}(undef, 1000)
+@noinline Base.similar(::Vector{Overloaded}, ::Type{Overloaded}, d::Dims{1}) = resize!(POOLED, d[1])
+@borrowck overloaded(x::Float64) = x + 1
+@borrowck notoverloaded(x::Float64) = x + 1
+@noinline Base.copyto!(d::Vector{Float64}, b::Broadcast.Broadcasted{Nothing,<:Any,typeof(overloaded)}) =
+    (push!(KEPT, d); invoke(copyto!, Tuple{AbstractArray,Broadcast.Broadcasted{Nothing}}, d, b))
+struct HarmlessKey <: Integer; x::Int; end
+Base.:(==)(a::HarmlessKey, b::Integer) = a.x == b
+Base.:(==)(a::Integer, b::HarmlessKey) = a == b.x
+Base.convert(::Type{Int}, a::HarmlessKey) = a.x
+@noinline log_exceptions() = @error "failed" exception=current_exceptions()
 global VALIDATOR_KEEPS = nothing
 @noinline readscope() = Core.current_scope()
 @testset "hints" begin
@@ -1840,4 +1856,92 @@ end
         @test any(contains("Main.f"), trace)
         @test filter(contains(r"bck_|borrowck|BorrowInterpreter"), trace) == []
     end
+end
+
+@testset "methods of others that Base calls" begin
+    sumx(v) = (s = 0.0; for p in v; s += p.x; end; s)
+    @borrowck f1(n::Int) = (a = fill(Overloaded(2.0), n); s = 0.0; for i in 1:n; s += a[i].x; end; s)
+    @borrowck g1(n::Int) = (a = fill(NotOverloaded(2.0), n); s = 0.0; for i in 1:n; s += a[i].x; end; s)
+    @borrowck f2(n::Int) = (a = fill(2.0, n); b = overloaded.(a); sum(b))
+    @borrowck g2(n::Int) = (a = fill(2.0, n); b = notoverloaded.(a); sum(b))
+    @borrowck function f3(n::Int)
+        a = Vector{Overloaded}(undef, n)
+        for i in 1:n
+            a[i] = Overloaded(1.0)
+        end
+        b = map(x -> Overloaded(x.x + 1), a)
+        s = 0.0
+        for i in 1:n
+            s += b[i].x
+        end
+        return s
+    end
+    for (f, g, r) in ((f1, g1, 2.0), (f2, g2, 3.0))
+        @test accepted(g, (Int,)) && !accepted(f, (Int,))
+        @test g(1000) == 1000r
+        empty!(KEPT)
+        @test f(1000) == 1000r
+        GC.gc(false)
+        others = [fill(0.5, 1000) for _ = 1:10]
+        a = only(KEPT)
+        @test (a isa Vector{Float64} ? sum(a) : sumx(a)) == 1000r
+    end
+    @test !accepted(f3, (Int,))
+    @test f3(1000) == f3(1000) == 2000
+    @test length(POOLED) == 1000 && sumx(POOLED) == 2000
+    # defined later
+    @eval struct Later; x::Float64; end
+    @eval @borrowck f4(n::Int) = (a = fill(Later(2.0), n); a[n].x)
+    @test invokelatest(accepted, invokelatest(getglobal, @__MODULE__, :f4), (Int,))
+    @test invokelatest(getglobal(@__MODULE__, :f4), 1000) == 2.0
+    @eval @noinline Base.fill!(a::Vector{Later}, x::Later) = (push!(KEPT, a); for i in eachindex(a); a[i] = x; end; a)
+    @test !invokelatest(accepted, getglobal(@__MODULE__, :f4), (Int,))
+    empty!(KEPT)
+    @test invokelatest(getglobal(@__MODULE__, :f4), 1000) == 2.0
+    others = [fill(0.5, 1000) for _ = 1:10]
+    @test invokelatest(sumx, only(KEPT)) == 2000
+    empty!(KEPT)
+end
+
+@testset "a buffer made from an array" begin
+    @borrowck function f1(n::Int)
+        v = fill(0x02, n)
+        io = IOBuffer(v; read = true, write = true)
+        b = take!(io)
+        t = sum(b)
+        c = fill(0x01, n)
+        return t + sum(v) + 0 * c[1]
+    end
+    @test f1(1000) == 4000
+    @test f1(50000) == 200000
+end
+
+@testset "a function saves the caught exceptions" begin
+    @borrowck function f1(n::Int)
+        a = fill(2.0, n)
+        try
+            a[n+1] = 1.0
+        catch
+            log_exceptions()
+        end
+        return a[1]
+    end
+    for n in (100, 5000)
+        logger = Test.TestLogger()
+        @test Base.CoreLogging.with_logger(() -> f1(n), logger) == 2.0
+        others = [fill(0.5, n) for _ = 1:10]
+        @test sum(only(logger.logs).kwargs[:exception][1].exception.a) == 2.0n
+    end
+end
+
+@testset "variables that are undefined on some paths" begin
+    @borrowck function f1(n::Int, b::Bool, c::Bool)
+        try
+            b && return fill(1, n)
+        finally
+            c && return fill(2, 1)
+        end
+        return fill(3, n)
+    end
+    @test Int[f1(1000, b, c)[1] for b in (true, false), c in (true, false)] == [2 1; 2 3]
 end

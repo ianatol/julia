@@ -262,7 +262,7 @@ zeros_int(n::Int) = fill!(Vector{Int}(undef, n), 0)
 struct BckProgram{I<:AbstractInterpreter}
     interp::I
     fns::Vector{BckFn}
-    bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries
+    bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries, or (signature => `bck_closed`)
     metas::IdDict{Method,Any}
     constants::Vector{Any}      # shared values that are literals or global constants
     trusted::Vector{Any}        # what the proof relies on: (function or its name, signature type, reason or model)
@@ -633,6 +633,125 @@ function bck_return_type(prog::BckProgram, mi::MethodInstance)
     return widenconst(ignorelimited(frame.result.result))
 end
 
+# Code of Base may call functions for which somebody else defined methods, for a type of element or a function to broadcast. What the
+# table says of it holds only if such a method cannot get hold of an array, and does not bring one in.
+#
+# The range of worlds in which inference is right about a function covers everything that it calls. If the range starts before any
+# package or program was loaded, then there is no such method. Otherwise look for it, from one `CodeInstance` to the next.
+function bck_closed(prog::BckProgram, @nospecialize tt)
+    return get!(() -> _bck_closed(prog, tt), prog.bykey, tt)::Bool
+end
+function _bck_closed(prog::BckProgram, @nospecialize tt)
+    r = findall(tt, method_table(prog.interp); limit=16)
+    r === nothing && return false
+    given = Any[]
+    u = unwrap_unionall(tt)::DataType
+    for t in u.parameters
+        bck_given_functions!(given, t)
+    end
+    seen = IdSet{Any}()
+    todo = Any[]
+    for match in r
+        bck_is_base(match.method.module) || return false
+        push!(todo, specialize_method(match))
+    end
+    while !isempty(todo)
+        x = pop!(todo)
+        x in seen && continue
+        push!(seen, x)
+        length(seen) > 1000 && return false
+        mi = isa(x, CodeInstance) ? get_ci_mi(x) : x::MethodInstance
+        m = mi.def
+        isa(m, Method) || return false
+        bck_is_given(given, mi.specTypes) && !bck_is_base(m.module) && continue
+        ci = isa(x, CodeInstance) ? x : get(code_cache(prog.interp), mi, nothing)
+        if isa(ci, CodeInstance) && isdefined(ci, :edges) && isdefined(ci, :rettype)
+            start = ci.min_world
+            edges = ci.edges
+            rt = ci.rettype
+        else
+            frame = typeinf_frame(prog.interp, mi, false)
+            frame === nothing && return false
+            start = first(frame.valid_worlds)
+            edges = Core.svec(frame.edges...)
+            rt = widenconst(ignorelimited(frame.result.result))
+        end
+        if !bck_is_base(m.module)
+            bck_is_harmless_method(mi.specTypes, rt) || return false
+            continue # what it calls does not get an array either
+        end
+        start <= get_require_world() && continue
+        i = 1
+        while i <= length(edges)
+            e = edges[i]
+            i += 1
+            if isa(e, CodeInstance) || isa(e, MethodInstance)
+                push!(todo, e)
+            elseif isa(e, Int)
+                sig = edges[i]
+                n = Base.abs(e)
+                methods = false
+                for k = i+1:i+n
+                    q = edges[k]
+                    isa(q, Method) ? (methods = true) : push!(todo, q)
+                end
+                i += n + 1
+                if methods
+                    ms = findall(sig, method_table(prog.interp); limit=n)
+                    ms === nothing && return false
+                    for match in ms
+                        push!(todo, specialize_method(match))
+                    end
+                end
+            elseif isa(e, Method)
+                return false
+            end
+        end
+    end
+    return true
+end
+# The functions of others that are in the arguments: they are checked as calls
+function bck_given_functions!(given::Vector{Any}, @nospecialize(t), depth::Int=0)
+    t = unwrap_unionall(t)
+    (depth > 8 || !isa(t, DataType)) && return
+    if t <: Function || isType(t)
+        push!(given, t)
+    end
+    for p in t.parameters
+        isa(p, Type) && bck_given_functions!(given, p, depth + 1)
+    end
+    if t <: Function && isconcretetype(t)
+        for i = 1:fieldcount(t)
+            bck_given_functions!(given, fieldtype(t, i), depth + 1)
+        end
+    end
+    return
+end
+function bck_is_given(given::Vector{Any}, @nospecialize sig)
+    ps = (unwrap_unionall(sig)::DataType).parameters
+    isempty(ps) && return false
+    F = ps[1]
+    F === typeof(Core.kwcall) && length(ps) >= 3 && (F = ps[3])
+    isa(F, DataType) || return false
+    G = isType(F) ? type_parameter(F) : F
+    isa(G, DataType) && !bck_is_base(G.name.module) || return false
+    return contains_is(given, F)
+end
+function bck_is_harmless_method(@nospecialize(sig), @nospecialize(rt))
+    ps = (unwrap_unionall(sig)::DataType).parameters
+    for i = 1:length(ps)
+        p = ps[i]
+        isvarargtype(p) && (p = isdefined(p, :T) ? p.T : Any)
+        bck_is_harmless_type(p) || return false
+    end
+    return bck_is_harmless_type(rt)
+end
+function bck_is_harmless_type(@nospecialize t)
+    isa(t, TypeVar) && (t = t.ub)
+    isabstracttype(t) && t <: Union{Number,Base.AbstractString,AbstractChar} && return true
+    return !bck_leads_to_buffer(t)
+end
+
 # An entry of the table that covers these argument types. The first one wins.
 function bck_table_entry(prog::BckProgram, @nospecialize(f), argtypes::Vector{Any})
     key = isa(f, Type) ? unwrap_unionall(f) : f
@@ -649,6 +768,7 @@ function bck_table_entry(prog::BckProgram, @nospecialize(f), argtypes::Vector{An
         for m in r
             bck_is_base(m.method.module) || return nothing
         end
+        bck_closed(prog, full) || return nothing
         return e
     end
     return nothing
@@ -1897,9 +2017,16 @@ bck_type(::BckExtract, ::BckVar) = Any
 
 ### functions with an operation of their own
 
+# Those that may call methods of others
+const BCK_CLOSED_SPECIAL = Symbol[:pointer, :unsafe_load, :unsafe_store, :finalizer, :Task, :fetch, :send, :recv, :newlocked,
+                                  :broadcasted, :materialize, :materialize!]
+
 function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), args::Vector{Any}, argtypes::Vector{Any},
                       @nospecialize(info::CallInfo), dst::Int)
     na = length(args) - 1
+    if contains_is(BCK_CLOSED_SPECIAL, what)
+        bck_closed(st.prog, Tuple{argtypes...}) || return false
+    end
     if what === :getproperty
         (na == 2 && bck_default_method(info)) || return false
         isa(bck_type(st, args[3]), Const) || return false
