@@ -2,14 +2,519 @@
 
 # Hints to the collector, a part of the borrow checker (borrowck.jl). See "Hints to the collector" in doc/src/devdocs/borrowck.md.
 #
+#   bck_caught!           what may be reached through an exception that something could have saved
 #   BckReach              which variables may reach the same objects, at one position
 #   bck_place_hints!      where objects die, in the inferred code
 #   bck_insert_hints!     the calls for them
 #   bck_validate_hints    the check of the optimized code
 
 #############################
-# What reaches what         #
+# Caught exceptions         #
 #############################
+
+# While a handler runs, `current_exceptions()` finds the exception, and with it everything that it refers to. That is not only so for
+# the code of the handler: each function that it calls can ask for it, and at each allocation a collection can run a finalizer, which
+# is code of anybody. If one of them saves the exception, then the objects are reachable after the handler. So they count as reachable from
+# outside, unless nothing that runs in the handler can look at the exception.
+#
+# For a caller this matters if the handler is in a method that it calls: `BckCaught` says for each method which parameters may have
+# been saved that way. Exceptions may refer to anything in the regions of what the `try` block uses.
+
+# The start of the reasons for a hint that is refused, see `BCK_REASONS`
+const BCK_WHY_CAUGHT    = "caught exception that others may have saved"
+const BCK_WHY_CALLEE    = "exception caught in a callee that others may have saved"
+const BCK_WHY_HANDLER   = "a handler in this function may have an exception that refers to its arguments"
+const BCK_WHY_ONSTACK   = "caught exception that still refers to it"
+const BCK_WHY_OUTSIDE   = "reachable from outside of the method"
+const BCK_WHY_FINALIZER = "a finalizer may use it later"
+const BCK_WHY_USED      = "used after the hint"
+const BCK_WHY_TWICE     = "may be cleared twice"
+const BCK_WHY_STATEMENT = "unknown kind of statement"
+const BCK_WHY_FORM      = "unknown form of a hint"
+const BCK_WHY_SIZE      = "the method is too large"
+
+bck_refused(fn::BckFn, why::String) = (BCK_REASONS[] === nothing || push!(BCK_REASONS[]::Vector{Any}, Pair{Any,Any}(fn.sig, why)); nothing)
+
+const CAUGHT_THROWN = 0x01 # something may look at an exception that is thrown on
+const CAUGHT_KEPT   = 0x02 # something may look at an exception, and then the method returns
+const CAUGHT_ENDS   = 0x04 # the method may return after the handler (only for `BckCaught.handlers`)
+const CAUGHT_ALL    = CAUGHT_THROWN | CAUGHT_KEPT
+
+mutable struct BckCaught
+    kept::BitSet    # the groups of parameters that an exception which others may have saved can refer to, after the method returned
+    result::Bool    # the same for the result
+    thrown::Bool    # may something look at an exception that leaves the method?
+    # The handlers in the method: the basic block, the one of the handler around it or 0, and the `CAUGHT_` flags of its code
+    const handlers::Vector{Tuple{Int,Int,UInt8}}
+end
+
+# Types for which the operators below are a few instructions, and do not allocate
+bck_is_machine_number(@nospecialize t) = t === Bool || t === Int64 || t === Int32 || t === Int16 || t === Int8 ||
+    t === UInt64 || t === UInt32 || t === UInt16 || t === UInt8 || t === Float64 || t === Float32
+const BCK_OPERATORS = Symbol[:+, :-, :*, :/, :<, :<=, :>, :>=, :(==), :!=, :!, :&, :|, :xor, :~]
+bck_base_name(@nospecialize f) = isa(f, Function) && !isa(f, Builtin) && (n = Base.nameof(f)::Symbol; isdefined(Base, n) && getglobal(Base, n) === f) ? n : Symbol("")
+# Is this a value whose representation is known, so that nothing has to be allocated to pass it on?
+bck_is_unboxed(@nospecialize t) = (t = widenconst(t); t === Bottom || isa(t, DataType) && isconcretetype(t) && (ismutabletype(t) || allocatedinline(t)))
+
+# Functions of the runtime that are no safepoints
+const BCK_FOREIGN_QUIET = Symbol[:memmove, :memcpy, :memset, :memcmp, :memchr, :strlen, :jl_value_ptr, :jl_rethrow]
+
+# Can nothing look at the exceptions of the task while this statement runs? That is only so for what neither calls anything nor
+# allocates. If the statement throws, then it does allocate, but the code after it does not run.
+function bck_is_quiet(ir::IRCode, i::Int)
+    stmt = ir.stmts[i][:stmt]
+    isa(stmt, Union{Nothing,GotoNode,GotoIfNot,ReturnNode,QuoteNode,GlobalRef,Argument,SSAValue}) && return true
+    # these may put a value into a box
+    isa(stmt, Union{PhiNode,PhiCNode,PiNode}) && return bck_is_unboxed(ir.stmts[i][:type])
+    isa(stmt, UpsilonNode) && return !isdefined(stmt, :val) || bck_is_unboxed(argextype(stmt.val, ir))
+    isa(stmt, EnterNode) && return !isdefined(stmt, :scope)
+    isa(stmt, Expr) || return !isa(stmt, BCK_NOT_LITERAL)
+    head = stmt.head
+    contains_is(BCK_NO_EFFECT, head) && return true
+    rt = ir.stmts[i][:type]
+    head === :gc_preserve_begin && return true
+    head === :new && return bck_is_unboxed(rt) && !ismutabletype(widenconst(rt))
+    if head === :foreigncall
+        return bck_is_release(stmt) || contains_is(BCK_FOREIGN_QUIET, bck_foreign_name(stmt))
+    elseif head === :invoke
+        return length(stmt.args) == 2 && bck_invokes(stmt, :rethrow) # it only jumps to the next handler
+    end
+    head === :call || return false
+    f = singleton_type(argextype(stmt.args[1], ir))
+    f === nothing && return false
+    f === throw && return false
+    name = bck_base_name(f)
+    name === :rethrow && length(stmt.args) == 1 && return true
+    if f === isa && length(stmt.args) == 3
+        return isa(argextype(stmt.args[3], ir), Const) # looks at the type
+    end
+    unboxed = bck_is_unboxed(rt)
+    for k = 2:length(stmt.args)
+        a = argextype(stmt.args[k], ir)
+        unboxed &= isa(a, Const) || bck_is_unboxed(a)
+    end
+    unboxed || return false
+    if isa(f, IntrinsicFunction)
+        return contains_is(BCK_ARITHMETIC, f)
+    elseif isa(f, Builtin)
+        if f === Core.getfield || f === Core.setfield!
+            t = widenconst(argextype(stmt.args[2], ir))
+            c = length(stmt.args) >= 3 ? argextype(stmt.args[3], ir) : Any
+            j = isa(c, Const) && isa(t, DataType) ? try_compute_fieldidx(t, c.val) : nothing
+            return j !== nothing && !isfieldatomic(t, j) && bck_is_unboxed(fieldtype(t, j))
+        end
+        return f === (===) || f === memoryrefnew || f === memoryrefget || f === memoryrefset! || f === memoryrefoffset || f === Core.ifelse ||
+            f === Core.sizeof || f === typeassert || f === donotdelete || f === Core.tuple
+    end
+    # before inlining
+    if contains_is(BCK_OPERATORS, name)
+        for k = 2:length(stmt.args)
+            bck_is_machine_number(widenconst(argextype(stmt.args[k], ir))) || return false
+        end
+        return true
+    end
+    if name === :getindex && length(stmt.args) == 3 || name === :setindex! && length(stmt.args) == 4 || (name === :length || name === :isempty) && length(stmt.args) == 2
+        t = widenconst(argextype(stmt.args[2], ir))
+        bck_is_array(t) && bck_is_machine_number(t.parameters[1]) || return false
+        return length(stmt.args) == 2 || widenconst(argextype(stmt.args[end], ir)) === Int && (name === :getindex || t.parameters[1] === widenconst(argextype(stmt.args[3], ir)))
+    end
+    return false
+end
+
+# May this statement throw? Only a few kinds never do.
+function bck_may_throw(ir::IRCode, i::Int)
+    stmt = ir.stmts[i][:stmt]
+    isa(stmt, Union{Nothing,GotoNode,ReturnNode,PhiNode,PhiCNode,UpsilonNode,PiNode,SSAValue,Argument,QuoteNode}) && return false
+    isa(stmt, GotoIfNot) && return widenconst(argextype(stmt.cond, ir)) !== Bool # the `TypeError` refers to the value
+    isa(stmt, Expr) && (contains_is(BCK_NO_EFFECT, stmt.head) && stmt.head !== :throw_undef_if_not && stmt.head !== :static_parameter || stmt.head === :gc_preserve_begin) && return false
+    return !has_flag(ir.stmts[i], IR_FLAG_NOTHROW)
+end
+
+# The handlers in the code of a method
+function bck_own_handlers(ir::IRCode)
+    out = Tuple{Int,Int,UInt8}[]
+    info = compute_trycatch(ir)
+    info === nothing && return out
+    nb = length(ir.cfg.blocks)
+    (; handlers, handler_at) = info
+    dest(h::Int) = h == 0 ? 0 : (ir.stmts[get_enter_idx(handlers[h])][:stmt]::EnterNode).catch_dest
+    # The blocks from which the method can return, also through a handler
+    canret = falses(nb)
+    changed = true
+    while changed
+        changed = false
+        for b = nb:-1:1
+            canret[b] && continue
+            stmts = ir.cfg.blocks[b].stmts
+            s = ir.stmts[last(stmts)][:stmt]
+            ok = isa(s, ReturnNode) && isdefined(s, :val)
+            for q in ir.cfg.blocks[b].succs; ok |= canret[q]; end
+            for i in stmts
+                d = dest(handler_at[i][1])
+                d == 0 || (ok |= canret[d])
+            end
+            ok && (canret[b] = changed = true)
+        end
+    end
+    flags = zeros(UInt8, length(handlers))
+    for b = 1:nb, i in ir.cfg.blocks[b].stmts
+        h = handler_at[i][2]
+        h == 0 && continue
+        quiet = bck_is_quiet(ir, i)
+        quiet && !bck_may_throw(ir, i) && continue
+        # If it throws, then only a handler around it can lead to a return
+        d = dest(handler_at[i][1])
+        flag = quiet ? CAUGHT_THROWN | (d != 0 && canret[d] ? CAUGHT_KEPT : 0x00) : CAUGHT_THROWN | (canret[b] ? CAUGHT_KEPT : 0x00)
+        n = 0
+        while h != 0 && n < length(handlers) # all exceptions that are on the stack here
+            flags[h] |= flag
+            h = handler_at[get_enter_idx(handlers[h])][2]
+            n += 1
+        end
+    end
+    for h = 1:length(handlers)
+        d = dest(h)
+        d == 0 && continue
+        push!(out, (d, dest(handler_at[get_enter_idx(handlers[h])][1]), flags[h] | (canret[d] ? CAUGHT_ENDS : 0x00)))
+    end
+    return out
+end
+
+bck_no_caught() = BckCaught(BitSet(), false, false, Tuple{Int,Int,UInt8}[])
+
+# What `bck_caught!` found out about `fn`. For trusted functions, their code is searched.
+function bck_caught(prog::BckProgram, fn::BckFn)
+    c = get(prog.bykey, fn, nothing)
+    c === nothing || return c::BckCaught
+    c = prog.bykey[fn] = bck_no_caught()
+    if fn.status === :trusted
+        n = length(fn.argtypes)
+        fn.ret == RET_NEW || Base.any(g -> g != 0, fn.group) || return c # nothing that a hint could be for
+        flags = bck_catches(prog, fn.sig, fn.mi === nothing ? GIVEN_REFUSED : GIVEN_FOLLOWED)
+        c.thrown = flags != 0x00
+        if flags & CAUGHT_KEPT != 0x00
+            for g in fn.group; g == 0 || push!(c.kept, g); end
+            c.result = true
+        end
+    elseif fn.ir !== nothing
+        append!(c.handlers, bck_own_handlers(fn.ir::IRCode))
+    end
+    return c
+end
+
+# The variables that something may have saved, because an exception refers to them, when `fn` returns
+function bck_caught_regions(prog::BckProgram, fn::BckFn)
+    c = bck_caught(prog, fn)
+    regions = BitSet()
+    thrown = false
+    seen = BitSet() # the handlers for exceptions that something has looked at
+    for b in fn.blocks, op in b.ops
+        op.kind === OP_CALL || continue
+        callee = op.fn::BckFn
+        d = bck_caught(prog, callee)
+        all_ = op.a & CAUGHT_KEPT != 0
+        for i = 1:length(op.args)
+            op.args[i] > 0 && (all_ || callee.group[i] in d.kept) && push!(regions, bck_region(fn, op.args[i]))
+        end
+        op.dst > 0 && (all_ || d.result) && push!(regions, bck_region(fn, op.dst))
+        if d.thrown || op.a & CAUGHT_THROWN != 0
+            thrown = true
+            b.handler == 0 || push!(seen, fn.blocks[b.handler].bb)
+        end
+    end
+    changed = true
+    while changed # what one handler throws goes to the one around it
+        changed = false
+        for (h, outer, flags) in c.handlers
+            (outer != 0 && (h in seen || flags & CAUGHT_ALL != 0) && !(outer in seen)) || continue
+            push!(seen, outer)
+            changed = true
+        end
+    end
+    for (h, _, flags) in c.handlers
+        flags & CAUGHT_ALL != 0 && (thrown = true)
+        flags & CAUGHT_KEPT != 0 || h in seen && flags & CAUGHT_ENDS != 0 || continue
+        # the blocks whose exceptions get here
+        inside = BitSet((h,))
+        changed = true
+        while changed
+            changed = false
+            for (k, outer, _) in c.handlers
+                outer in inside && !(k in inside) && (push!(inside, k); changed = true)
+            end
+        end
+        for b in fn.blocks
+            b.handler != 0 && fn.blocks[b.handler].bb in inside || continue
+            for op in b.ops
+                op.kind === OP_GLOBAL && continue
+                op.dst > 0 && push!(regions, bck_region(fn, op.dst))
+                for a in op.args; a > 0 && push!(regions, bck_region(fn, a)); end
+            end
+        end
+    end
+    delete!(regions, 0)
+    return regions, thrown
+end
+
+# Update the `BckCaught` of a function. Returns whether it changed.
+function bck_caught!(prog::BckProgram, fn::BckFn)
+    regions, thrown = bck_caught_regions(prog, fn)
+    c = bck_caught(prog, fn)
+    changed = thrown != c.thrown
+    c.thrown = thrown
+    for i = 1:length(fn.params)
+        g = fn.group[i]
+        (g == 0 || g in c.kept || !(bck_region(fn, fn.params[i]) in regions)) && continue
+        push!(c.kept, g)
+        changed = true
+    end
+    if !c.result
+        for b in fn.blocks
+            b.term == 0x01 && b.retv > 0 && bck_region(fn, b.retv) in regions && (c.result = changed = true)
+        end
+    end
+    return changed
+end
+
+### handlers in Base, and in trusted functions
+#
+# Their code is searched, from one `CodeInstance` to the next. A function that cannot be found counts as one with a handler. An exception
+# there can only refer to an array if something that the function gets may refer to it, and mostly the types show that this is not so:
+# many functions print into a buffer to make the message of an error, and `print` has a handler.
+
+const GIVEN_REFUSED  = 0x00 # methods of others may do anything
+const GIVEN_CHECKED  = 0x01 # functions in the arguments were checked, and what they do is part of the caller
+const GIVEN_KNOWN    = 0x02 # they were checked, and `bck_caught` knows them
+const GIVEN_FOLLOWED = 0x03 # their code is searched as well
+
+# `CAUGHT_` flags for all functions with the signature `tt`
+function bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
+    key = Tuple{Val{given},tt}
+    flags = get(prog.bykey, key, nothing)
+    flags === nothing || return flags::UInt8
+    flags = _bck_catches(prog, tt, given)
+    prog.bykey[key] = flags
+    return flags
+end
+function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
+    interp = prog.interp
+    # This is a reason for refusals in all callers, which name only the function that they call
+    function why_all(why::String, @nospecialize where_)
+        BCK_REASONS[] === nothing || push!(BCK_REASONS[]::Vector{Any}, Pair{Any,Any}(tt, where_ === nothing ? bck_str(BCK_WHY_HANDLER, ": ", why) :
+            bck_str(BCK_WHY_HANDLER, ": ", why, ", in ", (where_::MethodInstance).specTypes)))
+        return CAUGHT_ALL
+    end
+    r = findall(tt, method_table(interp); limit=16)
+    (r === nothing || length(r) == 0) && return why_all("its methods are not known", nothing)
+    held = Any[] # the types of all objects that may be concerned
+    ps = (unwrap_unionall(tt)::DataType).parameters
+    for p in ps
+        bck_held_types!(held, isvarargtype(p) ? unwrapva(p) : p) || (push!(held, Any); break)
+    end
+    todo = Any[]
+    for match in r
+        push!(todo, specialize_method(match))
+    end
+    roots = length(todo)
+    seen = IdSet{Any}()
+    flags = 0x00
+    while !isempty(todo)
+        x = popfirst!(todo)
+        mi = isa(x, CodeInstance) ? get_ci_mi(x) : x::MethodInstance
+        mi in seen && continue
+        push!(seen, mi)
+        length(seen) > 2000 && return why_all("it leads to too many functions", mi)
+        m = mi.def
+        isa(m, Method) || return why_all("not a method", mi)
+        m.name === :_bc_eltype && m.module === Base.Broadcast && continue # only for `Base._return_type`, nothing calls it
+        root = roots > 0
+        roots -= 1
+        types = (unwrap_unionall(mi.specTypes)::DataType).parameters
+        if !root
+            # Is there anything that an exception could refer to?
+            Base.any(p -> bck_may_hold(isvarargtype(p) ? unwrapva(p) : p, held), types) || continue
+        end
+        if !bck_is_base(m.module) && given !== GIVEN_FOLLOWED
+            given === GIVEN_CHECKED && continue
+            given === GIVEN_KNOWN || return why_all("a method of others", mi)
+            byrole = get(prog.bykey, mi, nothing)
+            byrole === nothing && return why_all("a method of others", mi)
+            for fn in values(byrole::IdDict{Any,Any})
+                fn = fn::BckFn
+                (fn.tainted || !fn.done) && return why_all("a method that is not proven", mi)
+                c = bck_caught(prog, fn)
+                flags |= isempty(c.kept) && !c.result ? c.thrown ? CAUGHT_THROWN : 0x00 : CAUGHT_ALL
+            end
+            continue
+        end
+        flags |= bck_method_handlers(prog, m, mi)
+        flags & CAUGHT_KEPT != 0x00 && return why_all("the handler may return", mi)
+        ci = isa(x, CodeInstance) ? x : get(code_cache(interp), mi, nothing)
+        frame = nothing
+        # A call that inference did not resolve has no edge. It taints the effect `nonoverlayed`, here and in all callers.
+        if !(isa(ci, CodeInstance) && isdefined(ci, :edges) && isdefined(ci, :rettype) && decode_effects(ci.ipo_purity_bits).nonoverlayed === ALWAYS_TRUE)
+            frame = typeinf_frame(interp, mi, false)
+            frame === nothing && return why_all("inference failed", mi)
+            bck_unresolved_may_hold(frame, held) && return why_all("a call is not resolved", mi)
+            edges = materialize_inference_edges(frame.edges)
+            rt = widenconst(ignorelimited(frame.result.result))
+        else
+            edges = ci.edges
+            rt = ci.rettype
+        end
+        root && (bck_held_types!(held, rt) || push!(held, Any))
+        i = 1
+        while i <= length(edges)
+            e = edges[i]
+            i += 1
+            if isa(e, CodeInstance) || isa(e, MethodInstance)
+                push!(todo, e)
+            elseif isa(e, Int)
+                sig = edges[i]
+                n = Base.abs(e)
+                methods = false
+                for k = i+1:i+n
+                    q = edges[k]
+                    isa(q, Method) ? (methods = true) : push!(todo, q)
+                end
+                i += n + 1
+                methods || continue
+                ms = findall(sig, method_table(interp); limit=n)
+                ms === nothing && return why_all("a call is not resolved", mi)
+                for match in ms
+                    push!(todo, specialize_method(match))
+                end
+            elseif isa(e, Method)
+                return why_all("a call is not resolved", mi)
+            end
+        end
+    end
+    return flags
+end
+
+# `CAUGHT_` flags for the code of one method, as it was lowered. All that is in a handler counts as something that looks at exceptions.
+function bck_method_handlers(prog::BckProgram, m::Method, mi::MethodInstance)
+    src = isdefined(m, :generator) ? retrieve_code_info(mi, get_inference_world(prog.interp)) :
+        !isdefined(m, :source) ? nothing : isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    isa(src, CodeInfo) || return CAUGHT_ALL
+    code = src.code
+    flags = 0x00
+    for s in code
+        isa(s, EnterNode) && s.catch_dest != 0 || continue
+        flags |= CAUGHT_THROWN
+        # Can the method return after the handler, or does it always throw the exception on?
+        reached = BitSet()
+        todo = Int[s.catch_dest]
+        while !isempty(todo)
+            i = pop!(todo)
+            (i in reached || i > length(code)) && continue
+            push!(reached, i)
+            t = code[i]
+            if isa(t, ReturnNode)
+                return CAUGHT_ALL
+            elseif isa(t, GotoNode)
+                push!(todo, t.label)
+            elseif isa(t, GotoIfNot)
+                push!(todo, t.dest, i + 1)
+            elseif isexpr(t, :call) && bck_is_rethrow(code, t.args[1])
+                # nothing comes after this
+            else
+                isa(t, EnterNode) && t.catch_dest != 0 && push!(todo, t.catch_dest)
+                push!(todo, i + 1)
+            end
+        end
+    end
+    return flags # a handler around this one, which could return, was looked at as well
+end
+bck_is_rethrow(code::Vector{Any}, @nospecialize f) = (isa(f, SSAValue) && (f = code[f.id]); isa(f, GlobalRef) && f.name === :rethrow && bck_is_base(f.mod))
+
+# Collect the types of tracked objects that a value of type `t` may refer to. Returns `false` if that could be any.
+function bck_held_types!(held::Vector{Any}, @nospecialize(t), depth::Int=0)
+    t = widenconst(t)
+    isa(t, TypeVar) && (t = t.ub)
+    bck_kind(t) === BCK_TRACKED || return true
+    isa(t, Union) && return bck_held_types!(held, t.a, depth) && bck_held_types!(held, t.b, depth)
+    (isa(t, DataType) && isconcretetype(t) && depth < 12) || return false
+    contains_is(held, t) && return true
+    (t === Task || t === SimpleVector || t.name === Core.TypeName) && return false
+    push!(held, t)
+    (bck_is_memory(t) && !bck_held_types!(held, t.parameters[2], depth + 1)) && return false
+    for i = 1:fieldcount(t)
+        bck_held_types!(held, fieldtype(t, i), depth + 1) || return false
+    end
+    return true
+end
+
+# May a value of type `t` refer to an object of one of these types?
+function bck_may_hold(@nospecialize(t), held::Vector{Any}, seen::Vector{Any}=Any[], depth::Int=0)
+    isempty(held) && return false
+    t = widenconst(t)
+    isa(t, TypeVar) && (t = t.ub)
+    t === Bottom && return false
+    contains_is(held, Any) && return bck_kind(t) === BCK_TRACKED || bck_leads_to_buffer(t)
+    isa(t, Union) && return bck_may_hold(t.a, held, seen, depth) || bck_may_hold(t.b, held, seen, depth)
+    (t <: Type || t <: Builtin || t <: Union{Symbol,Module}) && return false
+    # A `String` can have its data in the block of a `Memory{UInt8}`
+    t <: AbstractString && !isconcretetype(t) && (t = String)
+    t === String && return contains_is(held, Memory{UInt8})
+    isabstracttype(t) && t <: Union{Number,AbstractChar} && return false # like `bck_is_harmless_type`
+    (isa(t, DataType) && isconcretetype(t) && depth < 12) || return true
+    contains_is(held, t) && return true
+    (isbitstype(t) || contains_is(seen, t)) && return false
+    (t === Task || t === SimpleVector) && return true
+    push!(seen, t)
+    bck_is_memory(t) && return bck_may_hold(t.parameters[2], held, seen, depth + 1)
+    for i = 1:fieldcount(t)
+        bck_may_hold(fieldtype(t, i), held, seen, depth + 1) && return true
+    end
+    return false
+end
+
+# Is there a call in this method that inference did not resolve, and that gets something which may refer to one of these types?
+function bck_unresolved_may_hold(frame::InferenceState, held::Vector{Any})
+    src = frame.src
+    for i = 1:length(src.code)
+        stmt = src.code[i]
+        isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+        isa(stmt, Expr) && was_reached(frame, i) || continue
+        head = stmt.head
+        (head === :new_opaque_closure || head === :cfunction) && return true
+        head === :call || continue
+        f = singleton_type(argextype(stmt.args[1], src, frame.sptypes))
+        isa(f, IntrinsicFunction) && f !== Intrinsics.atomic_pointermodify && continue
+        isa(f, Builtin) && contains_is(BCK_CALLS_NONE, f) && continue
+        info = frame.stmt_info[i]
+        if isa(info, UnionSplitApplyCallInfo) && length(info.infos) == 1
+            info = info.infos[1]
+        end
+        if isa(info, ApplyCallInfo) && length(info.arginfo) == length(stmt.args) - 3
+            ok = bck_all_edges(info.call)
+            for k = 1:length(info.arginfo)
+                a = info.arginfo[k]
+                if a === nothing # not iterated
+                    ok &= widenconst(argextype(stmt.args[k+3], src, frame.sptypes)) <: Union{Tuple,SimpleVector}
+                else
+                    for c in a.each; ok &= bck_all_edges(c.info); end
+                end
+            end
+            ok && continue
+        end
+        bck_all_edges(info) && continue
+        for a in stmt.args
+            bck_may_hold(argextype(a, src, frame.sptypes), held) && return true
+        end
+    end
+    return false
+end
+# Builtin functions that call no other function
+const BCK_CALLS_NONE = Any[(===), isa, typeof, isdefined, nfields, Core.sizeof, Core.getfield, Core.setfield!, Core.swapfield!, Core.replacefield!,
+    Core.setfieldonce!, Core.tuple, typeassert, compilerbarrier, Core.ifelse, donotdelete, throw, fieldtype, apply_type, (<:), Core.throw_methoderror,
+    Core._typevar, Core.isdefinedglobal, getglobal, setglobal!, Core.memorynew, memoryrefnew, memoryrefget, memoryrefset!, memoryrefoffset,
+    memoryref_isassigned, memoryrefunset!, unsafe_memoryrefload, unsafe_memoryrefstore!, const_memoryrefget, Core.memoryrefswap!,
+    Core.memoryrefreplace!, Core.memoryrefsetonce!, Core.svec, Core._svec_len, Core._svec_ref, Core.current_scope, Core.applicable,
+    Core.get_binding_type, Core.has_free_typevars]
+# Is there an edge for everything that this call may reach?
+bck_all_edges(@nospecialize info::CallInfo) = isa(info, Union{MethodMatchInfo,UnionSplitInfo,InvokeCallInfo,InvokeCICallInfo,MethodResultPure})
 
 # A symmetric relation between variables: `a` and `b` are related if there may be a tracked object that can be reached from
 # both. The last variable stands for everything that code outside of the method can reach: the caller, other tasks,
@@ -184,7 +689,7 @@ const HINT_FIELD    = 0x03 # free the buffer in the field `path` of `var`
 const HINT_GROWN    = 0x04 # free the buffer that `var` had before the call `after`, if it has another one now
 
 # The transfer function for one operation
-function bck_reach_op!(R::BckReach, fn::BckFn, op::BckOp)
+function bck_reach_op!(prog::BckProgram, R::BckReach, fn::BckFn, op::BckOp)
     k = op.kind
     ext = R.n
     args = Int[a for a in op.args if a > 0 && !fn.shared[a]]
@@ -222,6 +727,15 @@ function bck_reach_op!(R::BckReach, fn::BckFn, op::BckOp)
                 m === M_BORROW || !any(a -> bck_can_refer(bck_vartype(fn, a)), S) || bck_join!(R, S, S)
                 callee.ret == g && (result = S)
             end
+            caught = bck_caught(prog, callee)
+            if op.a & CAUGHT_KEPT != 0
+                bck_join!(R, Int[ext], args)
+                push!(result, ext)
+            else
+                saved = Int[op.args[i] for i = 1:length(op.args) if callee.group[i] in caught.kept && op.args[i] > 0 && !fn.shared[op.args[i]]]
+                bck_join!(R, Int[ext], saved)
+                caught.result && push!(result, ext)
+            end
         end
         dst > 0 && bck_define!(R, dst, result)
     elseif k === OP_FIN
@@ -230,7 +744,7 @@ function bck_reach_op!(R::BckReach, fn::BckFn, op::BckOp)
     return
 end
 
-function bck_reach_flow(fn::BckFn)
+function bck_reach_flow(prog::BckProgram, fn::BckFn)
     nb = length(fn.blocks)
     n = length(fn.parent) + 1
     ins = Vector{BckReach}(undef, nb)
@@ -260,7 +774,7 @@ function bck_reach_flow(fn::BckFn)
         R = bck_copy(ins[i])
         b.handler == 0 || into!(b.handler, R)
         for op in b.ops
-            bck_reach_op!(R, fn, op)
+            bck_reach_op!(prog, R, fn, op)
             b.handler == 0 || into!(b.handler, R)
         end
         for s in b.succs
@@ -557,6 +1071,15 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
     undefined = bck_maybe_undefined(ir)
     bad = BitSet(); fins = BitSet()
     bck_signature!(fn, bad, fins)
+    caught, _ = bck_caught_regions(prog, fn)
+    if !isempty(caught)
+        union!(bad, caught)
+        own = bck_caught(prog, fn)
+        why = Base.any(h -> h[3] & CAUGHT_ALL != 0, own.handlers) ? BCK_WHY_CAUGHT : BCK_WHY_CALLEE
+        for q in caught
+            fn.pgroup[q] == 0 && bck_refused(fn, bck_str(why, ": nothing in the region of variable ", q, " is certified, or finalized early"))
+        end
+    end
     # objects with finalizers in each region: a variable, and where the object is in its value
     objects = IdDict{Int,Vector{Tuple{Int,Vector{Int}}}}()
     if !isempty(fins)
@@ -642,7 +1165,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
         end
     end
     ext = length(fn.parent) + 1
-    reach = isempty(cands) ? BckReach[] : bck_reach_flow(fn)
+    reach = isempty(cands) ? BckReach[] : bck_reach_flow(prog, fn)
     # Can `v` be released, if `L` is live?
     dead(R::BckReach, U::BitSet, L::BitSet, v::Int) = begin
         v in U && !bck_related(R, v, ext) || return false
@@ -679,7 +1202,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
         R = bck_copy(reach[i])
         U = copy(b.usable)
         for j = 1:c
-            bck_reach_op!(R, fn, b.ops[j])
+            bck_reach_op!(prog, R, fn, b.ops[j])
             bck_kill!(fn, b.ops[j], U)
             b.ops[j].dst > 0 && push!(U, b.ops[j].dst)
         end
@@ -779,7 +1302,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
         isdead = hasreach ? Bool[dead(R, U, b.live, c.var) for c in cands] : Bool[]
         near = copy(b.live)
         for (j, op) in enumerate(b.ops)
-            hasreach && bck_reach_op!(R, fn, op)
+            hasreach && bck_reach_op!(prog, R, fn, op)
             bck_kill!(fn, op, U)
             if op.dst > 0
                 push!(U, op.dst)
@@ -1148,6 +1671,9 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     na = length(ir.argtypes)
     isaddr(@nospecialize t) = (t = widenconst(t); t !== Bottom && (bck_kind(t) === BCK_TRACKED || !Base.isempty(uniontypes(t)) &&
         any(u -> isa(u, DataType) && (u <: Ptr || bck_holds_ptr(u)), uniontypes(unwrap_unionall(t)))))
+    for i = 1:n
+        bck_is_known_statement(ir.stmts[i][:stmt]) || return bck_any_hint(ir, cells), bck_str(BCK_WHY_STATEMENT, ": ", ir.stmts[i][:stmt])
+    end
     var = falses(n + na)
     for i = 1:na
         var[n+i] = isaddr(ir.argtypes[i])
@@ -1190,6 +1716,23 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     for i = 1:n+na
         var[i] && (push!(stmts, i); num[i] = length(stmts))
     end
+    # A `PhiCNode` has a second variable, for the slot that its upsilon nodes write to. Its value is what is in the slot when the
+    # handler is entered. If the handler is also a loop, an upsilon node may read this value after another has written to the slot.
+    slotnum = IdDict{Int,Int}()
+    slots = IdDict{Int,Vector{Int}}() # for each upsilon node
+    phics = Int[]
+    for i = 1:n
+        stmt = ir.stmts[i][:stmt]
+        isa(stmt, PhiCNode) && num[i] != 0 || continue
+        push!(phics, i)
+        push!(stmts, n + na + length(phics))
+        slotnum[i] = length(stmts)
+        for k = 1:length(stmt.values)
+            isassigned(stmt.values, k) && isa(stmt.values[k], SSAValue) && push!(get!(Vector{Int}, slots, (stmt.values[k]::SSAValue).id), length(stmts))
+        end
+    end
+    # The statement of a variable, or `n` and the number of the argument
+    where_(v::Int) = (i = stmts[v]; i > n + na ? phics[i-n-na] : i)
     nv = length(stmts)
     # In each block, the relation is only about the variables that occur in it. They have local numbers: `loc` maps a number
     # to the local one and `glob` maps back. After them come what a finalizer may use later, the exceptions that were caught and
@@ -1200,7 +1743,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     id(@nospecialize x) = (g = gid(x); g == 0 ? 0 : loc[g])
     # Operands that are not variables, but lead to something that others can reach: globals and literals
     outside(@nospecialize x) = !(isa(x, SSAValue) || isa(x, Argument)) && bck_outside(x, ir)
-    typeof_(v::Int) = v > length(glob) ? Any : (i = stmts[glob[v]]; widenconst(i > n ? ir.argtypes[i-n] : ir.stmts[i][:type]))
+    typeof_(v::Int) = v > length(glob) ? Any : (i = where_(glob[v]); widenconst(i > n ? ir.argtypes[i-n] : ir.stmts[i][:type]))
     nb = length(ir.cfg.blocks)
     # Values that may be the same array, because one is a copy of the other: `names` leads from each to one of them
     names = Int[i for i = 1:n+na]
@@ -1227,17 +1770,8 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
         h = handlers === nothing ? nothing : gethandler(handlers, i)
         h === nothing ? 0 : (ir.stmts[h.enter_idx][:stmt]::EnterNode).catch_dest
     end
-    # A `PhiCNode` is a slot that its upsilon nodes write to. Its handler reads what is there when it is entered.
-    slots = IdDict{Int,Vector{Int}}()
-    for i = 1:n
-        stmt = ir.stmts[i][:stmt]
-        isa(stmt, PhiCNode) && num[i] != 0 || continue
-        for k = 1:length(stmt.values)
-            isassigned(stmt.values, k) && isa(stmt.values[k], SSAValue) && push!(get!(Vector{Int}, slots, (stmt.values[k]::SSAValue).id), num[i])
-        end
-    end
-    livein = bck_live_variables(ir, gid, catchof, slots)
-    sum(L -> length(L) * length(L), livein; init=0) > BCK_MAX_PAIRS && return firsthint, "the method is too large"
+    livein = bck_live_variables(ir, gid, catchof, slots, slotnum)
+    sum(L -> length(L) * length(L), livein; init=0) > BCK_MAX_PAIRS && return firsthint, BCK_WHY_SIZE
     # access to the header of an array, which is still there
     function header(@nospecialize stmt)
         isa(stmt, Union{PhiNode,PiNode,PhiCNode,UpsilonNode}) && return true
@@ -1251,7 +1785,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
         f === Core.sizeof && return bck_is_memory(widenconst(argextype(stmt.args[2], ir)))
         f === (===) && return true # compares the objects, or addresses
         # arithmetic with an address does not read what is there, and the result is still followed
-        isa(f, IntrinsicFunction) && !contains_is(BCK_BAD_INTRINSICS, f) && return true
+        isa(f, IntrinsicFunction) && contains_is(BCK_ARITHMETIC, f) && return true
         f === Core.getfield && length(stmt.args) >= 3 || return false
         t = widenconst(argextype(stmt.args[2], ir))
         return bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t)
@@ -1259,6 +1793,41 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     # Does it load a field? After a buffer was released, objects that refer to it can still be read. What is loaded is followed.
     loads(@nospecialize stmt) = isexpr(stmt, :call) && callee(stmt) === Core.getfield && length(stmt.args) >= 3
     known = IdDict{Int,Any}()
+    quiet = IdDict{Int,Bool}()
+    seen = zeros_int(nv) # for messages: the statement that may have looked at an exception that refers to the variable
+    # Something may look at the caught exceptions, and save them. From then on others can reach what they refer to.
+    function look!(R::BckReach, i::Int)
+        exc = R.n - 1
+        bck_has_relatives(R, exc) || return
+        bck_eachbit(R.bits, (exc - 1) * R.w, R.w) do v
+            v <= length(glob) && !bck_related(R, v, R.n) && (seen[glob[v]] = i)
+        end
+        bck_join!(R, Int[R.n], Int[exc])
+        return
+    end
+    # What is known about the function that is called: a `BckFn` with a signature, or else whether it is a function of Base that calls
+    # no methods of others, and the `CAUGHT_` flags of its handlers.
+    function called(i::Int, stmt::Expr)
+        return get!(known, i) do
+            fn = bck_known_callee(prog, stmt.args[1], widenconst(ir.stmts[i][:type]))
+            fn === nothing || length(stmt.args) - 1 == length((fn::BckFn).params) && return fn
+            mi = stmt.args[1]
+            isa(mi, CodeInstance) && (mi = get_ci_mi(mi))
+            closed = isa(mi, MethodInstance) && isa(mi.def, Method) && bck_is_base(mi.def.module) &&
+                (prog === nothing || bck_closed(prog::BckProgram, mi.specTypes))
+            closed || return nothing
+            (prog === nothing || !any(isvar, stmt.args) && !var[i]) && return 0x00
+            return bck_catches(prog::BckProgram, mi.specTypes, GIVEN_KNOWN)
+        end
+    end
+    # An exception that refers to one of `args` was caught in a callee
+    function save!(R::BckReach, args::Vector{Int}, i::Int)
+        for v in args
+            v <= length(glob) && !bck_related(R, v, R.n) && (seen[glob[v]] = -i)
+        end
+        bck_join!(R, Int[R.n], args)
+        return
+    end
     # What a statement does to the relation
     function transfer!(R::BckReach, i::Int, @nospecialize(stmt))
         isa(stmt, Union{PhiNode,Nothing,GotoNode,GotoIfNot,ReturnNode}) && return
@@ -1272,7 +1841,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
         end
         kept = R.n - 2
         exc = R.n - 1
-        # In a handler, any function that is called can get what was caught from `current_exceptions`
+        get!(() -> bck_is_quiet(ir, i), quiet, i) || look!(R, i)
         incatch = bck_has_relatives(R, exc)
         args = Int[]
         for u in userefs(stmt)
@@ -1285,7 +1854,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 k > 3 && stmt.head === :call && callee(stmt) === Core.finalizer && break # the code of the finalizer
                 outside(stmt.args[k]) && (push!(args, ext); break)
             end
-        elseif isa(stmt, Union{PiNode,UpsilonNode}) && isdefined(stmt, :val) && outside(stmt.val)
+        elseif isa(stmt, PiNode) ? outside(stmt.val) : !isa(stmt, Union{SSAValue,Argument}) && outside(stmt) # a global or literal
             push!(args, ext)
         end
         result = args
@@ -1303,23 +1872,27 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 result = Int[ext]
             elseif f === Core.finalizer
                 length(stmt.args) >= 3 && !bck_finalizer_reaches(argextype(stmt.args[3], ir)) || bck_join!(R, Int[kept], args)
-            elseif isa(f, IntrinsicFunction) ? !contains_is(BCK_BAD_INTRINSICS, f) || f === Intrinsics.pointerref :
+            elseif isa(f, IntrinsicFunction) ? contains_is(BCK_ARITHMETIC, f) || f === Intrinsics.pointerref :
                     f === Core.getfield || f === memoryrefget || f === memoryrefnew || f === typeassert || f === Core.ifelse ||
                     f === Core.tuple || f === compilerbarrier || f === Core.sizeof || f === memoryrefoffset || f === isdefined ||
                     f === memoryref_isassigned || f === (===) || f === isa || f === typeof || f === donotdelete || f === throw ||
-                    f === nfields || f === Core.memorynew
+                    f === nfields || f === Core.memorynew || f === unsafe_memoryrefload || f === Core.svec || f === Core._svec_len ||
+                    f === Core._svec_ref || f === fieldtype || f === apply_type || f === (<:) || f === Core.throw_methoderror
                 # an address that comes from nowhere, or was stored where others can change it
                 t = widenconst(ir.stmts[i][:type])
                 isa(f, IntrinsicFunction) && t !== Bottom && t <: Ptr && isempty(args) && (result = Int[ext])
                 f === Intrinsics.pointerref && isaddr(t) && (result = Int[args..., ext])
-            else
-                incatch && push!(args, exc, ext)
+            else # it may do anything
+                push!(args, ext)
+                incatch && push!(args, exc)
                 bck_join!(R, args, args)
+                result = args
             end
-        elseif isexpr(stmt, :invoke) && !bck_is_finhint(stmt) && ir.stmts[i][:type] !== Bottom
-            fn = get!(() -> bck_known_callee(prog, stmt.args[1], widenconst(ir.stmts[i][:type])), known, i)
-            if fn !== nothing && length(stmt.args) - 1 == length((fn::BckFn).params)
-                fn = fn::BckFn
+        elseif isexpr(stmt, :invoke) && !bck_is_finhint(stmt)
+            # If it does not return, then this only matters for a handler
+            ir.stmts[i][:type] === Bottom && catchof(i) == 0 && return
+            fn = called(i, stmt)
+            if isa(fn, BckFn)
                 result = fn.ret == RET_NEW && fn.created ? Int[] : Int[ext]
                 for g = 1:length(fn.group)
                     fn.group[g] == g || continue
@@ -1336,15 +1909,23 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                     bck_join!(R, Int[kept], args)
                     result = Int[result..., kept]
                 end
-                if incatch
+                if incatch && bck_runs_unknown(fn)
+                    # it could take the exception from the stack
                     any(v -> bck_can_refer(typeof_(v)), args) && bck_join!(R, Int[exc], args)
                     result = Int[result..., exc]
                 end
+                # exceptions that it caught itself
+                caught = bck_caught(prog::BckProgram, fn)
+                saved = Int[]
+                for q = 1:length(fn.group)
+                    fn.group[q] in caught.kept && (v = id(stmt.args[q+1])) != 0 && push!(saved, v)
+                end
+                save!(R, saved, i)
+                caught.result && (result = Int[result..., ext])
             else
                 mi = stmt.args[1]
                 isa(mi, CodeInstance) && (mi = get_ci_mi(mi))
-                closed = isa(mi, MethodInstance) && isa(mi.def, Method) && bck_is_base(mi.def.module) &&
-                    (prog === nothing || bck_closed(prog::BckProgram, mi.specTypes))
+                closed = fn !== nothing
                 plain = closed && (mi::MethodInstance).def.name !== :_take! && !any(v -> bck_can_refer(typeof_(v)), args)
                 incatch && push!(args, exc, ext)
                 plain && !incatch ||
@@ -1354,6 +1935,10 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 if closed
                     of = bck_base_result(mi, widenconst(ir.stmts[i][:type]), stmt.args[3:end], ir)
                     of === nothing || (result = Int[id(x) for x in of if id(x) != 0])
+                    if (fn::UInt8) & CAUGHT_KEPT != 0x00
+                        save!(R, args, i)
+                        result = Int[result..., ext]
+                    end
                 end
             end
         elseif isexpr(stmt, :foreigncall)
@@ -1362,28 +1947,35 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 result = Int[]
             elseif contains_is(BCK_FOREIGN, name) || name === :jl_alloc_string
                 contains_is(BCK_FOREIGN_NEW, name) && !any(v -> bck_can_refer(typeof_(v)), args) && (result = Int[])
-            else
-                incatch && push!(args, exc, ext)
+            else # not known what it does with its arguments, or where the result comes from
+                push!(args, ext)
+                incatch && push!(args, exc)
                 bck_join!(R, args, args)
-                # not known where this comes from
-                result = name === :malloc || name === :calloc ? Int[] : Int[args..., ext]
+                result = name === :malloc || name === :calloc ? Int[] : args
             end
-        elseif isexpr(stmt, :new) || isexpr(stmt, :gc_preserve_begin) || isa(stmt, Union{PiNode,UpsilonNode,PhiCNode,SSAValue,Argument})
-        elseif isa(stmt, Union{GlobalRef,Core.BindingPartition,QuoteNode})
-            result = outside(stmt) ? Int[ext] : Int[]
+        elseif isexpr(stmt, :new) || isexpr(stmt, :splatnew) || isexpr(stmt, :gc_preserve_begin) || !isa(stmt, Expr) || bck_is_finhint(stmt)
         elseif isexpr(stmt, :the_exception)
             result = Int[exc, ext]
-        elseif isexpr(stmt, :(=)) # a global
-            bck_join!(R, Int[ext], args)
-        elseif isa(stmt, Expr) && !bck_is_finhint(stmt)
+        elseif !contains_is(BCK_NO_EFFECT, stmt.head) # one of `BCK_ANY_EFFECT`
+            push!(args, ext)
+            incatch && push!(args, exc)
             bck_join!(R, args, args)
+            result = args
         end
         d == 0 || bck_define!(R, d, result)
         return
     end
     function thrown(R::BckReach, i::Int, @nospecialize(stmt))
-        isa(stmt, Expr) && !has_flag(ir.stmts[i], IR_FLAG_NOTHROW) && !bck_is_release(stmt) || return R
+        bck_may_throw(ir, i) && !bck_is_release(stmt) || return R
         S = bck_copy(R)
+        look!(S, i) # to make the new exception, something is allocated
+        if isexpr(stmt, :invoke) && !bck_is_finhint(stmt)
+            # Did the callee catch the exception, and throw it again?
+            fn = called(i, stmt)
+            if isa(fn, BckFn) ? bck_caught(prog::BckProgram, fn).thrown : fn !== nothing && (fn::UInt8) != 0x00
+                save!(S, Int[id(u[]) for u in userefs(stmt) if id(u[]) != 0], i)
+            end
+        end
         for u in userefs(stmt)
             v = id(u[])
             v == 0 || bck_eachbit(b -> bck_relate!(S, S.n - 1, b), R.bits, (v - 1) * S.w, S.w)
@@ -1428,6 +2020,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 push!(Q, L[k])
                 killer[L[k]] = killer[glob[from[k]]]
             end
+            k <= m && from[k] <= length(glob) && seen[L[k]] == 0 && (seen[L[k]] = seen[glob[from[k]]])
         end
         if !isassigned(ins, s)
             ins[s] = S
@@ -1442,10 +2035,10 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     # The caller has all arguments, and they may refer to each other
     ins[1] = S1 = BckReach(length(livein[1]) + 3)
     for (k, g) in enumerate(livein[1])
-        stmts[g] > n || continue
+        n < stmts[g] <= n + na || continue
         bck_relate!(S1, k, S1.n)
         for l = 1:k
-            stmts[livein[1][l]] > n && bck_relate!(S1, k, l)
+            n < stmts[livein[1][l]] <= n + na && bck_relate!(S1, k, l)
         end
     end
     bck_relate!(S1, S1.n - 1, S1.n - 1)
@@ -1477,8 +2070,23 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
         end
         for i in ir.cfg.blocks[b].stmts
             stmt = ir.stmts[i][:stmt]
-            isa(stmt, Union{PhiNode,PhiCNode}) && continue # done at the end of the predecessors, or by upsilon nodes
-            if isa(stmt, UpsilonNode)
+            isa(stmt, PhiNode) && continue # done at the end of the predecessors
+            if isa(stmt, PhiCNode)
+                g = num[i]
+                g == 0 && continue
+                v = slotnum[i]
+                bck_is_quiet(ir, i) || look!(R, i)
+                bck_define!(R, loc[g], Int[loc[v]])
+                seen[g] == 0 && (seen[g] = seen[v])
+                if v in K
+                    push!(K, g)
+                    killer[g] = killer[v]
+                else
+                    delete!(K, g)
+                end
+                continue
+            elseif isa(stmt, UpsilonNode)
+                bck_is_quiet(ir, i) || look!(R, i)
                 v = isdefined(stmt, :val) ? gid(stmt.val) : 0
                 for g in get(slots, i, NO_ARGS)
                     bck_define!(R, loc[g], v != 0 ? Int[loc[v]] : isdefined(stmt, :val) && outside(stmt.val) ? Int[R.n] : NO_ARGS)
@@ -1501,29 +2109,42 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 j = gid(u[])
                 j != 0 && j in K && (killed = j)
             end
-            (bck_invokes(stmt, :_release_hint) || bck_invokes(stmt, :_release_large_hint) || bck_invokes(stmt, :_growth_hint)) && return i, "it was not inlined"
+            (bck_invokes(stmt, :_release_hint) || bck_invokes(stmt, :_release_large_hint) || bck_invokes(stmt, :_growth_hint)) && return i, bck_str(BCK_WHY_FORM, ": it was not inlined")
             hint = bck_is_release(stmt) ? stmt.args[6] : bck_is_finhint(stmt) ? stmt.args[4] : nothing
-            cells && killed != 0 && hint !== nothing && return killer[killed], bck_str("statement ", i, " may clear it again: ", stmt)
+            cells && killed != 0 && hint !== nothing && return killer[killed], bck_str(BCK_WHY_TWICE, ": statement ", i, ", ", stmt)
             cells && !bck_is_cell_free(stmt) && (hint = nothing)
             if hint !== nothing
                 j = id(hint)
-                j == 0 && return i, "it is not known what it clears"
-                bck_related(R, j, R.n) && return i, "it clears something that the caller has"
-                bck_related(R, j, exc) && return i, "it clears something that a caught exception may refer to"
-                bck_is_finhint(stmt) || bck_related(R, j, R.n - 2) && return i, "it clears something that a finalizer may use later"
+                j == 0 && return i, bck_str(BCK_WHY_FORM, ": it is not known what it clears")
+                if bck_related(R, j, R.n)
+                    q = seen[glob[j]]
+                    for v = 1:length(glob) # or something that refers to it
+                        q == 0 && bck_related(R, j, v) && (q = seen[glob[v]])
+                    end
+                    while q == 0 && isa(hint, SSAValue) # or what it was taken from
+                        d = ir[hint][:stmt]
+                        (isexpr(d, :call) ? length(d.args) >= 2 : isa(d, PiNode)) || break
+                        hint = isa(d, PiNode) ? d.val : d.args[2]
+                        isvar(hint) && (q = seen[gid(hint)])
+                    end
+                    q == 0 && return i, BCK_WHY_OUTSIDE
+                    return i, bck_str(q > 0 ? BCK_WHY_CAUGHT : BCK_WHY_CALLEE, ": statement ", Base.abs(q), ", ", ir.stmts[Base.abs(q)][:stmt])
+                end
+                bck_related(R, j, exc) && return i, BCK_WHY_ONSTACK
+                bck_is_finhint(stmt) || bck_related(R, j, R.n - 2) && return i, BCK_WHY_FINALIZER
                 growth = bck_is_growth(stmt)
                 for v = 1:length(glob)
                     bck_related(R, j, v) || continue
                     # The array has another buffer now. Only what was taken out of it before can still be the old one.
                     # That is also an array which shared the buffer. The one that grew may have several names.
                     growth && !bck_holds_buffer(typeof_(v)) &&
-                        !(bck_is_array(typeof_(v)) && samearray(stmts[glob[v]]) != samearray(grown(stmt)) && bck_memory_type(typeof_(v)) === mt(stmt)) && continue
+                        !(bck_is_array(typeof_(v)) && samearray(where_(glob[v])) != samearray(grown(stmt)) && bck_memory_type(typeof_(v)) === mt(stmt)) && continue
                     glob[v] in K && bck_is_finhint(ir.stmts[killer[glob[v]]][:stmt]) || (killer[glob[v]] = i)
                     push!(K, glob[v])
                 end
                 transfer!(R, i, stmt)
             else
-                killed != 0 && !header(stmt) && !(loads(stmt) && !(cells && bck_is_memory(widenconst(argextype(stmt.args[2], ir)))) && bck_is_release(ir.stmts[killer[killed]][:stmt])) && return killer[killed], bck_str("statement ", i, " may use what it clears: ", stmt)
+                killed != 0 && !header(stmt) && !(loads(stmt) && !(cells && bck_is_memory(widenconst(argextype(stmt.args[2], ir)))) && bck_is_release(ir.stmts[killer[killed]][:stmt])) && return killer[killed], bck_str(BCK_WHY_USED, ": statement ", i, ", ", stmt)
                 pops(stmt) ? (bck_forget!(R, exc); bck_relate!(R, exc, exc)) : transfer!(R, i, stmt)
                 d = num[i]
                 if d != 0
@@ -1538,10 +2159,47 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
             h == 0 || into!(h, thrown(R, i, stmt), K, 0)
         end
         for s in ir.cfg.blocks[b].succs
+            for i in ir.cfg.blocks[s].stmts # a phi node may put a value into a box, at the end of this block
+                isa(ir.stmts[i][:stmt], PhiNode) || (ir.stmts[i][:stmt] === nothing && continue; break)
+                bck_is_quiet(ir, i) || look!(R, i)
+            end
             into!(s, R, K, b)
         end
     end
     return 0, ""
+end
+
+function bck_any_hint(ir::IRCode, cells::Bool)
+    for i = 1:length(ir.stmts)
+        s = ir.stmts[i][:stmt]
+        (cells ? bck_is_cell_free(s) : bck_is_release(s) || bck_is_finhint(s)) && return i
+    end
+    return 0
+end
+
+# The kinds of statements that `bck_validate_hints` knows. In a method with another one, no hint is accepted.
+# Expressions that neither change nor return a reference, and are no calls:
+const BCK_NO_EFFECT = Symbol[:gc_preserve_end, :leave, :pop_exception, :boundscheck, :static_parameter, :loopinfo, :meta, :inbounds,
+    :code_coverage_effect, :aliasscope, :popaliasscope, :isdefined, :throw_undef_if_not, :latestworld, :inline, :noinline]
+# Those that may do anything with their operands:
+const BCK_ANY_EFFECT = Symbol[:invoke_modify, :(=), :cfunction, :new_opaque_closure, :copyast, :foreignglobal]
+const BCK_KNOWN_EFFECT = Symbol[:call, :invoke, :foreigncall, :new, :splatnew, :gc_preserve_begin, :the_exception]
+# What is neither an expression nor a literal
+const BCK_NOT_LITERAL = Union{SlotNumber,NewvarNode,LineNumberNode,CodeInfo}
+function bck_is_known_statement(@nospecialize stmt)
+    isa(stmt, Expr) || return !isa(stmt, BCK_NOT_LITERAL)
+    return contains_is(BCK_KNOWN_EFFECT, stmt.head) || contains_is(BCK_NO_EFFECT, stmt.head) || contains_is(BCK_ANY_EFFECT, stmt.head)
+end
+
+# Does this function run code of others that is not checked, namely a trusted function?
+function bck_runs_unknown(fn::BckFn, seen::Vector{BckFn}=BckFn[])
+    fn.status === :trusted && return fn.mi !== nothing
+    contains_is(seen, fn) && return false
+    push!(seen, fn)
+    for b in fn.blocks, op in b.ops
+        (op.kind === OP_CALL || op.kind === OP_FIN || op.kind === OP_SPAWN) && bck_runs_unknown(op.fn::BckFn, seen) && return true
+    end
+    return false
 end
 
 bck_writes_global(@nospecialize f) = f === setglobal! || f === Core.swapglobal! || f === Core.modifyglobal! || f === Core.replaceglobal! ||
@@ -1549,7 +2207,7 @@ bck_writes_global(@nospecialize f) = f === setglobal! || f === Core.swapglobal! 
     f === Core.replaceglobal_partition || f === Core.setglobalonce_partition
 # The variables that each block, or one after it, may use, but that get their value before it. Those of phi nodes are among
 # them, and those that a handler uses are live from the start of each block that can go there. `gid` gives numbers.
-function bck_live_variables(ir::IRCode, gid, catchof, slots::IdDict{Int,Vector{Int}})
+function bck_live_variables(ir::IRCode, gid, catchof, slots::IdDict{Int,Vector{Int}}, slotnum::IdDict{Int,Int})
     nb = length(ir.cfg.blocks)
     uses = BitSet[BitSet() for _ = 1:nb]
     defs = BitSet[BitSet() for _ = 1:nb]
@@ -1561,7 +2219,7 @@ function bck_live_variables(ir::IRCode, gid, catchof, slots::IdDict{Int,Vector{I
         h == 0 || contains_is(handler[b], h) || push!(handler[b], h)
         d = gid(SSAValue(i))
         if isa(stmt, PhiCNode)
-            d == 0 || push!(uses[b], d)
+            d == 0 || slotnum[i] in defs[b] || push!(uses[b], slotnum[i])
         elseif isa(stmt, PhiNode)
             d == 0 || push!(uses[b], d)
             for k = 1:length(stmt.edges)

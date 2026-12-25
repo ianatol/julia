@@ -269,7 +269,29 @@ methods can be called from there:
 Then a hint is valid in any checked method, whether or not the whole program is proven. It is inserted only on paths
 that return, at the last use, at the start of a block, or at the end of a predecessor if the object is dead already on
 another way into the block. On exceptional paths it is left to the collector. What a caught exception may refer to is released
-only after `pop_exception`, and only if the handler is a single block.
+only after `pop_exception`, and only if the handler is a single block. See also "Caught exceptions" below.
+
+### Caught exceptions
+
+While a handler runs, `current_exceptions()` finds the exception, and with it everything that it refers to. Not only the code of the
+handler can ask for it: each function that it calls can, and at each allocation a collection may run a finalizer of
+anybody, on the same task. If one of them stores the exception somewhere, then the objects are reachable for good. So nothing that a caught exception
+may refer to is released or finalized, unless **nothing that could look at it** runs before the handler ends.
+
+* **Which code looks.** `bck_is_quiet` lists what cannot: arithmetic, comparisons, branches, access to fields and elements without a
+  box, `rethrow()`, and the C functions for hints and for copying memory. Everything else counts, also each allocation.
+  Before inlining, that includes `getindex`, `setindex!` and `length` of arrays of numbers.
+* **What it may refer to.** All regions that are used in the `try` block, and in the handlers in it that can throw on.
+* **Paths.** If the method always throws after the handler, as with `finally`, then only the handlers around it matter, here or in a caller.
+* **Callees.** `BckCaught` is a part of the summary of each method. It says which groups of parameters may be saved that way, whether the result
+  may be, and whether something looks at an exception that leaves the method. In callers, these arguments count as
+  reachable from outside. The other direction needs no summary: a callee only frees what it made itself, and the exceptions
+  of its callers cannot refer to that.
+* **Functions of Base, and trusted functions,** have no summary. Their lowered code is searched for handlers, and that of all
+  functions that they call (`bck_catches`). A handler does not matter in a function none of whose arguments can hold an object of a type
+  that the caller gave. Many functions print into a buffer for the message of an error, for example, and `print` has a handler.
+  If a call is not resolved, the code is not available, or it leads to more than 2000 methods, then the function
+  counts as one with a handler.
 
 ### Objects that die before their region
 
@@ -508,16 +530,20 @@ and otherwise everything that is related to `m` is *cleared*. What is computed f
 hint is removed if a cleared value is used on some path after it. What makes this precise enough:
 
 * **Positions.** A variable forgets its value where it gets another one, and phi nodes are evaluated for each edge. So
-  in a loop, the object of one iteration is not that of the next. A `PhiCNode` is a slot that its upsilon nodes write to.
+  in a loop, the object of one iteration is not that of the next. A `PhiCNode` has two variables:
+  the slot that its upsilon nodes write to, and its value, which is what the slot has when the handler is entered. If the handler is also
+  a loop, one upsilon node may read the value after another has written to the slot. The typed certificate has both variables as well.
 * **Throwing calls** do not return, so they link nothing in the code after them. They still count as a use.
 * **Exceptions.** From a statement in a `try` block, the handler gets the relation and the cleared values from before and
   after it. The exception may refer to all operands of the statement, and stays on the exception stack until the handler ends,
   where `rethrow` and `current_exceptions` find it. So another special variable stands for caught exceptions, and a hint
-  for something related to it is removed. Any function that is called while there is one can get it that way, and may store
-  it, so it is treated as an operand of each call, together with `EXT`.
+  for something related to it is removed. If a statement runs while there is one, and `bck_is_quiet` does not know that it cannot look at the exception,
+  then everything that the exception refers to is related to `EXT` from there on. This includes statements that throw, because the
+  new exception is allocated while the old one is on the stack. Every statement may throw unless its kind never does or it is known to be `nothrow`. For
+  example, `if x` throws an error that refers to `x`, unless `x` is known to be a `Bool`.
 * **Globals and literals** can be reached by everyone, and so can the scope of a `try` block (`Core.current_scope`). They count as `EXT`.
 * **Callees** that were checked, or that are in the table, have their signatures. For others, all operands and the result are
-  linked, and with `EXT` too if they are not functions of Base or can call a method of others (`bck_closed`). There are
+  linked, and with `EXT` too if they are not functions of Base, can call a method of others (`bck_closed`) or have a handler. There are
   three exceptions that are facts about Base:
   - Functions of Base do not make two arrays of plain data share a buffer if both exist already. Only `_take!` does
     it, for a private buffer of a stream.
@@ -531,7 +557,15 @@ hint is removed if a cleared value is used on some path after it. What makes thi
   a `Memory`, `MemoryRef` or address that was loaded before. That no other array has it was decided before inlining, and is
   not repeated here.
 
+* **Everything else** is refused: builtins and C functions that are not on a list may link their operands with each other and with `EXT`,
+  and in a method with a kind of statement that is not listed (`bck_is_known_statement`), no hint is accepted.
+
 If a method is too large for this, then it loses its hints.
+
+### Reasons for refusals
+
+With `Base.Compiler.BCK_REASONS[] = Any[]`, the reason for each refusal is added to this vector, as `signature => reason`. The reasons start
+with fixed phrases, the constants `BCK_WHY_...`, so that they can be counted. They show where it would pay off to prove more.
 
 That the optimizer preserves the meaning of the program is assumed, not proven. The second check catches errors in how
 passes treat the hints. It cannot catch errors in codegen or LLVM.
@@ -591,11 +625,9 @@ An array is released, or an object finalized, while it can still be reached:
 * **Calls in Base that inference does not resolve.** With an abstract element type (`map` over a `Vector{Shape}`), or with three
   or more overloads of one function, inference records no edge, so `bck_closed` does not see that a method of others can be called.
 * **Methods that look like those of Julia**: in a system image made by a user, and those defined with `@eval Base`.
-* **Caught exceptions that are saved elsewhere**: by a finalizer that runs during the handler, by a function that then throws, or
-  by a trusted function that calls `current_exceptions()`. The handler can also be in a checked callee that only borrows the array.
-* **`if x` where `x` is not a `Bool`**: the `TypeError` refers to `x`, which the validator does not see.
-* **A `catch` block that starts with a loop**: its upsilon nodes are evaluated one after the other, but one may read a `PhiCNode` that
-  another has just overwritten. Both analyses make this mistake.
+* **Handlers in trusted functions that nobody finds.** The search for handlers relies on the edges that inference records and on the
+  types of the arguments. It does not see what a C function calls, nor a reference that is hidden in a `Ptr`, or in a subtype of `Number` or
+  `AbstractString` where only the abstract type is known.
 
 The verdict is wrong, but the program does the same without annotations:
 
