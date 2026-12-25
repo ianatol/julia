@@ -17,12 +17,6 @@ function accepted(@nospecialize(f), @nospecialize(tt=()))
     ok || show(stderr, MIME("text/plain"), r)
     return ok
 end
-# `Test` loads `Base64`, which has a stream of its own. While there is one, nothing that prints to `stdout` is proven, since `stdout` may be set to it.
-# The testset "output to `stdout`" has programs that are accepted without that package.
-function accepted_but_prints(@nospecialize(f), @nospecialize(tt=()))
-    vs = check_program(f, tt; verifier="").violations
-    return !isempty(vs) && all(v -> startswith(v.msg, Base.Compiler.BCK_WHY_OTHERS) && occursin("in Base64, if it is the type of `stdout`", v.msg), vs)
-end
 hints(@nospecialize(f), @nospecialize(tt=())) = Set((h.func, h.variable) for h in check_program(f, tt; verifier="").hints)
 getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.rule : rethrow() end
 
@@ -161,7 +155,7 @@ end
             foreach(x -> println(x), u)
             return sum(x -> 2x, v) + sum(w) + (any(x -> x > 3, u) ? 1 : 0) + sum(x * 2 for x in w)
         end
-        @test accepted_but_prints(higher, (Int,))
+        @test accepted(higher, (Int,))
         @borrowck function views(n::Int)
             v = collect(1:n)
             w = view(v, 2:n)
@@ -290,7 +284,7 @@ end
             haskey(d, "a") && delete!(d, "a")
             return n + length(d)
         end
-        @test accepted_but_prints(words, (String,))
+        @test accepted(words, (String,))
         @borrowck function dictvalues()
             d = Dict{Symbol,Vector{Int}}()
             d[:a] = [1]
@@ -1647,7 +1641,7 @@ end
         @test accepted(f, map(typeof, args))
         @test f(args...) == r
     end
-    @test accepted_but_prints(bank)
+    @test accepted(bank)
     @borrowck function resend()
         ch = Channel{Vector{Int}}(2)
         w = [1]
@@ -2093,12 +2087,11 @@ end
         @borrowck g1(n::Int) = (println(Shown(n)); n)
         @borrowck g2(n::Int) = (print(Shown(n), 1); n)
         check("show", !isempty(messages(g1)) && !isempty(messages(g2)))
-        # a stream that keeps the exception, and with it the array
+        # A stream that keeps the exception, and with it the array. The verdict does not cover that, but nothing is released early.
         const KEPT = Any[]
         struct Rec <: IO; end
         Base.unsafe_write(r::Rec, p::Ptr{UInt8}, n::UInt) = (push!(KEPT, current_exceptions()); Int(n))
-        check("invalidated", all(ci -> ci.max_world != typemax(UInt), cis[1:3]) && cis[4].max_world == typemax(UInt))
-        check("refused", all(f -> any(startswith("method of others in Base"), messages(f)), (f1, f2, f3)) && isempty(messages(f4)))
+        check("still valid", all(ci -> ci.max_world == typemax(UInt), cis)) # `stdout` is assumed not to be one
         old = stdout
         Base._redirect_io_global(Rec(), 1)
         for n in (100, 5000)
@@ -2892,4 +2885,68 @@ struct HasBuffer; io::IOBuffer; end
     @borrowck g1() = (io = new_buffer(); print(io, "ab"); contents(io))
     @borrowck g2(c::Bool) = (io = c ? IOBuffer() : new_buffer(); print(io, "ab"); s = takestring!(io); s)
     @test accepted(g1) && accepted(g2, (Bool,)) && g1() == g2(true) == g2(false) == "ab"
+end
+
+struct NegativeSize <: AbstractVector{Int}; n::Int; end
+@borrowck Base.size(a::NegativeSize) = (a.n,)
+@borrowck Base.getindex(a::NegativeSize, i::Int) = i
+struct OwnRange <: AbstractUnitRange{Int}; a::Int; b::Int; end
+@borrowck Base.first(r::OwnRange) = r.a
+@borrowck Base.last(r::OwnRange) = r.b
+macro new(T, args...)
+    esc(Expr(:new, T, args...))
+end
+
+@testset "ranges whose length comes from others" begin
+    @borrowck f1(w::Vector{Int}, n::Int) = (s = 0; for x in view(w, eachindex(NegativeSize(n))); s += x; end; s)
+    @borrowck f2(w::Vector{Int}, n::Int) = sum(view(w, axes(NegativeSize(n), 1)))
+    @borrowck f3(w::Vector{Int}, n::Int) = sum(view(w, LinearIndices(NegativeSize(n)).indices[1]))
+    @borrowck f4(w::Vector{Int}, n::Int) = sum(view(w, eachindex(reshape(NegativeSize(n), n))))
+    @borrowck f5(w::Vector{Int}, n::Int) = sum(view(w, eachindex(OwnRange(n, 0))))
+    @borrowck f6(w::Vector{Int}, n::Int) = sum(view(w, @new(Base.OneTo{Int}, n)))
+    @borrowck f7(w::Vector{Int}, n::Int) = sum(view(w, @new(UnitRange{Int}, 5, n)))
+    @borrowck f8(w::Vector{Int}, n::Int) = sum(view(w, eachindex(CartesianIndices((n:0,)))))
+    for f in (f1, f2, f3, f4, f5, f6, f7, f8)
+        @test rules(f, (Vector{Int}, Int)) == [:unsupported]
+    end
+    @borrowck g1(n::Int) = (a = zeros(n, 3); for I in CartesianIndices(a); a[I] = I[1]; end; for i in eachindex(a); a[i] += 1; end; sum(a))
+    @borrowck g2(v::Vector{NegativeSize}) = (s = 0; for i in eachindex(v); s += v[i].n; end; s)
+    @borrowck g3(n::Int) = (s = 0; for I in CartesianIndices((1:n, 2:3)); s += I[1] * I[2]; end; s)
+    @test accepted(g1, (Int,)) && accepted(g2, (Vector{NegativeSize},)) && accepted(g3, (Int,))
+    @test g1(4) == 42.0 && g2([NegativeSize(2)]) == 2 && g3(2) == 15
+end
+
+struct Wrapped{T}; x::T; end
+
+@testset "recursion with a type that grows" begin
+    @borrowck f1(x, k::Int) = k == 0 ? 0 : f1(Wrapped(x), k - 1)
+    @borrowck f2(x, k::Int) = k == 0 ? 0 : f3((x,), k - 1)
+    @borrowck f3(x, k::Int) = k == 0 ? 1 : f2(x, k - 1)
+    @test rules(f1, (Int, Int)) == [:unsupported] && rules(f2, (Int, Int)) == [:unsupported]
+    @test f1(1, 3) == 0 && f2(1, 3) == 1
+end
+
+struct VecAndInt; v::Vector{Int}; k::Int; end
+
+@testset "the check at the start does not confuse the optimizer" begin
+    @borrowck function f(n::Int)
+        c = fill(3, n); q = VecAndInt(c, 1); s = 0
+        try
+            for i3 in 1:3
+                try
+                    for i1 in 1:2; q = VecAndInt(q.v, 8); end
+                finally
+                end
+            end
+        catch
+        end
+        for j in 1:n; s += q.v[j] * j % 7; end
+        return s
+    end
+    err = mktemp() do path, io
+        redirect_stderr(() -> (@test f(100) == sum(3j % 7 for j = 1:100)), io)
+        flush(io)
+        read(path, String)
+    end
+    @test !occursin("Internal error", err)
 end

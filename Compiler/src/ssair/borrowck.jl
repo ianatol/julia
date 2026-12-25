@@ -663,7 +663,7 @@ end
 # * Each method that is reached is one of Julia itself, or a function that was given as an argument, which is checked as a call, or a
 #   call of `convert` which is checked as one, see `bck_converts`. What it does is of no interest: a method of others that looks
 #   harmless could be on this path for a reason that is not seen here.
-# * `stdout` and `stderr` may be streams of others, see `bck_streams`.
+# * `stdout` and `stderr` are taken to be streams of Julia itself, see `bck_streams`.
 #
 # All of this is about the code as it was inferred, which is what runs, or what it was inlined from.
 
@@ -729,7 +729,7 @@ function _bck_not_closed(prog::BckProgram, @nospecialize(tt), called::Bool, conv
     return nothing
 end
 
-# Follow everything that these methods can get to. With `streams`, look at what each of them does for a stream of others, too.
+# Follow everything that these methods can get to. `streams` is for output to `stdout`, which can reach more of them.
 function bck_follow_all!(prog::BckProgram, @nospecialize(tt), todo::Vector{BckReached}, seen::IdSet{Any}, later::Vector{Pair{Any,String}},
                          given::Vector{Any}, converts::Vector{Any}, flattens::Bool, streams::Bool)
     followed = get!(IdSet{Any}, prog.bykey, BCK_FOLLOWED)::IdSet{Any}
@@ -748,10 +748,6 @@ function bck_follow_all!(prog::BckProgram, @nospecialize(tt), todo::Vector{BckRe
             end
             push!(seen, mi)
             continue
-        end
-        if streams
-            why = bck_stream_of_others(prog, mi)
-            why === nothing || return why
         end
         ci = isa(code, CodeInstance) ? code : get(code_cache(prog.interp), mi, nothing)
         # Is there native code? Then an edge to it is enough, since it has edges itself.
@@ -796,19 +792,16 @@ function bck_follow_all!(prog::BckProgram, @nospecialize(tt), todo::Vector{BckRe
     return nothing
 end
 
-# `stdout` and `stderr` are global variables of the type `IO`, which may be set to a stream of others. A call for them is known only if
-# nobody else has a method that it could get to. To find the functions that it calls for a stream, follow the call for each kind of
-# stream of Julia itself. `SecretBuffer` has nothing but `write` for one byte, so for it the general methods are used. Then no method
-# of others may exist for any of these functions, with the type `IO` instead of that of the stream. This is an edge, so that a method that
-# is defined later invalidates.
+# `stdout` and `stderr` are global variables of the type `IO`. The guarantee assumes that they are streams of Julia itself that have a
+# lock, and they cannot be changed in checked code. So a call with one of them is followed for each kind of such streams.
 const BCK_STREAMS = Any[]
 const BCK_STREAM_SIGS = IdDict{Any,Any}() # another key: what was looked at already
 
 function bck_streams()
     if isempty(BCK_STREAMS)
         # An `IOContext` passes everything on to a stream of these kinds
-        push!(BCK_STREAMS, Base.TTY, Base.PipeEndpoint, Base.BufferStream, Base.IOStream, Base.Pipe, Base.IOBuffer, Base.DevNull,
-              Base.SecretBuffer, Core.CoreSTDOUT, Core.CoreSTDERR, Base.IOContext{Base.TTY})
+        push!(BCK_STREAMS, Base.TTY, Base.PipeEndpoint, Base.BufferStream, Base.IOStream, Base.Pipe, Base.DevNull,
+              Core.CoreSTDOUT, Core.CoreSTDERR, Base.IOContext{Base.TTY})
     end
     return BCK_STREAMS
 end
@@ -835,20 +828,6 @@ function bck_streams_not_closed(prog::BckProgram, @nospecialize(tt))
         known[tt] = why
     end
     return why
-end
-
-# Is there a method of others for a call like this one with another stream?
-function bck_stream_of_others(prog::BckProgram, mi::MethodInstance)
-    tt = mi.specTypes
-    isa(tt, DataType) || return nothing
-    streams = bck_streams()
-    Base.any(p -> contains_is(streams, p), tt.parameters) || return nothing
-    sig = Tuple{Any[contains_is(streams, p) ? IO : p for p in tt.parameters]...}
-    for match in bck_lookup!(prog, sig)
-        bck_is_base(match.method) || return bck_str(BCK_WHY_OTHERS, ": ", match.method.sig, " in ", match.method.module,
-                                                    ", if it is the type of `stdout` or `stderr`")
-    end
-    return nothing
 end
 
 function bck_push_edges!(todo::Vector{BckReached}, prog::BckProgram, edges::SimpleVector, looked::Bool)
@@ -1261,24 +1240,6 @@ function bck_converted_to(@nospecialize c)
     return isa(T, Type) ? T : nothing
 end
 
-# Returns the arguments with the results of these calls instead, or `nothing` if one of them may have another type
-function bck_converts!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{Any}, argtypes::Vector{Any})
-    converts = bck_converts(st.prog, f, argtypes)
-    isempty(converts) && return args
-    args = copy(args)
-    for (i, match) in converts
-        X = argtypes[i]
-        rt = typeinf_type(st.prog.interp, match)
-        rt !== nothing && rt <: X || return nothing
-        k = bck_kind(X)
-        tmp = k === BCK_PLAIN ? 0 : bck_newvar!(st.fn, k === BCK_SHARED, idx)
-        callee = bck_callee!(st.prog, specialize_method(match), :call, st.fn, idx)
-        bck_emit_call!(st, idx, OP_CALL, callee, Any[convert, bck_converted_to(argtypes[2]), args[i]], tmp)
-        args[i] = tmp == 0 ? nothing : BckVar(tmp)
-    end
-    return args
-end
-
 function bck_table_fn!(prog::BckProgram, e::BckTrusted, argtypes::Vector{Any}, @nospecialize(rt), caller, idx::Int)
     k = bck_kind(rt)
     byrole = get(prog.bykey, e, nothing)
@@ -1539,10 +1500,29 @@ function bck_checked(st::BckExtract, @nospecialize x)
     return x === true
 end
 
+# Each instance of a method is inferred on its own, without the limits that inference has for a recursion. In one like `f(x) = f((x,))`
+# each call has a new type.
+function bck_is_endless(prog::BckProgram, fn::BckFn)
+    length(prog.fns) > 5000 && return true
+    m = (fn.mi::MethodInstance).def
+    n = 0
+    c = fn.caller
+    while c !== nothing
+        mi = (c::BckFn).mi
+        mi !== nothing && mi.def === m && (n += 1)
+        c = c.caller
+    end
+    return n > 40
+end
+
 function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=nothing, @nospecialize(givenrt=Any))
     fn.done = true
     mi = fn.mi::MethodInstance
     m = mi.def::Method
+    if given === nothing && bck_is_endless(prog, fn)
+        bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` is called for too many types: the functions of this program are too many, or have no end"))
+        return bck_giveup!(fn)
+    end
     if isdefined(m, :generator)
         bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` is a generated function"))
         return bck_giveup!(fn)
@@ -1920,11 +1900,7 @@ function bck_new!(st::BckExtract, @nospecialize(T), args::Vector{Any}, dst::Int)
     end
     bck_split!(st, T, args, dst) && return
     vs = bck_uses!(st, args, 2)
-    if dst <= 0
-        bck_reads!(st, args, 2, 0) # a `TypeError` could refer to them
-        isa(U, DataType) && contains_is(BCK_SYNC, U.name) || return
-        dst = bck_newvar!(st.fn, true, st.idx)
-    end
+    # This is also for plain types, which have no variable. Functions of Base rely on what is in a range, for example.
     if !isa(U, DataType) || isabstracttype(U)
         return bck_bad!(st, :unsupported, "the type of a new object is not known", args)
     end
@@ -1933,6 +1909,11 @@ function bck_new!(st::BckExtract, @nospecialize(T), args::Vector{Any}, dst::Int)
     end
     if !bck_may_create(st, U)
         return bck_bad!(st, :unsupported, bck_str("a `", T, "` is created without its constructor"), args)
+    end
+    if dst <= 0
+        bck_reads!(st, args, 2, 0) # a `TypeError` could refer to them
+        contains_is(BCK_SYNC, U.name) || return
+        dst = bck_newvar!(st.fn, true, st.idx)
     end
     if contains_is(BCK_SYNC, U.name) && !isempty(vs)
         return bck_bad!(st, :unsupported, bck_str("a `", T, "` is created without its constructor"), args)
@@ -2335,11 +2316,31 @@ function bck_not_proper(st::BckExtract, idx::Int, args::Vector{Any}, match::Meth
     known === true && return nothing
     name = match.method.name
     known === false && return bck_str(BCK_WHY_LENGTH, ": it may be too long to be counted, and then `", name, "` makes a range with a negative length")
-    # A method of Base that names the function knows what to give to it. Without a check of the code, the same is needed for each
-    # function in the arguments.
-    bck_is_named(st, args[1]) && (!pure || Base.all(a -> bck_is_named(st, a), bck_given_operands(args, sig))) && return nothing
+    # A method of Base that names the function knows what to give to it, unless that is computed by a method of others, such as `size` for
+    # their type of array in `axes(A) = map(unchecked_oneto, size(A))`. If the code is checked, then what it calls is what matters. Without
+    # a check of the code, the same is needed for each function in the arguments. The parts of models take the arguments as they are.
+    bck_is_named(st, args[1]) &&
+        (!pure || !bck_asks_others(Base.startswith(Base.String(name), "_model_") ? sig : (st.fn.mi::MethodInstance).specTypes) &&
+            Base.all(a -> bck_is_named(st, a), bck_given_operands(args, sig))) && return nothing
     bck_is_for_all(match.method) || return bck_str(BCK_WHY_INTERNAL, ": `", name, "` makes a `", t, "`, and may not check it")
     return pure ? bck_str(BCK_WHY_UNLISTED, ": `", name, "` makes a `", t, "`, and is not known to return only proper ones") : nothing
+end
+# Can a method for these arguments get a size, a length or an element of an object of others? That of an array of Base with elements of
+# others is known, and a function has none.
+function bck_asks_others(@nospecialize(t), depth::Int=0)
+    depth > 20 && return true
+    t = unwrap_unionall(t)
+    isa(t, Union) && return bck_asks_others(t.a, depth + 1) || bck_asks_others(t.b, depth + 1)
+    isa(t, TypeVar) && return bck_asks_others(t.ub, depth + 1)
+    isvarargtype(t) && return bck_asks_others(unwrapva(t), depth + 1)
+    (t === Bottom || isType(t)) && return false
+    isa(t, DataType) || return true
+    (t <: Function || t <: Array || t <: GenericMemory) && return false
+    bck_is_base(t.name.module) && (t === DataType || !isabstracttype(t)) || return true
+    for p in t.parameters
+        isa(p, Union{Type,TypeVar}) && bck_asks_others(p, depth + 1) && return true
+    end
+    return false
 end
 const BCK_WHY_INTERNAL = "an internal function of Base"
 const BCK_WHY_UNLISTED = "a function of Base that is not listed"
@@ -2560,6 +2561,24 @@ function bck_match_call!(st::BckExtract, idx::Int, call::Pair, match::MethodMatc
     end
     mi = specialize_method(match)
     return bck_emit_call!(st, idx, OP_CALL, bck_callee!(prog, mi, :call, st.fn, idx; split=bck_split_args(st, mi, args)), args, dst)
+end
+
+# Returns the arguments with the results of these calls instead, or `nothing` if one of them may have another type
+function bck_converts!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{Any}, argtypes::Vector{Any})
+    converts = bck_converts(st.prog, f, argtypes)
+    isempty(converts) && return args
+    args = copy(args)
+    for (i, match) in converts
+        X = argtypes[i]
+        rt = typeinf_type(st.prog.interp, match)
+        rt !== nothing && rt <: X || return nothing
+        k = bck_kind(X)
+        tmp = k === BCK_PLAIN ? 0 : bck_newvar!(st.fn, k === BCK_SHARED, idx)
+        callee = bck_callee!(st.prog, specialize_method(match), :call, st.fn, idx)
+        bck_emit_call!(st, idx, OP_CALL, callee, Any[convert, bck_converted_to(argtypes[2]), args[i]], tmp)
+        args[i] = tmp == 0 ? nothing : BckVar(tmp)
+    end
+    return args
 end
 
 function bck_trusted_call!(st::BckExtract, idx::Int, e::BckTrusted, args::Vector{Any}, argtypes::Vector{Any}, dst::Int)
@@ -4491,7 +4510,8 @@ function bck_remove_guard!(ir::IRCode)
             found = true
         end
     end
-    return found ? compact!(ir, true) : ir # removes the branch
+    # The branch is removed after inlining. Doing it here, with `compact!(ir, true)`, breaks an assumption of `sroa_pass!`.
+    return ir
 end
 
 # After the other passes: remove hints that are not justified in the optimized code. The passes do not know what a hint

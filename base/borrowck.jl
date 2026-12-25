@@ -692,7 +692,7 @@ function _borrowck_table!()
     t(parse, Tuple{Type{<:_BNum},_BStr}, (b,), :fresh, "reads a string, throws if it is not a number")
     t(tryparse, Tuple{Type{<:_BNum},_BStr}, (b,), :fresh, "reads a string")
     for f in (print, println)
-        t(f, Tuple{Vararg{_BPrint}}, (b,), :fresh, "prints values of Base to stdout, which has a lock")
+        t(f, Tuple{Vararg{_BPrint}}, (b,), :fresh, "prints values of Base to `stdout`, which is assumed to be a stream of Julia itself that has a lock")
     end
 
     # A vector that shares the buffer could change the string later, so all of them are taken
@@ -806,7 +806,7 @@ function _borrowck_table!()
     for f in (axes, eachindex, keys)
         p(f, Tuple{Tuple})
     end
-    p(eachindex, Tuple{CartesianIndices{N,<:Tuple{Vararg{Union{OneTo{Int},UnitRange{Int}}}}} where N})
+    p(eachindex, Tuple{CartesianIndices{N,<:Tuple{Vararg{OneTo{Int}}}} where N}) # it takes their axes
     for f in (axes, eachindex, keys, pairs, LinearIndices, CartesianIndices)
         p(f, Tuple{R}; counted=true)
     end

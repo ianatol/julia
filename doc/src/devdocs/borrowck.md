@@ -232,11 +232,10 @@ function can call has to be known. What is not known is refused:
   `convert(T, x)` for each value, even if it has the type `T`. If that is a method of others, then the certificate has a call of it before the
   operation, so the method needs a signature, like all others (`bck_converts`). Its result must have the type of its argument.
 
-`stdout` and `stderr` are global variables that may be set to a stream of others. So what `print` and `println` call there is known only if nobody
-else has a method for it. To find out which functions these are, the call is followed for each kind of stream that Base has, and for each
-function that gets the stream, there must be no method of others for the type `IO` in this place (`bck_streams`). This is recorded as an edge, too.
-So programs that print are proven, until a package with a stream of its own is loaded, such as `Base64`, which `Test`, `Markdown` and the REPL load. Then
-they are refused, whether or not `stdout` was changed. Printing to an `IOBuffer` is not affected.
+`stdout` and `stderr` are global variables of the type `IO`. That they are streams of Julia itself which have a lock (a terminal, a file, a
+pipe) is an assumption of the guarantee, like the arguments of the entry point: checked code cannot change them. What `print` and `println`
+call is followed for each of these kinds of streams (`bck_streams`). If other code sets `stdout` to an `IOBuffer`, or to a stream
+of its own, then the verdict does not hold for a program that prints. No array is released early because of it.
 
 If the code is too large or cannot be found, then the reason is `code of Base that is not known`. The reasons start with these words, so
 that they can be counted. Where they only cost a hint, `BCK_REASONS` collects them.
@@ -680,6 +679,8 @@ The guarantee assumes, and does not prove, that
 * trusted functions keep their signatures, and do the same as their models;
 * hints for buffers that are not in the certificate are right, by the arguments above;
 * the caller of the entry point keeps its signature;
+* `stdout` and `stderr` are streams of Julia itself that have a lock;
+* no C function calls back into Julia code that was not checked, for example a timer that other code gave to libuv, which runs when a task waits;
 * the operating system and the hardware behave.
 
 Each report repeats this, with the trusted functions it used.
@@ -692,11 +693,7 @@ certificates, so it does not cover them: here the certificate, or something it t
 Not confirmed with a program, but not excluded either:
 
 * **The scheduler.** A task that waits may switch to the task of the scheduler (`wait_forever`). If that one fails, it prints its own error
-  to `stderr`. This is the only method whose calls are not looked at. It gets nothing of the program, but a stream of others would be called.
-* **C functions that call back.** A function in `@cfunction` is followed, and so is each C function of the runtime that calls a Julia function
-  by its name (`jl_apply...`, `jl_call...` and a few others are refused). That another C function calls one is not seen.
-* **Streams of others** are recognized by the functions that Base calls for its own streams. A function that it calls only for a stream which
-  none of these is like would be missed.
+  to `stderr`. This is the only method whose calls are not looked at. It gets nothing of the program.
 * **C functions that Base calls.** For functions of Base, the search for handlers does not refuse a C function that is not known. One that calls Julia code in
   a handler would not be found.
 * **The compiler and `check_program` can still differ.** Both infer the program, and where a recursion is cut off, or how a constant is used in code that is
