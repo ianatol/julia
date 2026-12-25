@@ -1226,7 +1226,7 @@ global VALIDATOR_KEEPS = nothing
         for f in (f5, f6, f7, f8), n in (100, 1000)
             @test f(n) == 2n
         end
-        # when the handler ends, the exception is gone
+        # after a handler, all that the exception may refer to is left to the collector
         @borrowck function f4(n::Int)
             v = collect(1:n)
             return try
@@ -1236,7 +1236,7 @@ global VALIDATOR_KEEPS = nothing
             end
         end
         @test f4(1000) == 0
-        @test freed(f4, 1000) == 1
+        @test freed(f4, 1000) == 0
         # a handler gets the value from before or after an assignment
         @borrowck function f3(n::Int, k::Int)
             v = zeros(n)
@@ -1473,7 +1473,7 @@ global VALIDATOR_KEEPS = nothing
         f16(n) = (m = Memory{Int}(undef, n); s = 0; try; Base.throw_boundserror(m, n); catch; ccall(:jl_gc_release_memory, Cint, (Any,), m); s = parse(Int, string(n)); end; s)
         @test ok(f16, (Int,), identity)[1] != 0
         f17(n) = (m = Memory{Int}(undef, n); s = 0; try; Base.throw_boundserror(m, n); catch; s = 1; end; ccall(:jl_gc_release_memory, Cint, (Any,), m); s)
-        @test ok(f17, (Int,), identity)[1] == 0
+        @test ok(f17, (Int,), identity)[1] != 0
         # the buffer from before a call, although the array still has it
         f18(v::Vector{Int}) = ccall(:jl_gc_release_memory, Cint, (Any,), v.ref.mem)
         @test ok(f18, (Vector{Int},), identity)[1] != 0
@@ -2199,7 +2199,7 @@ end
     end
     return s + h.a
 end
-# In these, nobody can look at an exception that refers to an array, so they are released
+# What the handler does makes no difference. In `g3`, `b` is made after the handler, so it is released.
 @borrowck g1(n::Int) = (a = fill(1, n); s = 0; (try; s = a[n+1]; catch; s = 2; end); s + a[1])
 @borrowck g2(n::Int) = (a = fill(1, n); s = quiet(a); s + a[1])
 @borrowck g3(n::Int) = (a = fill(1, n); s = 0; (try; s = a[n]; catch; s = 2; end); s += a[1]; b = fill(2, n); logit(); s + b[1])
@@ -2260,7 +2260,7 @@ end
     for (f, x) in (C.g1 => 3, C.g2 => 1, C.g3 => 4, C.g4 => 3)
         empty!(C.SAVED)
         @test accepted_quietly(f, (Int,))
-        @test f === C.g4 ? compiled_hints(f, (Int,))[1] == 0 : compiled_hints(f, (Int,))[1] >= 1
+        @test compiled_hints(f, (Int,))[1] == (f === C.g3)
         @test f(5000) == x
         others = reuse(5000)
         @test saved_ok()
@@ -2277,6 +2277,154 @@ end
     for x in (BC.BCK_WHY_CAUGHT, BC.BCK_WHY_CALLEE)
         @test any(startswith(x), why)
     end
+end
+# Whatever a handler does, others may have the exception afterwards. In some of these it allocates where the code does not show it.
+module HandlerTests
+using Base: @borrowck, @own
+using Base.ScopedValues: ScopedValue, with
+mutable struct Handle; a::Int; end
+struct Err <: Exception; o::Handle; end
+struct S; x::Any; k::Int; end
+struct V{N}; x::Int; end
+@own x=:mut fin(x::Handle) = (x.a = -1; nothing)
+@noinline @borrowck mk(k::Int) = (o = Handle(k); finalizer(fin, o); o)
+@noinline @borrowck bad(o::Handle) = throw(Err(o))
+@borrowck box1(n::Int, m::Int) = (a = fill(1, n); v = Vector{Any}(undef, 4); s = 0; (try; s = a[n+1]; catch; for i in 1:m; v[1] = i; end; end); s + a[1])
+@borrowck box2(n::Int, m::Int) = (a = fill(1, n); v = Vector{S}(undef, 4); s = 0; (try; s = a[n+1]; catch; for i in 1:m; v[1] = S(i, i); end; end); s + a[1])
+@borrowck box3(n::Int, m::Int) = (o = mk(1); v = Vector{Any}(undef, 4); s = 0; (try; bad(o); catch; for i in 1:m; v[1] = i; end; end); s + o.a)
+@borrowck nothing_(n::Int, m::Int) = (a = fill(1, n); (try; a[n+1]; catch; end); a[1])
+@borrowck function slot(n::Int, m::Int)
+    a = fill(1, n); b = [7, 8]; s = 0
+    try
+        s = a[n+1]
+    catch
+        x = V{5}(m)
+        try
+            x = V{1}(m); s += b[(m & 1) + 1]
+            x = V{2}(m); s += b[1]
+        catch
+            return x isa V{1} ? -1 : -2
+        end
+    end
+    return s + a[1]
+end
+# in a callee, also one that only throws in the inner handler
+@noinline @borrowck function callee1(a::Vector{Int}, n::Int, m::Int)
+    b = [7, 8]; s = 0
+    try
+        s = a[n+1]
+    catch
+        x = (m,)
+        try; s += b[1]; x = (1.0,); s += b[1]; x = (0x01,); s += b[1]; catch; x[1] === 5 && rethrow(); rethrow(); end
+    end
+    return s
+end
+@borrowck callee(n::Int, m::Int) = (a = fill(1, n); s = callee1(a, n, m); s + a[1])
+# a handler that always throws keeps nothing itself, but the one that gets the exception does
+@borrowck thrown(n::Int, m::Int) = (a = fill(1, n); s = a[1]; (try; s += a[m]; finally; s += 1; end); s)
+@borrowck thrown2(n::Int, m::Int) = (a = fill(1, n); s = 0; (try; (try; s += a[n+m]; finally; s += 1; end); catch; end); s + a[1])
+
+# Trusted functions that lead the object to a handler in a way that types do not show
+const CTX = ScopedValue{Vector{Int}}(Int[])
+const GLOB = Ref{Vector{Int}}(Int[])
+@noinline step1() = (try; CTX[][5001]; catch; 0; end)
+@noinline step2() = (try; GLOB[][5001]; catch; 0; end)
+@noinline step3() = (try; (task_local_storage(:v)::Vector{Int})[5001]; catch; 0; end)
+@noinline step4(p::Ptr{Cvoid}) = (try; (unsafe_pointer_to_objref(p)::Vector{Int})[5001]; catch; 0; end)
+@noinline step5(p::UInt) = (try; (unsafe_pointer_to_objref(Ptr{Cvoid}(p))::Vector{Int})[5001]; catch; 0; end)
+struct Num <: Number; v::Vector{Int}; end
+@noinline step6(x::Number) = (try; (x::Num).v[5001]; catch; 0; end)
+@noinline @own trusted=:test t1(x::Vector{Int}) = (with(step1, CTX => x); 0)
+@noinline @own trusted=:test t2(x::Vector{Int}) = (GLOB[] = x; step2(); GLOB[] = Int[]; 0)
+@noinline @own trusted=:test t3(x::Vector{Int}) = (task_local_storage(step3, :v, x); 0)
+@noinline @own trusted=:test t4(x::Vector{Int}) = GC.@preserve x step4(pointer_from_objref(x))
+@noinline @own trusted=:test t5(x::Vector{Int}) = GC.@preserve x step5(UInt(pointer_from_objref(x)))
+@noinline @own trusted=:test t6(x::Vector{Int}) = step6(Base.inferencebarrier(Num(x))::Number)
+# a call that is not resolved, and C functions
+@noinline @own trusted=:test t7(x::Vector{Int}) = (Base.inferencebarrier(sum)(x); 0)
+@noinline @own trusted=:test t8(x::Vector{Int}) = (ccall(:jl_gc_enable, Cint, (Cint,), 1); 0)
+@noinline @own trusted=:test t9(x::Vector{Int}) = (GC.@preserve x ccall((:memcpy, "libnotthere"), Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), pointer(x), pointer(x), 0); 0)
+@noinline @own trusted=:test good1(x::Vector{Int}) = @inbounds x[1]
+for i in 1:9
+    @eval @borrowck $(Symbol(:f, i))(n::Int) = (a = fill(1, n); s = $(Symbol(:t, i))(a); s + a[1])
+end
+@borrowck f10(n::Int) = (a = fill(1, n); s = good1(a); s + a[1])
+end
+
+@testset "what a handler does makes no difference" begin
+    H = HandlerTests
+    for (f, x) in (H.box1 => 1, H.box2 => 1, H.box3 => 1, H.nothing_ => 1, H.slot => 16, H.callee => 22, H.thrown2 => 2)
+        @test accepted_quietly(f, (Int, Int))
+        @test f(5000, 3) == x
+        # some have an array of their own that dies elsewhere, but nothing is left for `a` or the object
+        BC.BCK_REASONS[] = Any[]
+        why = try; code_typed(f, (Int, Int)); String[last(r) for r in BC.BCK_REASONS[]]; finally; BC.BCK_REASONS[] = nothing; end
+        @test any(w -> startswith(w, BC.BCK_WHY_CAUGHT) || startswith(w, BC.BCK_WHY_CALLEE), why)
+        f in (H.box1, H.box2, H.nothing_, H.callee, H.thrown2) && @test compiled_hints(f, (Int, Int))[1] == 0
+        f === H.box3 && @test compiled_hints(f, (Int, Int))[2] == 0
+    end
+    @test accepted_quietly(H.thrown, (Int, Int)) && H.thrown(5000, 3) == 3
+    @test compiled_hints(H.thrown, (Int, Int))[1] >= 1
+end
+
+@testset "handlers in trusted functions" begin
+    H = HandlerTests
+    for f in (H.f1, H.f2, H.f3, H.f4, H.f5, H.f6, H.f7, H.f8, H.f9)
+        @test compiled_hints(f, (Int,)) == (0, 0)
+        f === H.f9 || @test f(5000) isa Int
+    end
+    @test compiled_hints(H.f10, (Int,))[1] >= 1 && H.f10(5000) == 2
+    # a function of Base keeps the filter by types only if it uses nothing that others can see
+    held = Any[Vector{Int}, Memory{Int}]
+    for t in (Ptr{Cvoid}, Ptr{Int}, Tuple{Ptr{Cvoid}}, Number, Integer, AbstractString, AbstractChar, Vector{Number}, Any, Vector{Int})
+        @test BC.bck_may_hold(t, held)
+    end
+    for t in (Int, Tuple{Int,Float64}, String, Vector{Float64}, Nothing)
+        @test !BC.bck_may_hold(t, held)
+    end
+    # a name says nothing about a C function of another library
+    @test BC.bck_foreign_name(Expr(:foreigncall, QuoteNode(:memcpy))) === :memcpy
+    @test BC.bck_foreign_name(Expr(:foreigncall, Expr(:tuple, QuoteNode(:memcpy), "libother"))) !== :memcpy
+end
+
+@noinline @own o=:mut setv_(o::Holder, x::Int, n::Int) = (o.v = fill(x, n); nothing)
+@noinline @borrowck throws_(v::Vector{Int}, k::Int) = v[k]
+@testset "`check_program` finds what the compiler finds" begin
+    # With the constant, `check_program` sees that nothing gets to `setv_`, and the compiler does not
+    @noinline @borrowck k1(o::Holder, n::Int) = ((try; throws_(o.v, 0); setv_(o, 7, n); catch; end); 0)
+    @borrowck f1(n::Int) = (o = Holder(fill(4, n)); k1(o, n); o.v[1])
+    @noinline @borrowck k2(o::Holder, n::Int) = (s = throws_(o.v, 0); setv_(o, 7, n); s)
+    @borrowck f2(n::Int) = (o = Holder(fill(4, n)); s = 0; (try; s = k2(o, n); catch; s = 1; end); s + o.v[1])
+    @noinline @borrowck k3(o::Holder, k::Int) = (k > 0 && setv_(o, 7, k); 0)
+    @borrowck f3(n::Int) = (o = Holder(fill(4, n)); k3(o, 0); o.v[1])
+    for (f, k) in ((f1, k1), (f2, k2), (f3, k3))
+        r = check_program(f, (Int,); verifier=VERIFIER)
+        @test r.status === :rejected && any(v -> v.rule === :read_only, r.violations)
+        @test getrule(k, Holder([1, 2]), 5) === :read_only
+    end
+    # Compiled code for a function argument that is not called has the type `Function`
+    @noinline @borrowck function k4(f, xs::Vector{Any}, n::Int)
+        xs[1] = n
+        return f === nothing ? 0 : f isa Function ? 1 : 2
+    end
+    @borrowck f4(n::Int) = k4(sin, Any[0, 0], n)
+    @test check_program(f4, (Int,); verifier="").status === (getrule(f4, 1) === :none ? :not_verified : :rejected)
+end
+
+@testset "violations in closures" begin
+    # However the closure is called, the method that it belongs to throws
+    @borrowck g1() = (c = Channel{Vector{Int}}(10); v = [1]; map(x -> (put!(c, v); 1), [1, 2]); length(v))
+    @borrowck g2() = (c = Channel{Vector{Int}}(10); v = [1]; map(x -> (put!(c, v); 1), [1, 2]); 1)
+    @borrowck g3() = (c = Channel{Vector{Int}}(10); v = [1]; any(x -> (put!(c, v); false), [1, 2]); 1)
+    @borrowck g4() = (c = Channel{Vector{Int}}(10); v = [1]; foreach(x -> put!(c, v), [1, 2]); 1)
+    for g in (g1, g2, g3, g4)
+        @test rules(g) == [:use_after_move]
+        @test getrule(g) === :use_after_move
+    end
+    # and so it does for its caller
+    @noinline @borrowck g5(c::Channel{Vector{Int}}, v::Vector{Int}) = (map(x -> (v[1] = x; 1), [1, 2]); 1)
+    @borrowck g6() = (c = Channel{Vector{Int}}(10); v = [1]; g5(c, v))
+    @test !accepted_quietly(g6, ()) && getrule(g6) !== :none
 end
 @testset "handlers that start with a loop" begin
     for n in (100, 5000)

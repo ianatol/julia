@@ -122,10 +122,18 @@ not for memory safety, and are not part of the certificate.
   statement.
 * Modes of arguments with plain or shared types have no effect, as this can depend on type parameters.
 * `self` names the called object of a closure or functor.
-* A checked `@borrowck` or `@own` method that has a violation throws a `BorrowCheckError` when called. `unsupported`
-  alone does not have this effect; it only prevents a proof. The compiler does this, so methods that it does not optimize
+* A checked `@borrowck` or `@own` method that has a violation throws a `BorrowCheckError` when called. Violations in its closures
+  and in inferred functions that it calls count as its own. It does not matter how the closure is called: `map(f, xs)` is checked through
+  the model of `map`, and a violation that only shows in the model, because it calls `f` twice, is one of the method. A violation in
+  a function of a library that is not a model does not make the method throw. But the function then counts as unknown, which prevents a proof, and hints
+  for all that it gets. `unsupported` alone does not have the effect either.
+* The compiler does this, so methods that it does not optimize
   are not rejected, and get no hints: those run with `--compile=min` or `--compile=no`, or in a module with these options or
   `infer=false`. `check_program` works there as usual.
+* `check_program` infers a program again, with constants, and may see that some code cannot be reached where the compiler does not.
+  So it also infers each method with a signature that the program may call in the way the compiler does (`bck_compiled_error`), for the types of the call
+  and for those that code is compiled for, if they are different, as for a `Function` that is only passed on. What it finds there
+  is a violation of the program.
 * Anonymous functions, closures, methods of Base without a signature, and generated keyword and default-argument
   methods are *inferred*: they get the weakest modes that their bodies allow.
 
@@ -180,7 +188,8 @@ A trusted function must be memory safe for **every** argument that satisfies its
 function with an `unsafe` block in Rust. It does its own checks and its own `GC.@preserve`. For a `Ptr{T}` argument,
 it may assume one valid `T`, and no more. `memcpy` with a length can therefore not be trusted, only a wrapper that
 takes arrays and checks them. It must not block, give a reference to another task, or store one in a synchronized object:
-those need the operations `recv`, `send`, `spawn`, `join` and `store`.
+those need the operations `recv`, `send`, `spawn`, `join` and `store`. An object that it lets a finalizer or an exception handler get may be kept
+by others, and this is not a violation, but it costs hints: see "Caught exceptions" below.
 
 An entry of the table applies to argument types that it lists, and only if the function calls no code outside of Base
 for them. `sort!(::Vector{Float64})` can be an entry, and `sort!` for elements with a user-defined `isless` cannot. An
@@ -317,30 +326,33 @@ methods can be called from there:
 
 Then a hint is valid in any checked method, whether or not the whole program is proven. It is inserted only on paths
 that return, at the last use, at the start of a block, or at the end of a predecessor if the object is dead already on
-another way into the block. On exceptional paths it is left to the collector. What a caught exception may refer to is released
-only after `pop_exception`, and only if the handler is a single block. See also "Caught exceptions" below.
+another way into the block. On exceptional paths it is left to the collector, and so is everything that a caught exception may refer to. See
+"Caught exceptions" below.
 
 ### Caught exceptions
 
 While a handler runs, `current_exceptions()` finds the exception, and with it everything that it refers to. Not only the code of the
 handler can ask for it: each function that it calls can, and at each allocation a collection may run a finalizer of
 anybody, on the same task. If one of them stores the exception somewhere, then the objects are reachable for good. So nothing that a caught exception
-may refer to is released or finalized, unless **nothing that could look at it** runs before the handler ends.
+may refer to is released or finalized, from the start of the handler on. **What the handler does is not looked at.** Earlier versions did,
+and it was wrong each time: a store that allocates a box, or a variable that is assigned in an inner `try` block, is enough for a collection.
 
-* **Which code looks.** `bck_is_quiet` lists what cannot: arithmetic, comparisons, branches, access to fields and elements without a
-  box, `rethrow()`, and the C functions for hints and for copying memory. Everything else counts, also each allocation.
-  Before inlining, that includes `getindex`, `setindex!` and `length` of arrays of numbers.
 * **What it may refer to.** All regions that are used in the `try` block, and in the handlers in it that can throw on.
 * **Paths.** If the method always throws after the handler, as with `finally`, then only the handlers around it matter, here or in a caller.
-* **Callees.** `BckCaught` is a part of the summary of each method. It says which groups of parameters may be saved that way, whether the result
-  may be, and whether something looks at an exception that leaves the method. In callers, these arguments count as
-  reachable from outside. The other direction needs no summary: a callee only frees what it made itself, and the exceptions
-  of its callers cannot refer to that.
-* **Functions of Base, and trusted functions,** have no summary. Their lowered code is searched for handlers, and that of all
-  functions that they call (`bck_catches`). A handler does not matter in a function none of whose arguments can hold an object of a type
-  that the caller gave. Many functions print into a buffer for the message of an error, for example, and `print` has a handler.
-  If a call is not resolved, the code is not available, or it leads to more than 2000 methods, then the function
-  counts as one with a handler.
+* **Callees.** `BckCaught` is a part of the summary of each method. It says which groups of parameters may be saved that way, and whether the result
+  may be. In callers, these arguments count as reachable from outside. The other direction needs no summary: a callee only frees what it made itself,
+  and the exceptions of its callers cannot refer to that.
+* **Trusted functions** of users have no summary. Their lowered code is searched, and that of all functions that they call (`bck_catches`).
+  They count as functions that keep all their arguments and their result if there is any handler, a call that is not
+  resolved, code that is not available, or a C function that is not in `BCK_FOREIGN_NO_HANDLER`. This is a short list of functions like `memcpy`,
+  which only counts for a call without a library name. The types of the arguments are not considered, since a scoped value, a global or a pointer can
+  lead the object to the handler. A trusted function that does not call much keeps its hints.
+* **Functions of Base** are searched the same way, but only a handler after which the function can return matters, and not in a function
+  none of whose arguments and results can hold an object of a type that the caller gave. Many functions print into a buffer for the message of an error, for
+  example, and `print` has a handler. A `Ptr` and an abstract type can hold anything. This only holds if no other way leads to the
+  object. So if one of the functions with such an argument uses the current task, a scoped value, or a global that may refer to such an
+  object (`bck_uses_context`), then all functions are searched without regard to types.
+* If the search leads to more than 2000 methods, the function counts as one with a handler.
 
 ### Objects that die before their region
 
@@ -585,10 +597,8 @@ hint is removed if a cleared value is used on some path after it. What makes thi
 * **Throwing calls** do not return, so they link nothing in the code after them. They still count as a use.
 * **Exceptions.** From a statement in a `try` block, the handler gets the relation and the cleared values from before and
   after it. The exception may refer to all operands of the statement, and stays on the exception stack until the handler ends,
-  where `rethrow` and `current_exceptions` find it. So another special variable stands for caught exceptions, and a hint
-  for something related to it is removed. If a statement runs while there is one, and `bck_is_quiet` does not know that it cannot look at the exception,
-  then everything that the exception refers to is related to `EXT` from there on. This includes statements that throw, because the
-  new exception is allocated while the old one is on the stack. Every statement may throw unless its kind never does or it is known to be `nothrow`. For
+  where `rethrow` and `current_exceptions` find it. If the method can return after the handler, then all these operands are related to `EXT` where
+  the handler starts. Every statement may throw unless its kind never does or it is known to be `nothrow`. For
   example, `if x` throws an error that refers to `x`, unless `x` is known to be a `Bool`.
 * **Globals and literals** can be reached by everyone, and so can the scope of a `try` block (`Core.current_scope`). They count as `EXT`.
 * **Callees** that were checked, or that are in the table, have their signatures. For others, all operands and the result are
@@ -599,6 +609,8 @@ hint is removed if a cleared value is used on some path after it. What makes thi
   - The functions in `BCK_FRESH`, such as `collect` and `vcat`, return an array that nobody else has, if its elements are plain.
     This includes that `similar` returns a new array.
   - Those in `BCK_FIRST`, such as `copyto!`, return their first array.
+
+  Both lists are for the functions that these names have in Base, not for others with the same name.
 * **Headers.** After the buffer is gone, objects that refer to it are still there. Loading fields, the length of a `Memory`,
   comparison with `===` and arithmetic with the address are allowed, and what they return is followed. A load or store of
   an element, a call, or storing it somewhere is not.
@@ -669,11 +681,6 @@ Each report repeats this, with the trusted functions it used.
 Unless it says otherwise, each of these was confirmed with a program that is accepted, most of them with the verdict `proven`. The theorem is about
 certificates, so it does not cover them: here the certificate, or something it takes for granted, is wrong.
 
-An array is released, or an object finalized, while it can still be reached:
-
-* **Handlers in trusted functions that nobody finds.** The search for handlers relies on the edges that inference records and on the
-  types of the arguments. It does not see what a C function calls, nor a reference that is hidden in a `Ptr`.
-
 Not confirmed with a program, but not excluded either:
 
 * **The scheduler.** A task that waits may switch to the task of the scheduler (`wait_forever`). If that one fails, it prints its own error
@@ -682,6 +689,11 @@ Not confirmed with a program, but not excluded either:
   by its name (`jl_apply...`, `jl_call...` and a few others are refused). That another C function calls one is not seen.
 * **Streams of others** are recognized by the functions that Base calls for its own streams. A function that it calls only for a stream which
   none of these is like would be missed.
+* **C functions that Base calls.** For functions of Base, the search for handlers does not refuse a C function that is not known. One that calls Julia code in
+  a handler would not be found.
+* **The compiler and `check_program` can still differ.** Both infer the program, and where a recursion is cut off, or how a constant is used in code that is
+  inlined, depends on the order. Then a method could throw a `BorrowCheckError` although `check_program` found nothing. That is an error, not
+  an unsafe access.
 
 ## Limits and extensions
 
