@@ -416,7 +416,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_code_info_t {
     uint8_t nospecializeinfer;
     uint8_t isva;
     // uint8 settings
-    uint8_t inlining; // 0 = default; 1 = @inline; 2 = @noinline
+    uint8_t inlining; // 0 = default; 1 = @inline; 2 = @noinline; 3 = never, also with @inline at the call site
     uint8_t constprop; // 0 = use heuristic; 1 = aggressive; 2 = none
     _jl_purity_overrides_t purity;
     // uint16 settings

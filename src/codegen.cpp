@@ -9811,7 +9811,7 @@ static jl_llvm_functions_t
         FnAttrs.addAttribute(polly::PollySkipFnAttr);
 #endif
 
-    if (src->inlining == 2)
+    if (src->inlining >= 2)
         FnAttrs.addAttribute(Attribute::NoInline);
 
     // Add strong stack protection for debug builds only when using the large code model,

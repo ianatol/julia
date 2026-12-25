@@ -593,7 +593,7 @@ end
 function inline_cost_model(interp::AbstractInterpreter, result::InferenceResult,
         inline_flag::UInt8, ir::IRCode)
 
-    inline_flag === SRC_FLAG_DECLARED_NOINLINE && return MAX_INLINE_COST
+    (inline_flag === SRC_FLAG_DECLARED_NOINLINE || inline_flag === SRC_FLAG_NEVER_INLINE) && return MAX_INLINE_COST
 
     mi = result.linfo
     (; def, specTypes) = mi

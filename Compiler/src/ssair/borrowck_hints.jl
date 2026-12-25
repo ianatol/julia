@@ -320,7 +320,8 @@ function bck_method_handlers(prog::BckProgram, m::Method, mi::MethodInstance, st
                 push!(todo, t.label)
             elseif isa(t, GotoIfNot)
                 push!(todo, t.dest, i + 1)
-            elseif isexpr(t, :call) && bck_is_rethrow(code, t.args[1])
+            elseif isexpr(t, :call) && bck_is_rethrow(code, t.args[1]) &&
+                    bck_is_own_call(prog, Any[i == 1 ? typeof(rethrow) : Any for i = 1:length(t.args)], NoCallInfo())
                 # nothing comes after this
             else
                 isa(t, EnterNode) && t.catch_dest != 0 && push!(todo, t.catch_dest)
@@ -1471,7 +1472,7 @@ function bck_insert_hints!(prog::BckProgram, fn::BckFn, ir::IRCode, sv::Optimiza
             types = Any[Int, mt, t]
         end
         r = findall(Tuple{typeof(f),types...}, method_table(interp); limit=1)
-        (r === nothing || length(r) != 1) && continue
+        (r === nothing || length(r) != 1 || !bck_is_base(r[1].method)) && continue
         stmt = Expr(:invoke, specialize_method(r[1]), GlobalRef(Base, name), args...)
         n = bck_insert!(ir, h, stmt, Nothing)
         ir[n][:flag] = IR_FLAG_NOTHROW
@@ -1583,6 +1584,9 @@ function bck_known_callee(prog, @nospecialize(mi), @nospecialize(rt))
     end
     e = bck_table_entry(prog, f, types)
     (!isa(e, BckTrusted) || e.model !== nothing) && return nothing
+    # `invoke` can select another method than the one that the entry is about
+    r = findall(t, method_table(prog.interp); limit=1)
+    r !== nothing && length(r) == 1 && r[1].method === mi.def || return nothing
     return bck_table_fn!(prog, e, types, rt, nothing, 0)
 end
 

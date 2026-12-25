@@ -73,7 +73,11 @@ value stays in its region. Each region belongs to one task, and to one function 
 * **Bounds.** Array accesses are checked at run time. `@inbounds` is a violation.
 * **Containers under iteration.** `map`, `filter`, `sum`, `sort` with `by`, comprehensions and others compute a length
   once and rely on it. The functions that they call must not be able to change what is iterated over
-  (`aliased_arguments`). A `for` loop checks each time, and may change its array.
+  (`aliased_arguments`). If they may change its elements, then no object of the type of the container may be reachable from an
+  element, going by the types: with `struct Node; siblings::Vector{Node}; end`, a function that changes the nodes in a `Vector{Node}` is
+  refused, and so is one for elements of an abstract type. For views, `enumerate`, `zip` and generators this is about the arrays below, and all
+  arrays with the same type of element count as one type. `sum(x -> (push!(x, 1); 0), v)` for a `Vector{Vector{Int}}` is accepted.
+  A `for` loop checks each time, and may change its array.
 * **Objects with pointers.** Only trusted functions create or change a struct that has a field of a type `Ptr` and is not
   plain, since the trusted functions that use the pointer rely on it.
 
@@ -92,7 +96,7 @@ not for memory safety, and are not part of the certificate.
 | `dangling_pointer` | use of a pointer that is no longer valid, or has no known origin |
 | `not_owned` | giving away or dropping something borrowed |
 | `read_only` | changing something in a `:borrow` region |
-| `signature` | a body that does not do what its `@own` says; an `@own` that names no argument |
+| `signature` | a body that does not do what its `@own` says; an `@own` that names no argument, or one that its statement cannot be about |
 | `shared_state` | use of a global or literal that is not shared, or not constant |
 | `finalizer` | a finalizer that loads a tracked value, uses its object otherwise, or communicates |
 | `bounds` | an access that is neither checked nor within a statically known size |
@@ -120,13 +124,18 @@ not for memory safety, and are not part of the certificate.
 
 * What is omitted is `:borrow` for an argument and `:fresh` for the result. `@borrowck` is `@own` without any
   statement.
-* Modes of arguments with plain or shared types have no effect, as this can depend on type parameters.
-* `self` names the called object of a closure or functor.
+* Modes of arguments with plain or shared types have no effect, as this can depend on type parameters. If the declared type of the
+  argument already says that it never has a tracked reference, as in `n=:mut` for `n::Int`, then this is a `signature` violation. So is
+  `into(other)` for a tracked argument, or `ret=other` for a tracked result, if `other` has no tracked reference in this call.
+* `self` names the called object of a closure or functor, also if the method has keywords. If an argument has the name `self`, then it is
+  this argument.
 * A checked `@borrowck` or `@own` method that has a violation throws a `BorrowCheckError` when called. Violations in its closures
   and in inferred functions that it calls count as its own. It does not matter how the closure is called: `map(f, xs)` is checked through
   the model of `map`, and a violation that only shows in the model, because it calls `f` twice, is one of the method. A violation in
   a function of a library that is not a model does not make the method throw. But the function then counts as unknown, which prevents a proof, and hints
   for all that it gets. `unsupported` alone does not have the effect either.
+* A method that was refused is never inlined, not even with `@inline` at the call: its callers were compiled as if it returned. Neither is one with
+  hints, nor one that was not checked yet, as in a cycle of methods that call each other.
 * The compiler does this, so methods that it does not optimize
   are not rejected, and get no hints: those run with `--compile=min` or `--compile=no`, or in a module with these options or
   `infer=false`. `check_program` works there as usual.
@@ -181,7 +190,8 @@ annotated if every reachable method is one of:
 * **library**: a method of Base or Core without a signature, which is inferred and then checked in the same way;
 * **pure**: a call of a Base or Core method in which all types, also those of functions among the arguments, come from
   Base or Core, no argument or result is tracked, and inference finds the effects `noub` and `inaccessiblememonly`. It
-  cannot touch anything tracked, and is left out. This covers arithmetic and ranges;
+  cannot touch anything tracked, and is left out. This covers arithmetic and ranges. For an internal function of Base see
+  [below](@ref borrowck-promises);
 * **trusted**: marked `@own trusted=:reason`, or in the audited table in `base/borrowck.jl`. Its signature is an
   axiom, and every report lists each one that is used.
 
@@ -189,6 +199,23 @@ annotated if every reachable method is one of:
 violations. It is only `proven` if the verified checker accepted the certificate. Without that checker the report says
 `not verified`. The caller of the entry point has the obligations of its signature. The result holds for the world age
 in which it was checked, and not with `--check-bounds=no`.
+
+### [Internal functions of Base](@id borrowck-promises)
+
+Inference takes the `:noub` of `@assume_effects` for granted. Functions of Base that are not public have such promises although they do not check
+their arguments, because those that call them do. A public function is taken to be safe for all arguments. So if code outside of Base
+calls an internal function, by its name or as a value (`map(Base.f, v)`), then everything that it calls is searched for a promise of
+`:noub`, up to the next public function (`bck_promise`). If there is one, then the call is `unsupported`: `an internal function of Base`. In Base
+the same call is fine if the code names the function. A public function that is given an internal one is not pure, and its code is checked.
+Trusted functions without a model, and broadcasting, take no internal functions.
+
+### Functions that the checker knows
+
+The checker treats some functions of Base in its own way: those in the table of trusted functions, those with an operation of their own (`Task`,
+`pointer`, `drop!`, ...), and those that it looks through to find out where a value comes from (`iterate`, `:`, `length`, `t[i]`, ...). A
+program can define methods of all of them for its own types. So each of these cases applies only if all methods that the call can reach belong to
+Julia itself (`bck_is_own_call`). Otherwise it is a call like any other, and the method of the program needs a signature. A method
+that is defined later invalidates the code that was checked.
 
 ### Trusted functions
 
@@ -260,6 +287,7 @@ has not removed is still present. So the verdict does not depend on the optimize
 |:--|:--|
 | `%new` of a mutable type; `memorynew` | `alloc` |
 | `%new` and `tuple` of an immutable type; `PiNode`, `typeassert`, `ifelse`, `memoryref`; `PhiNode`, `UpsilonNode` | `copy` |
+| `getglobal`, `getfield` of a module | the same as the name of the global |
 | `getfield`, `memoryrefget` with check | `load` for a tracked or shared result, otherwise `read` |
 | `setfield!`, `memoryrefset!` with check | `store` for a tracked or shared value, otherwise `write` |
 | atomic access of a field of a synchronized object | `load` or `store` in region 0 if the value is shared, otherwise `read`. For `store`, `copy` operands from other regions into region 0 first |
@@ -288,8 +316,8 @@ one each, and a callee gets them as separate arguments (lambda lifting). Otherwi
 would link them for the whole method. Where it is used as a whole (stored, sent, merged by a `PhiNode`), a `copy` of all
 parts makes one value, and links them.
 
-The state for `iterate` of `Dict`, `Set` and `eachsplit` is not checked by these methods. It must come from `iterate` of the
-same object. This rule, the one for containers under iteration, that for objects with pointers, those for [values that Base
+The state for `iterate` of `Dict`, `Set`, their `keys` and `values`, and `eachsplit` is not checked by these methods. It must come from
+`iterate` of the same object, by a method of Base, as it does in a `for` loop. This rule, the one for containers under iteration, that for objects with pointers, those for [values that Base
 relies on](@ref borrowck-values), and the one for views of vectors that shrink (`bounds`) are applied by the exporter, which writes `unsupported` for a violation. The theorem about the
 checker does not cover them.
 
