@@ -1,0 +1,590 @@
+# Types that all files of the new core share. interface.md explains how they are used.
+#
+# This file is loaded before `Dict`, `@enum` and `@kwdef` exist, so that it can become a part of the compiler:
+# enumerations are `UInt8` constants, and tables are `IdDict`s.
+
+# The exported names of `Base`, as far as they exist by then, are visible. Others are listed here. A file that needs more of them
+# has its own `using ...: ...` at the top.
+
+using Core: Builtin, CodeInstance, IntrinsicFunction, MethodInstance, SimpleVector
+using Core.IR
+using Base: IdSet, isconcretetype, isdispatchelem, isexpr, isfieldatomic, isvarargtype, moduleroot, unwrap_unionall, RefValue
+using ..Compiler:
+    AbstractInterpreter, BasicBlock, BckCodeCache, CFG, CachedMethodTable, Const, IRCode, IR_FLAG_INBOUNDS,
+    IR_FLAGS_REMOVABLE, InferenceCache, InferenceParams, InferenceResult, InferenceState, InternalCodeCache,
+    InternalMethodTable, MethodMatch, OptimizationParams, OptimizationState, WorldRange,
+    argextype, compact!, method_table, run_passes_ipo_safe, singleton_type, specialize_method,
+    typeinf, typeinf_frame, typeintersect, uniontypes, widenconst, _uncompressed_ir
+
+# Text is only made for reports
+str(@nospecialize(xs...)) = Base.string(xs...)::String
+
+################
+# Enumerations #
+################
+
+# What a ticket allows
+const T_FORM      = 0x01    # a statement form, or a call of `!==` or `>:`
+const T_BUILTIN   = 0x02
+const T_INTRINSIC = 0x03
+const T_ROW       = 0x04    # the call of an audited method, `id` is the row
+const T_MAKER     = 0x05    # `new` of a type of Base in a maker, `id` is the maker
+const T_BODY      = 0x06    # the call of a method whose body is read
+const T_TRUSTED   = 0x07    # the call of a method with `@own trusted=`
+
+# What the call of a row becomes
+const L_CALL    = 0x01      # a call of a trusted function with the signature of the row
+const L_READ    = 0x02      # reads of all tracked arguments. The result is plain or static
+const L_RELEASE = 0x03      # a release of the arguments with MODE_V
+const L_MOVE    = 0x04      # a call that takes the argument and returns it as something new
+
+# What a function does with an argument
+const MODE_VALUE = 0x00     # no reference that matters. In a row: the argument must not be tracked, otherwise the row does not fit
+const MODE_B     = 0x01     # borrow: only reads it
+const MODE_M     = 0x02     # mut: may change it
+const MODE_V     = 0x03     # move: takes it
+
+# Where a result comes from. A number above 0 is the group of a parameter
+const RET_STATIC = 0        # only in rows and signatures: the type of the result is plain or shared
+const RET_NONE   = -1       # no reference, or no result
+const RET_NEW    = -2       # a region of its own
+
+# What has to hold at a call of a row
+const P_ANY_BITS   = 0x01   # `any_bits(eltype)` for the array type that the argument is, or has as its type
+const P_IN_HANDLER = 0x02   # the statement is in a `catch` block. The argument number has no meaning
+const P_LENGTH     = 0x03   # stage 2, always false
+const P_STATE      = 0x04   # stage 2, always false
+
+# What values of a type can refer to
+const K_PLAIN   = 0x00      # nothing
+const K_SHARED  = 0x01      # only what never changes
+const K_TRACKED = 0x02      # anything else
+
+# Operations. interface.md says what each of them means. There are more kinds in later stages (tasks, pointers, finalizers, synchronized
+# objects). Until then, no file knows them, and `verify` refuses any other number.
+const OP_ALLOC   = 0x01     # dst = a new object that refers to anything in args
+const OP_COPY    = 0x02     # dst = one of args, or an immutable value that consists of them
+const OP_LOAD    = 0x03     # dst = anything that can be reached from args[1]
+const OP_STORE   = 0x04     # store a reference to args[2] in an object of args[1]
+const OP_READ    = 0x05     # read plain data of args[1]
+const OP_WRITE   = 0x06     # write plain data in args[1]
+const OP_CALL    = 0x07     # dst = L.cfns[fn](args...)
+const OP_RELEASE = 0x08     # give up everything that can be reached from args
+
+# How a block ends
+const TERM_GOTO  = 0x00
+const TERM_RET   = 0x01
+const TERM_THROW = 0x02
+
+############
+# Refusals #
+############
+
+# The closed list of phrases. The text of a refusal is this text, and then the detail
+const PHRASES = Pair{Symbol,String}[
+    :form         => "this kind of statement is not in the accepted language",
+    :operand      => "this operand is not in the accepted language",
+    :builtin      => "this builtin function is not in the accepted language, or not with these arguments",
+    :intrinsic    => "this intrinsic function is not in the accepted language, or not with these arguments",
+    :field        => "this field cannot be accessed",
+    :new          => "an object of this type cannot be created here",
+    :global       => "this global is not constant, or its value is not in the accepted language",
+    :bounds       => "`@inbounds` is not supported",
+    :cases        => "too many combinations of types",
+    :not_concrete => "the type of an argument is not known",
+    :no_method    => "there is not exactly one method for these types",
+    :types        => "the audited method is not audited for these types",
+    :premise      => "a condition of the audited method is not known to hold",
+    :closure      => "the audited method reaches code here that is not part of its audit",
+    :needs        => "this function of Base is only safe for some arguments, and was not audited",
+    :not_readable => "the body of this method cannot be read, and it was not audited",
+    :inference    => "type inference gave no result",
+    :too_large    => "the program is too large",
+    :setup        => "programs cannot be checked in this session",
+    :accounting   => "the accounting of the checker does not agree",
+    :solution     => "the second look at the regions does not agree",
+    :internal     => "internal error of the borrow checker"]
+
+# Details that have a meaning for tests, by phrase
+const NOT_READABLE_NO_SOURCE    = "it has no Julia source"
+const NOT_READABLE_GENERATED    = "it is a generated function"
+const NOT_READABLE_CCALLABLE    = "it can be called from C"
+const NOT_READABLE_PROMISE      = "it has a promise about its effects"
+const NOT_READABLE_CALL_PROMISE = "a statement in it has a promise about its effects"
+const TOO_LARGE_PROGRAM         = "more than 3000 instances"
+const TOO_LARGE_METHOD          = "more than 200 instances of one method"
+
+struct Refusal
+    idx::Int32          # the statement; 0 for the whole body
+    phrase::Symbol      # one of `PHRASES`
+    text::String
+    sig::Any            # the signature that would need a row, or `nothing`
+end
+
+function phrase_text(phrase::Symbol)
+    for i = 1:length(PHRASES)
+        p = PHRASES[i]
+        p.first === phrase && return p.second
+    end
+    return nothing
+end
+
+# The only way to make a refusal. A phrase that is not listed becomes `:internal`, which is still a refusal
+function refusal(idx::Int, phrase::Symbol, detail::String="", @nospecialize(sig)=nothing)
+    text = phrase_text(phrase)
+    text === nothing && return Refusal(Int32(idx), :internal, str(phrase_text(:internal), ": unknown phrase ", phrase, ": ", detail), sig)
+    return Refusal(Int32(idx), phrase, isempty(detail) ? text : str(text, ": ", detail), sig)
+end
+
+# The rule under which a refusal is reported
+report_rule(r::Refusal) = r.phrase === :bounds ? :bounds : :unsupported
+
+########################
+# Programs and tickets #
+########################
+
+# A method for some types and constant arguments. `consts` are pairs of a position (1 is the called object) and a `Symbol`,
+# with increasing positions. Two keys are `===` if and only if they mean the same, so they can be keys of an `IdDict`.
+struct FnKey
+    mi::MethodInstance
+    consts::Tuple
+    function FnKey(mi::MethodInstance, consts::Tuple=())
+        last = 0
+        for i = 1:nfields(consts)
+            c = Core.getfield(consts, i)::Tuple{Int,Symbol}
+            c[1] > last || throw(ArgumentError("FnKey: positions have to increase"))
+            last = c[1]
+        end
+        return new(mi, consts)
+    end
+end
+
+struct Ticket
+    idx::Int32          # the statement in `KFn.ir`
+    n::Int16            # for calls of methods: the case, from 1 (see `split_cases`). Otherwise 0
+    kind::UInt8         # T_*
+    id::Int32           # of the row or maker, otherwise 0
+    callee::Union{Nothing,FnKey}    # for T_ROW, T_BODY and T_TRUSTED
+end
+# For T_FORM, T_BUILTIN and T_INTRINSIC
+Ticket(idx::Int, kind::UInt8) = Ticket(Int32(idx), Int16(0), kind, Int32(0), nothing)
+Ticket(idx::Int, n::Int, kind::UInt8, id::Int, callee::Union{Nothing,FnKey}) = Ticket(Int32(idx), Int16(n), kind, Int32(id), callee)
+
+# A variable: something that refers to tracked objects. Values of a plain or shared type have no variable.
+# Regions are a union-find over the variables of a function: `parent` is the variable itself for the root of a region.
+mutable struct Var
+    parent::Int
+    const ssa::Int      # the statement whose value it holds, minus the position for an argument, or 0 in tests
+    const type::Any     # the type for which it was made. Always of the kind K_TRACKED
+end
+
+struct Op
+    kind::UInt8         # OP_*
+    idx::Int            # the statement in `KFn.ir` that it is for, or 0 in tests
+    n::Int              # the case of the ticket that it is for, or 0 if the operation is not for a case
+    dst::Int            # a variable, or 0 for none
+    args::Vector{Int}   # variables. 0 stands for a plain or shared value, and is only possible in OP_CALL
+    fn::Int             # OP_CALL: the number of the callee in `Ledger.cfns`, otherwise 0
+end
+Op(kind::UInt8, idx::Int, dst::Int, args::Vector{Int}; n::Int=0, fn::Int=0) = Op(kind, idx, n, dst, args, fn)
+
+mutable struct Block
+    const ops::Vector{Op}
+    const succs::Vector{Int}
+    handler::Int            # a block, or 0
+    term::UInt8             # TERM_*
+    retv::Int               # TERM_RET: a variable, or 0 if the result is plain or shared
+    retidx::Int             # the statement of the end of the block, or 0
+    usable::BitSet          # the variables that may be used at the start of the block. Set by `solve!`
+end
+Block(handler::Int=0) = Block(Op[], Int[], handler, TERM_GOTO, 0, 0, BitSet())
+
+struct Violation
+    rule::Symbol        # one of `RULES`
+    text::String
+    idx::Int            # the statement, or 0
+    other::Int          # another statement that has to do with it, or 0
+end
+
+const RULES = Symbol[:aliased_arguments, :bounds, :no_signature, :not_owned, :read_only, :shared_state, :signature,
+    :unsupported, :use_after_move]
+
+# A function as the solver sees it
+mutable struct CFn
+    const number::Int               # its position in `Ledger.cfns`
+    const name::String              # for reports. Without spaces, unique
+    const status::Symbol            # :checked, :library (a body of Base or Core) or :trusted (a row, or `@own trusted=`)
+    const reason::String            # for `@own trusted=`: the reason
+    const key::FnKey
+    const row::Int                  # the id of the row, or 0
+    const annotated::Bool           # its signature was written with `@own` or `@borrowck`. The solver must not change it
+    const argtypes::Vector{Any}     # the type of each argument, the called object included
+    const vars::Vector{Var}
+    const params::Vector{Int}       # variables, or 0 for a plain or shared one. First one for each of `argtypes`, then parts
+    const origin::Vector{Int}       # for each of `params`: the argument that it is, or is a part of
+    const group::Vector{Int}        # for each of `params`: the first one in the same region, or 0 if the parameter is 0
+    const mode::Vector{UInt8}       # for each of `params`: the MODE_* of its region, or MODE_VALUE if the parameter is 0
+    ret::Int                        # RET_NONE, RET_NEW or a group
+    const blocks::Vector{Block}     # empty for :trusted
+    const violations::Vector{Violation}
+    const lints::Vector{Violation}
+end
+function CFn(number::Int, name::String, status::Symbol, key::FnKey; reason::String="", row::Int=0, annotated::Bool=false,
+             argtypes::Vector{Any}=Any[])
+    return CFn(number, name, status, reason, key, row, annotated, argtypes, Var[], Int[], Int[], Int[], UInt8[], RET_NONE,
+               Block[], Violation[], Violation[])
+end
+
+mutable struct KFn
+    const key::FnKey
+    const number::Int               # its position in `Ledger.order`, and of its `CFn` in `Ledger.cfns`
+    ir::Union{Nothing,IRCode}       # `nothing` if there is a refusal for the whole body
+    const tickets::Vector{Ticket}   # sorted by statement and case
+    const refusals::Vector{Refusal}
+    maker::Int                      # the id of the maker that this method is, or 0
+    cfn::Union{Nothing,CFn}         # set by `lower!`
+end
+KFn(key::FnKey, number::Int, ir::Union{Nothing,IRCode}) = KFn(key, number, ir, Ticket[], Refusal[], 0, nothing)
+
+# What the verdict relies on, besides the code
+struct Lookup
+    sig::Any
+    method::Method
+    worlds::WorldRange
+end
+struct BindingUse
+    ref::GlobalRef
+    value::Any
+    worlds::WorldRange
+end
+
+###################
+# Audited methods #
+###################
+
+struct Row
+    id::Int
+    method::Method
+    types::Type                         # `mi.specTypes <: types`. May be a `Union` of tuples
+    lowering::UInt8                     # L_*
+    modes::Vector{UInt8}                # MODE_*
+    groups::Vector{Int8}                # the first argument of the group, or 0
+    ret::Int8                           # RET_* or a group
+    premises::Vector{Tuple{UInt8,Int}}  # P_*, position of the argument
+    below::Vector{Method}               # all methods that the body can reach
+    needs::Vector{Method}               # those of `below` whose safety depends on this caller
+    foreign::Vector{Tuple{String,Bool}} # C functions that are reached, and if they may run Julia code
+    listed::Vector{Tuple{Method,Symbol}}# calls that `closed` cannot follow, but the record explains: in which method, of what
+end
+
+struct Maker
+    id::Int
+    method::Method
+    types::Type
+    makes::Core.TypeName                # `new` of these types is allowed in the body
+    invariant::String
+end
+
+struct Need
+    method::Method
+    text::String
+end
+
+struct RowTable
+    rows::Vector{Row}
+    makers::Vector{Maker}
+    needs::Vector{Need}
+    function RowTable(rows::Vector{Row}, makers::Vector{Maker}, needs::Vector{Need})
+        for i = 1:length(rows), j = 1:(i - 1)
+            a, b = rows[i], rows[j]
+            a.id == b.id && throw(ArgumentError("RowTable: two rows with one id"))
+            a.method === b.method && !(typeintersect(a.types, b.types) === Union{}) &&
+                throw(ArgumentError("RowTable: two rows overlap"))
+        end
+        for i = 1:length(makers)
+            for j = 1:(i - 1)
+                a, b = makers[i], makers[j]
+                a.id == b.id && throw(ArgumentError("RowTable: two makers with one id"))
+                a.method === b.method && !(typeintersect(a.types, b.types) === Union{}) &&
+                    throw(ArgumentError("RowTable: two makers overlap"))
+            end
+            for j = 1:length(rows)
+                rows[j].id == makers[i].id && throw(ArgumentError("RowTable: a row and a maker with one id"))
+                rows[j].method === makers[i].method && throw(ArgumentError("RowTable: a row and a maker for one method"))
+            end
+        end
+        return new(rows, makers, needs)
+    end
+end
+RowTable() = RowTable(Row[], Maker[], Need[])
+
+# The table of Julia itself. It is set once, when the image is built. Tests pass a table to `check` instead
+const ROW_TABLE = RefValue{RowTable}(RowTable())
+const ROW_TABLE_FROZEN = RefValue{Bool}(false)
+function set_row_table!(t::RowTable)
+    ROW_TABLE_FROZEN[] && throw(ArgumentError("the table of the borrow checker is set already"))
+    ROW_TABLE[] = t
+    ROW_TABLE_FROZEN[] = true
+    return nothing
+end
+
+# Make a row from the notation of the records, which counts arguments without the called object. An entry of `modes` is
+# :value, :borrow, :mut, :move, or :into1, :into2, ... for "in the same region as argument 1, 2, ...". `ret` is :none, :static, :new,
+# or the number of an argument. In `premises`, argument 0 is the called object. The last mode is repeated for further arguments of a method with varargs.
+function mkrow(id::Int, method::Method, @nospecialize(types::Type), lowering::UInt8, modes::Tuple, @nospecialize(ret);
+               premises::Vector{Tuple{UInt8,Int}}=Tuple{UInt8,Int}[], below::Vector{Method}=Method[], needs::Vector{Method}=Method[],
+               foreign::Vector{Tuple{String,Bool}}=Tuple{String,Bool}[], listed::Vector{Tuple{Method,Symbol}}=Tuple{Method,Symbol}[])
+    ms, gs = UInt8[MODE_VALUE], Int8[0]
+    for i = 1:length(modes)
+        mode = modes[i]::Symbol
+        if mode === :value
+            push!(ms, MODE_VALUE); push!(gs, Int8(0))
+        elseif mode === :borrow || mode === :mut || mode === :move
+            push!(ms, mode === :borrow ? MODE_B : mode === :mut ? MODE_M : MODE_V); push!(gs, Int8(i + 1))
+        else
+            j = 1
+            while j < i && mode !== Base.Symbol("into", j)
+                j += 1
+            end
+            j < i && ms[j+1] !== MODE_VALUE && gs[j+1] == j + 1 || throw(ArgumentError(str("mkrow: unknown mode ", mode)))
+            push!(ms, ms[j+1]); push!(gs, Int8(j + 1))
+        end
+    end
+    if ret isa Int
+        1 <= ret < length(gs) && gs[ret+1] == ret + 1 || throw(ArgumentError("mkrow: the result has no region"))
+        r = Int8(ret + 1)
+    else
+        r = ret === :none ? Int8(RET_NONE) : ret === :static ? Int8(RET_STATIC) : ret === :new ? Int8(RET_NEW) :
+            throw(ArgumentError("mkrow: unknown result"))
+    end
+    ps = Tuple{UInt8,Int}[(p[1], p[2] + 1) for p in premises]
+    return Row(id, method, types, lowering, ms, gs, r, ps, below, needs, foreign, listed)
+end
+
+# The mode and group of an argument at a call, for methods with varargs too
+row_mode(r::Row, i::Int) = r.modes[min(i, length(r.modes))]
+row_group(r::Row, i::Int) = Int(r.groups[min(i, length(r.groups))])
+
+##############
+# The ledger #
+##############
+
+# Everything that the kernel found out about one program
+mutable struct Ledger
+    const world::UInt
+    const entry::FnKey
+    const table::RowTable
+    const fns::IdDict{FnKey,KFn}
+    const order::Vector{KFn}        # the values of `fns` in the order in which they were found. The first one is the entry point
+    const evidence::Vector{Any}     # `Lookup` and `BindingUse`
+    const refusals::Vector{Refusal} # about the program as a whole: :setup, :too_large
+    const cfns::Vector{CFn}         # set by `lower!`: first one for each of `order`, with the same numbers, then rows and trusted functions
+end
+Ledger(world::UInt, entry::FnKey, table::RowTable) =
+    Ledger(world, entry, table, IdDict{FnKey,KFn}(), KFn[], Any[], Refusal[], CFn[])
+
+# Add a body to the program, or find it. `ir === nothing` with a refusal is only possible for the entry point
+function add_fn!(L::Ledger, key::FnKey, ir::Union{Nothing,IRCode})
+    fn = get(L.fns, key, nothing)
+    fn === nothing || return fn
+    fn = KFn(key, length(L.order) + 1, ir)
+    push!(L.order, fn)
+    L.fns[key] = fn
+    return fn
+end
+
+function refused(L::Ledger)
+    isempty(L.refusals) || return true
+    isempty(L.order) && return true
+    for fn in L.order
+        isempty(fn.refusals) || return true
+        fn.ir === nothing && return true
+    end
+    return false
+end
+
+function violated(L::Ledger)
+    for c in L.cfns
+        isempty(c.violations) || return true
+    end
+    return false
+end
+
+# The tickets of one statement
+function tickets_at(fn::KFn, idx::Int)
+    ts = Ticket[]
+    for t in fn.tickets
+        Int(t.idx) == idx && push!(ts, t)
+    end
+    return ts
+end
+
+# The region of a variable: the number of its root
+function region(c::CFn, v::Int)
+    while c.vars[v].parent != v
+        v = c.vars[v].parent
+    end
+    return v
+end
+
+cfn_name(key::FnKey, number::Int) = str(Base.join(Base.split(str(key.mi.specTypes)), "_"), "#", number)
+
+##########################
+# The code that is read  #
+##########################
+
+# An operand of a call: the value `x`, or the element `elt` of the tuple `x` if it was given as `x...`. `type` is an element of the inference lattice.
+struct Operand
+    x::Any
+    elt::Int
+    type::Any
+end
+
+# What a call calls, and with what. The first one is the called object. `f(a, t...)` is written `Core._apply_iterate(iterate, f, (a,), t)`,
+# and becomes the call of `f` with the elements. Returns `nothing` if the number of elements is not known, or if it does not go through `iterate`.
+function call_operands(ir::IRCode, call::Expr)
+    ops = Operand[Operand(a, 0, argextype(a, ir)) for a in call.args]
+    isempty(ops) && return nothing
+    singleton_type(ops[1].type) === Core._apply_iterate || return ops
+    length(ops) >= 3 && singleton_type(ops[2].type) === Base.iterate || return nothing
+    r = Operand[ops[3]]
+    for i = 4:length(ops)
+        t = ops[i].type
+        T = widenconst(t)
+        T isa DataType && T.name === Tuple.name && !Base.isvatuple(T) || return nothing
+        for k = 1:length(T.parameters)
+            e = t isa Compiler.PartialStruct && k <= length(t.fields) ? t.fields[k] :
+                t isa Const ? Const(Core.getfield(t.val, k)) : T.parameters[k]
+            push!(r, Operand(ops[i].x, k, e))
+        end
+    end
+    return r
+end
+
+# The type of an operand as dispatch sees it: `Type{T}` for the type `T`, if that is known
+function dispatch_type(@nospecialize(t))
+    t isa Const && t.val isa Type && return Type{t.val}
+    return widenconst(t)
+end
+
+# The combinations of types after union splitting, in the order in which `Ticket.n` counts them: the types of a union as `uniontypes` has them,
+# and the last operand changes fastest. `nothing` if there are more than 16.
+function split_cases(types::Vector{Any})
+    cases = Vector{Any}[Any[]]
+    for t in types
+        ts = uniontypes(t)
+        length(cases) * length(ts) <= 16 || return nothing
+        next = Vector{Any}[]
+        for c in cases, u in ts
+            push!(next, push!(copy(c), u))
+        end
+        cases = next
+    end
+    return cases
+end
+
+# Inference for the checker: nothing is evaluated, and results are never stored for others. The results of the native interpreter
+# are used where there are any, for their types. The kernel and the accounting audit each make an object of their own.
+struct KernelInterpreter <: AbstractInterpreter
+    world::UInt
+    method_table::CachedMethodTable{InternalMethodTable}
+    inf_cache::InferenceCache
+    codes::IdDict{MethodInstance,CodeInstance}
+    inf_params::InferenceParams
+    opt_params::OptimizationParams
+end
+KernelInterpreter(world::UInt) = KernelInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(),
+    IdDict{MethodInstance,CodeInstance}(), InferenceParams(), OptimizationParams())
+Compiler.InferenceParams(interp::KernelInterpreter) = interp.inf_params
+Compiler.OptimizationParams(interp::KernelInterpreter) = interp.opt_params
+Compiler.get_inference_world(interp::KernelInterpreter) = interp.world
+Compiler.get_inference_cache(interp::KernelInterpreter) = interp.inf_cache
+Compiler.cache_owner(::KernelInterpreter) = :borrowck_core
+Compiler.method_table(interp::KernelInterpreter) = interp.method_table
+Compiler.may_optimize(::KernelInterpreter) = false
+Compiler.may_compress(::KernelInterpreter) = false
+Compiler.const_prop_methodinstance_heuristic(::KernelInterpreter, ::Union{InferenceResult,Nothing}, ::MethodInstance,
+    ::Compiler.ArgInfo, ::Compiler.AbsIntState) = true
+Compiler.concrete_eval_eligible(::KernelInterpreter, @nospecialize(f), ::Compiler.MethodCallResult, ::Compiler.ArgInfo,
+    ::Compiler.AbsIntState) = :none
+Compiler.code_cache(interp::KernelInterpreter) = BckCodeCache(interp.codes, InternalCodeCache(nothing, WorldRange(interp.world)))
+Compiler.code_cache(interp::KernelInterpreter, wr::WorldRange) = BckCodeCache(interp.codes, InternalCodeCache(nothing, wr))
+
+# The code of `key`: after inference and conversion to SSA form, with every call that the source has and that can be reached.
+# Two interpreters give the same statements with the same numbers. `nothing` if inference gave no result, or threw an error, which it
+# does for some code that lowering never makes.
+function infer_ir(interp::KernelInterpreter, key::FnKey)
+    try
+        return infer_ir_or_throw(interp, key)
+    catch e
+        e isa InterruptException && rethrow()
+        return nothing
+    end
+end
+
+function infer_ir_or_throw(interp::KernelInterpreter, key::FnKey)
+    mi = key.mi
+    if key.consts === ()
+        frame = typeinf_frame(interp, mi, false)
+    else
+        base = InferenceResult(mi)
+        argtypes = copy(base.argtypes)
+        overridden = falses(length(argtypes))
+        for i = 1:nfields(key.consts)
+            c = Core.getfield(key.consts, i)::Tuple{Int,Symbol}
+            c[1] <= length(argtypes) || return nothing
+            argtypes[c[1]] = Const(c[2])
+            overridden[c[1]] = true
+        end
+        frame = InferenceState(InferenceResult(mi, argtypes, overridden), :no, interp)
+        frame === nothing && return nothing
+        typeinf(interp, frame)
+        Compiler.is_inferred(frame) || return nothing
+    end
+    frame === nothing && return nothing
+    opt = OptimizationState(frame, interp)
+    ir = run_passes_ipo_safe(opt.src, opt, "CC: SLOT2REG")
+    # `compact!` would drop calls that inference calls removable
+    flags = ir.stmts.flag
+    for i = 1:length(flags)
+        flags[i] &= ~IR_FLAGS_REMOVABLE
+    end
+    return compact!(ir)
+end
+
+##############
+# Signatures #
+##############
+
+# What `@own` and `@borrowck` leave in the source of a method
+struct OwnMeta
+    names::Vector{Symbol}   # `:ret`, or the name of an argument
+    modes::Vector{Symbol}   # `:borrow`, `:mut`, `:move`, `Symbol("into x")`; for `:ret` also `:fresh`, `:static`, or a name
+    trusted::Union{Nothing,Symbol}  # the reason, for `@own trusted=reason`
+    slots::Vector{Symbol}   # the names of the arguments of the method, by position
+end
+
+function own_meta(m::Method)
+    Base.isdefined(m, :source) && m.source !== nothing || return nothing
+    src = _uncompressed_ir(m)
+    for stmt in src.code
+        isexpr(stmt, :meta) || continue
+        args = stmt.args
+        (length(args) >= 1 && args[1] === :own) || continue
+        names, modes, trusted = Symbol[], Symbol[], nothing
+        for k = 2:2:(length(args) - 1)
+            name, mode = args[k], args[k+1]
+            name isa QuoteNode && (name = name.value)
+            mode isa QuoteNode && (mode = mode.value)
+            if name === :trusted
+                trusted = mode::Symbol
+            else
+                push!(names, name::Symbol)
+                push!(modes, mode::Symbol)
+            end
+        end
+        slots = Symbol[src.slotnames[i] for i = 1:Int(m.nargs)]
+        return OwnMeta(names, modes, trusted, slots)
+    end
+    return nothing
+end

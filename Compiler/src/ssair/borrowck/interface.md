@@ -1,0 +1,285 @@
+# The parts of the borrow checker's core
+
+This file says what each file of this directory gets and has to leave behind, so that they can be written separately. `interface.jl` has the types, with a comment
+for each field. What is accepted, and why, is not repeated here. The core is experimental, is not a part of the build yet, and proves nothing about a program so far.
+
+One policy holds everywhere: **what is not listed is refused**. A part that does not know what to do makes a refusal or a violation. It never guesses, and it
+never leaves something out silently.
+
+## Overview
+
+```
+check(world, mi, table) -> Ledger          gate.jl, with tables.jl and kinds.jl    tickets and refusals
+lower_all!(L)                              lower.jl                                 L.cfns with operations
+solve!(L)                                  solve.jl                                 regions, signatures, usable variables, violations
+policy!(L)                                 policy.jl                                more violations, and lints
+verify(L) -> Vector{Refusal}               verify.jl                                a second look at the solution
+account(world, mi, L) -> Vector{Refusal}   account.jl                               a second look at the program
+```
+
+After `check`, stop if `refused(L)`. After `policy!`, stop if `violated(L)`. The answer is yes only if both second looks return nothing. `run_check` in
+`test/borrowck/core/core.jl` does this, and is the only place that calls all of them.
+
+| file | may use | may not use |
+|:--|:--|:--|
+| `interface.jl` | | |
+| `tables.jl`, `kinds.jl`, `gate.jl` | `interface.jl` | inferred effects, `CallInfo`, names of functions or modules (but `kinds.jl` may ask for the module of a type) |
+| `lower.jl`, `solve.jl`, `policy.jl` | `interface.jl`, `kind` | the gate |
+| `verify.jl` | `interface.jl`, `kind` | `lower.jl`, `solve.jl`, `policy.jl` |
+| `account.jl` | `interface.jl`, except `call_operands` and `split_cases` | everything else, also `kind`: it has its own |
+| `records.jl` | `interface.jl` | |
+
+All are included into one module, so names must not clash: helpers of `verify.jl` begin with `verify_`, those of `account.jl` with `account_`, those of `records.jl` with
+`record_`. The others share one name space, and each function is defined in one file only. If a file needs a name of Base or of the compiler that `interface.jl` does not import, it has a line `using Base: x` or `using ..Compiler: x`
+at the top. The code has to load before much of Base exists: no `Dict`, `sort!`, `@enum`, `@kwdef`, `@inbounds`, string interpolation, or generators and comprehensions with two `for`.
+Use `IdDict`, `BitSet`, `str(...)` and loops. No closure may assign a variable that it captures (a test looks for `Core.Box`). `nothing` as a second method for `Union{Nothing,...}` is fine.
+
+## The ledger
+
+A program is a list of bodies. A body is a `FnKey`: a `MethodInstance`, and the arguments that are constants of the type `Symbol`.
+
+* `consts` has a pair `(i, s)` for each operand `i` (1 is the called object) whose inferred type is `Const(s)` with `s isa Symbol`, in increasing order, but not for operands that go into the vararg argument of the method (`i >= nargs` if `isva`).
+  The entry point, and the callee of a T_ROW or T_TRUSTED ticket, have `consts == ()`.
+* `L.order[1]` is the entry point. A body is added when its first ticket is made, by `add_fn!`, and bodies are looked at in this order, statement by statement and case by case.
+* `KFn.ir` comes from `infer_ir`. Nobody changes it. Statement numbers everywhere are those of this `ir`.
+* `KFn.maker` is the id of the maker in the table whose method is the method of the body, and whose types fit, or 0.
+* If the entry point has no code, its `KFn` has `ir === nothing` and a refusal with `idx == 0`. If another body cannot be read, then the refusal is at the call, and the body is not added.
+* **Every** statement of every body has either tickets or one refusal, and never both. So `fn.tickets` covers `1:length(fn.ir.stmts)`, sorted by `(idx, n)`.
+
+| `kind` | statement | `n` | `id` | `callee` |
+|:--|:--|:--|:--|:--|
+| `T_FORM` | everything that is not a call; calls of `!==`, `>:` | 0 | 0 | `nothing` |
+| `T_BUILTIN` | call of a builtin | 0 | 0 | `nothing` |
+| `T_INTRINSIC` | call of an intrinsic function | 0 | 0 | `nothing` |
+| `T_MAKER` | `:new`, `:splatnew` that is only allowed because of the maker | 0 | maker | `nothing` |
+| `T_ROW` | call of a method | from 1 | row | the instance |
+| `T_BODY` | the same | from 1 | 0 | a body of `L.order` |
+| `T_TRUSTED` | the same | from 1 | 0 | the instance |
+
+**Calls.** `call_operands(ir, stmt)` gives the called object and the arguments. It resolves `f(a, t...)`, so a ticket for such a statement is that of `f`: if `f` is a builtin, `T_BUILTIN` with the conditions for these operands. If it returns `nothing`, the call is
+refused with `:builtin`. For methods, `split_cases(Any[dispatch_type(o.type) for o in operands])` gives the cases. Case `n` is the `n`-th one: the types of a union are taken in the order of `uniontypes`, and the last operand changes fastest. There may be 16 cases (else `:cases`). A call that is not split has one case with `n = 1`. If one case is refused, the statement is refused.
+
+For each case, with the method `m` that dispatch finds and its instance `mi` (`specialize_method` of the match, for exactly the types of the case):
+
+1. a row with `row.method === m`: `T_ROW`, or a refusal. Fits if `mi.specTypes <: row.types` (else `:types`), if no argument with `MODE_VALUE` has a type of the kind `K_TRACKED` (else `:types`), if all premises hold (else `:premise`), and if `closed` (else `:closure`);
+2. `own_meta(m).trusted !== nothing`: `T_TRUSTED`;
+3. `readable(m) === nothing`: `T_BODY`;
+4. a refusal: `:needs` if `m` is in `table.needs`, else `:not_readable`. `sig` is `mi.specTypes`.
+
+`m` is the method of a maker: that is step 3, and the maker only matters for the `new` in its body. Each lookup adds a `Lookup` to `L.evidence`, and each global a `BindingUse`.
+
+### Functions of the kernel
+
+| function | |
+|:--|:--|
+| `Kernel(world, table)` | `K.ledger === nothing`. Then `authorize!` works for one statement, and does not add bodies anywhere. Tests use this |
+| `readable(m)` | `nothing`, or a refusal `:not_readable` with one of the texts `NOT_READABLE_*` as detail |
+| `kernel_ir(K, key)` | the code, or a refusal `:inference` |
+| `authorize!(K, fn, idx)` | the tickets of one statement, or a refusal. It only reads `fn`, and has no effect but on `K.ledger` |
+| `check(world, mi, table=ROW_TABLE[])` | the ledger. It never throws for a program |
+| `kind(t)` | `K_PLAIN`, `K_SHARED`, `K_TRACKED`, for a type or an element of the lattice |
+| `any_bits(T)`, `literal_ok(x)` | sections 5.3 and 3.4 of the plan |
+
+A constant (a literal in the code, or the value of a `GlobalRef`) of the kind `K_TRACKED` is allowed by the gate, and becomes a violation in `lower!`. All other constants need `literal_ok`.
+
+`refusal(idx, phrase, detail, sig)` is the only way to make a refusal. `PHRASES` is the closed list. A refusal with the phrase `:bounds` is reported under the rule `bounds`, all others under `unsupported`.
+
+## Rows
+
+A test makes a table by hand and passes it to `check(world, mi, table)`; `run_check(f, types, table)` does the same. `ROW_TABLE` is only for the compiler.
+
+```julia
+m = which(size, (Vector{Int},))
+r = mkrow(1, m, Tuple{typeof(size),Vector{T}} where T, L_READ, (:borrow,), :static; below=Method[...], foreign=[("memmove", false)])
+t = RowTable([r], Maker[], Need[])
+```
+
+`mkrow` takes the notation of the records, in which argument 1 is the first one after the called object. In a `Row`, position 1 is the called object. `test/borrowck/core/corpus/rows1.jl` has the rows and makers of
+stage 1 as test data (`stage1_table()`). They are not audited.
+
+* `row_mode(r, i)`, `row_group(r, i)`: for operand `i`, also for varargs.
+* `L_READ` needs `ret` `RET_STATIC` or `RET_NONE`, and `L_RELEASE` needs `RET_NONE`. `L_MOVE` has one argument with `MODE_V`, and `ret` is `RET_NEW`.
+* Premises: `(P_ANY_BITS, i)` holds if operand `i` is, or has as its type, an `Array{T}` with `any_bits(T)`. `(P_IN_HANDLER, _)` holds if the statement is only reached through a handler, before the `:pop_exception` of it. `P_LENGTH` and `P_STATE` never hold.
+* `closed`: the methods that are reached from the instance have to be in `below`. One that has a row itself is not entered, and this row has to have no premise unless its method is in `needs`.
+* `foreign` has the names as in the first argument of `:foreigncall`, and `true` if it may run Julia code. Only `false` is accepted.
+* `listed`: `(method, what)` allows a call in the code of `method` that `closed` cannot follow. `what` is `:invoke`, `:invokelatest`, `:modifyfield!`, `:finalizer`, `:_task`, `:opaque_closure`, `:_apply_iterate`, or `:dynamic` for the call of
+  something that is not known.
+
+### Records
+
+`base/borrowck_audit.jl` only has calls of these three functions, with literals, types and names as arguments. `records.jl` reads them.
+
+```julia
+audit(; id::Int, stage::Int, mod::Symbol, name::Symbol, file::String, line::Int, types::Type, lowering::Symbol, modes::Tuple, ret, premises=(),
+      claim::String, visible::String, after_throw::String, unsafe=(), promises=(), needs=(), foreign=(), listed=(), inv=(), fp::UInt64, below=(), env=(),
+      tests::Symbol, by::String, second::String)
+maker(; id, stage, mod, name, file, line, types, makes::Symbol, invariant::String, fp, by, second)
+needs(; mod, name, file, line, types, text::String)
+```
+
+`lowering` is `:call`, `:read`, `:release` or `:move`. `premises` are pairs like `(:any_bits, 1)`. `needs`, `foreign` and `listed` have a reason for each entry: `"key" => "reason"`. `below` and `env` are pairs of a string and a fingerprint.
+The method is one of the function that `types` calls, in this `file`, with `types <: m.sig` and the fingerprint `fp`. If that is not exactly one, the record makes no row. `row_table(records, world, why)` returns the table, and never throws because of a
+record. Ids are unique over rows and makers.
+
+## Functions and operations
+
+`lower_all!` fills `L.cfns`: first one `CFn` for each body, with the same number, then one for each different `(callee, row)` of tickets that become a call, in the order in which they are first used.
+`fn.cfn === L.cfns[fn.number]`.
+
+| `CFn` | of a body | of a row | of a trusted method |
+|:--|:--|:--|:--|
+| `status` | `:checked`, or `:library` for methods of Base and Core | `:trusted` | `:trusted` |
+| `row`, `reason` | 0, `""` | the id, `"row"` | 0, the reason |
+| `argtypes` | `widenconst` of `ir.argtypes` | the parameters of `mi.specTypes` | the same |
+| `annotated` | `own_meta(m) !== nothing` | `false` | `true` |
+| `blocks` | at least one | none | none |
+
+So a body with varargs has one parameter for all of them, a tuple, and the caller makes this tuple with a `copy`. The function of a row or a trusted method has one parameter for each operand.
+
+**Variables.** A value has a variable if and only if its type has the kind `K_TRACKED`. Plain and shared values have none, and stand as `0` in the arguments of a call. (That is enough before stage 4: shared objects never change, so a use of them cannot be wrong.)
+A value that is represented by its **parts** (a tuple or closure) has no variable of its own. A body whose argument `i` is given by its parts has `params[i] == 0`, and further parameters with `origin == i`. Only bodies without `own_meta` have such arguments.
+
+**Meaning.** A region is a set of objects. References only lead from an object to objects of its region, or to shared ones.
+
+| operation | |
+|:--|:--|
+| `alloc D V...` | a new object that refers to anything in `V...`. Also an unknown value without tracked references |
+| `copy D V...` | one of `V...`, or an immutable value that consists of them |
+| `load D V` | anything that can be reached from `V` |
+| `store V X` | an object that can be reached from `V` now refers to something of `X` |
+| `read V`, `write V` | plain data of the objects in `V` |
+| `call D F V...` | |
+| `release V...` | the objects in the regions of `V...` are given up |
+
+**What each statement becomes.** `V` is the variable of the operand, `D` that of the result. An operation with an operand that has no variable is left out, unless something else is said. All operations have the `idx` of the statement, and `n` of the case if it is about a case.
+Each statement is translated exactly once, also in code that cannot be reached. A statement with a `D` always defines it: `alloc D` comes last if nothing else in the table does.
+
+| ticket | operations |
+|:--|:--|
+| `PhiNode` | `copy D V` at the end of each predecessor, or `alloc D` if the value has no variable or is not defined. If one phi node of a block uses another one, through temporary variables |
+| `PiNode`, `SSAValue`, `Argument`, `typeassert`, `Core.ifelse`, `Core.compilerbarrier`, `PhiCNode`, `UpsilonNode` | `copy D V...`; `alloc D` if there is no `V` |
+| `ReturnNode` | the end of the block, with `retv = V` and `retidx`. Without a value: `TERM_THROW` |
+| `===`, `!==`, `<:`, `>:`, `isa`, `typeof`, `nfields`, `isdefined`, `throw`, `Core.donotdelete` | `read V` for each operand, from left to right |
+| `getfield` | `load D V`, or `read V` if there is no `D`; or a part |
+| `setfield!(x, f, y)` | `store V(x) V(y)`, or `write V(x)` if `y` has no variable. Then `copy D V(y)` or `alloc D`, if there is a `D` |
+| `tuple`, `:new`, `:splatnew` of an immutable type | `copy D V...`, `alloc D` if there is no `V`; or parts |
+| `:new`, `:splatnew` of a mutable type | `alloc D V...` |
+| `:the_exception` | `alloc D` |
+| a constant of the kind `K_TRACKED`, as a statement or as an operand | the violation `shared_state`, and `alloc D` |
+| `T_ROW` with `L_READ` | `read V` for each operand |
+| `T_ROW` with `L_RELEASE` | `release V...` of the operands with `MODE_V` |
+| `T_ROW` with `L_CALL`, `L_MOVE`; `T_BODY`, `T_TRUSTED` | exactly one `call`. `D` is left out if the callee has `RET_NONE`; then `alloc D` follows |
+| all others | nothing |
+
+The cases of a call follow each other in one block. (If two cases take the same variable, this is a wrong refusal.) If a row or a trusted method says that its result is `static`, but there is a `D`, then this is the violation `unsupported`.
+
+**Blocks.** All operations of a block have the same handler, which is the first block of the `catch` code, so a basic block may become several. Edges to a block with phi nodes from a block with several successors get a block of their own. Block 1 has no predecessor.
+
+**Signatures of the callee.** For a row, `params[i] != 0` if operand `i` is tracked, `mode[i] == row_mode(r, i)`, and `group[i]` is the first tracked operand with the same `row_group`. The result is `RET_NONE` for `RET_NONE` and `RET_STATIC`, `RET_NEW` for `RET_NEW`, and for a group the first tracked
+operand of it, or `RET_NEW` if there is none.
+
+For `@own`, `meta = own_meta(m)`. Each name in it has to be exactly one of `meta.slots`, which are the arguments in order, and else there is the violation `signature`. The same violation is for a name that is there twice, and for an unknown mode. (`self` has no meaning here: the macro replaces it.) Without a mode, an argument is `:borrow`. `x=into(y)` joins the groups of `x` and `y`,
+with the stronger mode of both, and at least `MODE_M`. Arguments that are not tracked have no group, and `into` has no effect if one of the two is not tracked. For a trusted method with varargs, the mode of the last slot is that of all further operands, which are one group.
+The result: `:fresh`, or nothing, is `RET_NEW`; a name is the group of this argument, or `RET_NEW` if it is not tracked; `:static` is `RET_NONE` for a trusted method.
+
+A **body** has `RET_NONE` if and only if no `ReturnNode` returns an operand of the kind `K_TRACKED`. Otherwise `:static` is the violation `signature`, and the rest is as above.
+
+## The solution
+
+`solve!` sets `Var.parent`, `Block.usable`, for functions with `annotated == false` also `group`, `mode` and `ret`, and adds violations. It does not change operations, or functions that are annotated or trusted. Two regions of an annotated function that become one are the violation `signature`. Signatures that nobody wrote
+are the weakest ones with which the body satisfies the rules: modes only rise from `MODE_B`, groups are only joined, and a result is `RET_NEW` unless it is in the region of a parameter.
+If a function that nobody annotated returns several values with `RET_NEW`, they are in one region.
+
+`usable` is the largest solution: a variable is usable at the start of a block if it was defined, and not given up, on each way there. All variables for a block that cannot be reached. Violations are found with the rules R below. Which rule is reported: R1 and R9 and R10 are `use_after_move`, R3 `read_only`, R4 `not_owned`, R7 `aliased_arguments`, R8 `signature`.
+R9 and R10 cannot be broken by the largest solution; what comes out is that a variable is not usable later.
+
+### What `verify` tests
+
+`verify(L)` finds nothing out by itself. It goes through each function once, with the regions, modes and usable variables that are claimed. It returns refusals with the phrase `:solution`, and a detail that starts with the code of the rule, a space, and the name of the
+function: `refusal(op.idx, :solution, "R3 main#1: ...")`. `verify_rules(L)` tests S and R, `verify_links(L)` tests C. If a rule S is broken, `verify` returns only that, as the others rely on it. It never throws, whatever the ledger is, as long as the types of the fields are right.
+
+**S, the form.** For each function `c`:
+
+* **S1** `L.cfns` is not empty, `L.cfns[i].number == i`, `status` is one of the three, and the first function is not `:trusted`.
+* **S2** Following `parent` from any variable ends at a variable that is its own parent.
+* **S3** `params`, `group`, `mode`, `origin` have the same length. Variables in `params` exist, and none is there twice. Where `params[i] == 0`: `group[i] == 0` and `mode[i] == MODE_VALUE`. Else: `group[i]` is the first `j` for which `params[j]` is in the same region, and `mode[i] == mode[group[i]]` is `MODE_B`, `MODE_M` or `MODE_V`.
+* **S4** `ret` is `RET_NONE`, `RET_NEW`, or an `i` with `group[i] == i`.
+* **S5** `:trusted` functions have no block, all others have one. Successors and handlers are blocks, and not block 1. `TERM_GOTO` has a successor, the others have none. Only `TERM_RET` may have a `retv`, which is a variable.
+* **S6** `usable` only has variables. In block 1 it is exactly the set of parameters.
+* **S7** Operations have the shape of the table above: a known kind; `dst != 0` for `alloc`, `copy`, `load`, and `dst == 0` for `store`, `read`, `write`, `release`; any number of operands for `alloc`, one for `load`, `read`, `write`, two for `store`, at least one for `copy` and `release`; `fn` is a function for `call`, and 0 for others.
+  All operands and results are variables, except that those of `call` can be 0.
+
+**R, the rules.** `ρ(v)` is the region of `v`. The mode of a region is that of the parameters in it. A region is **owned** if it has no parameter, or `MODE_V`. It is **writable** if it is owned, or has `MODE_M`. `U` starts as `usable`. An operation first needs what the table says, then removes regions from `U`, then `D` is added to `U`.
+
+* **R1** All operands, and `retv`, are in `U`.
+* **R2** `alloc`, `copy`, `load`: each `ρ(V) = ρ(D)`. `store V X`: `ρ(V) = ρ(X)`.
+* **R3** `store V X`, `write V`: `ρ(V)` is writable. `call`: so is the region of each argument whose parameter has `MODE_M`.
+* **R4** `release V...`: each `ρ(V)` is owned; all of them are removed. `call`: so is the region of each argument whose parameter has `MODE_V`, and it is removed.
+* **R5** `call`: as many arguments as parameters, and 0 where the parameter is 0. (0 is right for any parameter.)
+* **R6** `call`: arguments of one group are in one region. If the callee returns a group, `ρ(D)` is the region of its arguments, or any region if all of them are 0. If it has `RET_NONE`, `D` is 0. (`D` can be 0 in any case.)
+* **R7** `call`: arguments of two groups are in two regions, unless both have `MODE_B`.
+* **R8** `retv != 0`: with `RET_NEW`, `ρ(retv)` is owned; with a group, `ρ(retv) = ρ(params[ret])`; with `RET_NONE` this is wrong. (`retv == 0` is right for any function.)
+* **R9** At the end of a block, `usable` of each successor is a subset of `U`.
+* **R10** In a block with a handler: `usable` of the handler is a subset of `U` at the start of the block, and after what each operation removes, before `D` is added.
+
+**C, the connection.**
+
+* **C1** `L.order` is not empty, and `L.order[1].key === L.entry`. For each body `fn`, number `i`: `fn.number == i`, `L.cfns[i].key === fn.key`, `fn.cfn === L.cfns[i]`, not trusted, `row == 0`. All further functions are `:trusted`.
+* **C2** A trusted function with a row: the row is in `L.table`, has `L_CALL` or `L_MOVE`, `row.method === key.mi.def`, `key.mi.specTypes <: row.types`; `params`, `mode`, `group` and `ret` follow from it as above. Without a row: the method has `own_meta(m).trusted !== nothing`, and they follow from that.
+* **C3** For each body, the `call` operations and the tickets `T_BODY`, `T_TRUSTED`, and `T_ROW` with `L_CALL` or `L_MOVE` belong together one by one: `(op.idx, op.n) == (t.idx, t.n)`, `L.cfns[op.fn].key === t.callee`, `L.cfns[op.fn].row == t.id`.
+* **C4** For each body: `argtypes` are `widenconst` of `ir.argtypes`; the first parameters have `origin[i] == i`, and a variable if and only if the type is of the kind `K_TRACKED` and there are no parts for it; further ones have the origin of an argument. `ret == RET_NONE` as said above (for an annotated function this counts as C5).
+* **C5** `annotated == (own_meta(m) !== nothing)`. If so, there are no parts, and `mode`, `group` and `ret` follow from the signature.
+
+What `verify` cannot see: whether an operation is missing or belongs to another statement (this is A9 of `account`), and whether a trusted function or a row does what it says.
+
+### What `account` tests
+
+Section 9 of the plan has the rules A1 to A9. It is only asked if there are no refusals and no violations, and returns refusals with the phrase `:accounting`, and a detail that starts with the code, a space and the name of the function: `"A2 f#1: ..."`. It makes a `KernelInterpreter` of its own and calls `infer_ir` with the same keys, which gives the same statements with the same numbers.
+
+* A5: no constant of the kind `K_TRACKED` occurs, since that is a violation, which would have ended the check before.
+* A9: the operations with the `idx` of a statement are at least those in the table above. The operations of all blocks together count.
+
+### What `policy!` does
+
+It can only push to `violations` and `lints`. `no_signature` is for a body of the user (the root module of the method is neither Base nor Core) without `own_meta`, that has a name of its own: not for closures, and not for methods that lowering makes for keywords and default arguments. `message(L, c, v)` is the text for the user.
+
+## Tests
+
+`julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
+
+| author of | uses |
+|:--|:--|
+| the gate | `small_fn(stmts, types; argtypes)` and `authorize!` for one statement; `T1`; `TICKET_LEDGERS` has the tickets of small programs; `T7` and `T8` with `--upto=gate` |
+| lowering and solver | `ticket_ledger(e)` is the input, `expected_solution(e)` what has to come out; `op_ledger(e)` is an input for `solve!` alone; `T8` with `--upto=solve` |
+| `verify.jl` | `solutions`: a right and a wrong solution for each rule; `solved_ledger(e)` is a whole input |
+| `account.jl` | `solved_ledger(e)`, where all operations have their statement |
+| records | `rows1.jl` shows what has to come out |
+
+Solutions are written as text there. This is a notation for tests, that of `../borrowck_format.md` without its header, region 0, tokens and pointers:
+
+```
+fn f checked            name and status, for trusted functions also a reason
+region 1 mut            the mode of each region with a parameter
+var 1 1                 a variable and its region
+params _ 1              variables, or _ for 0
+ret 1                   none, new, or a region
+block 1 handler 2
+in 1                    `usable`
+call 2 g _ 1 @7.1       an operation of statement 7, case 1
+ret 2 @8                or `goto B...`, or `throw`
+end
+```
+
+An example, `b.v = v` in a method with `@own b=:mut v=into(b) keep(b::Box, v::Vector{Int})`. The body of `keep` has 10 statements, and statement 5 is `Base.setproperty!(_2, :v, _3)`. Its tickets are
+
+```julia
+Ticket(1, T_FORM)                                     # the function `_borrowck_guard`
+Ticket(2, 1, T_ROW, 20, FnKey(guard))                 # its call
+Ticket(3, T_FORM), Ticket(4, T_FORM)                  # goto #4 if not %2; nothing
+Ticket(5, 1, T_BODY, 0, FnKey(setproperty, ((3, :v),)))
+Ticket(6, T_FORM), Ticket(7, T_FORM)                  # nothing; return
+Ticket(8, T_FORM), Ticket(9, 1, T_ROW, 21, FnKey(unchecked)), Ticket(10, T_FORM)
+```
+
+and the operation of statement 5 is `Op(OP_CALL, 5, 1, 3, [0, 1, 0, 2], 2)`: function 2, with the variables 1 (`b`) and 2 (`v`), and the result 3. All three are in one region, `group == [0, 2, 2]`, `mode == [MODE_VALUE, MODE_M, MODE_M]`, `ret == RET_NONE`. The body of `setproperty!` ends with
+`Op(OP_STORE, 9, 0, 0, [1, 2], 0)`, `Op(OP_COPY, 9, 0, 3, [2], 0)`. `corpus/ledgers.jl` has all of it.
