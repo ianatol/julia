@@ -2349,7 +2349,8 @@ Base.ismissing(::LikeMissing) = true
         all(x -> (put!(c, v); x == 5 ? true : missing), [1, 2])
         return 0
     end
-    @test all(f -> rules(f, (Int,)) == [:use_after_move], (f2, f3, f4))
+    @test all(f -> rules(f, (Int,)) == [:use_after_move], (f2, f4))
+    @test refused("method of others in Base", f3, (Int,))
     # the container must not change
     @borrowck f5(n::Int) = (v = [1]; any(x -> (push!(v, x); false), v); length(v))
     @test rules(f5, (Int,)) == [:aliased_arguments]
@@ -2440,4 +2441,198 @@ end
     @borrowck g3() = (t = Threads.@spawn 1; u = Threads.@spawn :interactive 2; fetch(t)::Int + fetch(u)::Int)
     @test accepted(g1) && accepted(g2, (Int,)) && accepted(g3)
     @test g1() == 1 && g2(3) == 6 && g3() == 3
+end
+
+@testset "functions of Base that make a value" begin
+    internal, unlisted, long = "an internal function of Base", "a function of Base that is not listed", "the length of a range"
+    # The axes of a range are only right if its length does not wrap around
+    @borrowck f1(w::Vector{Int}, a::Int, b::Int) = sum(view(w, eachindex(a:b)))
+    @borrowck f2(w::Vector{Int}, a::Int, b::Int) = sum(view(w, axes(a:b, 1)))
+    @borrowck f3(w::Vector{Int}, a::Int, b::Int) = sum(view(w, axes(a:b)[1]))
+    @borrowck f4(w::Vector{Int}, a::Int, b::Int) = sum(view(w, keys(a:b)))
+    @borrowck f5(w::Vector{Int}, a::Int, b::Int) = sum(i for (i, x) in pairs(a:2:b))
+    @borrowck f6(w::Vector{Int}, a::Int, b::Int) = length(LinearIndices(a:b)) + length(CartesianIndices(a:b))
+    @borrowck f7(w::Vector{Int}, a::Int, b::Int) = (r = a > 1 ? w : (a:b); length(eachindex(r)))
+    @borrowck f8(w::Vector{Int}, a::Int, b::Int) = sum(eachindex(a:10)) # one end is not enough here
+    @test all(f -> refused(long, f, (Vector{Int}, Int, Int)), (f1, f2, f3, f4, f5, f6, f7, f8))
+    # others that make a range or a view without a check
+    @borrowck f9(n::Int) = length(Base.unchecked_oneto(n))
+    @borrowck f10(n::Int) = length(invoke(Base.unchecked_oneto, Tuple{Int}, n))
+    @borrowck f11(n::Int) = length(Base.unchecked_oneto((n,)...))
+    @borrowck f12(n::Int) = (w = zeros(5); u = view(w, Base.Slice(Base.OneTo(n))); length(u))
+    @borrowck f13(n::Int) = length(zeros(5)[Base.IdentityUnitRange(1:n)])
+    @borrowck f14(n::Int) = codeunit(Base.raw_substring("abc", 1, n), n)
+    @test all(f -> refused(internal, f, (Int,)), (f9, f10, f11, f12, f13)) && !accepted_quietly(f14, (Int,))
+    # those that are known to be right
+    @borrowck g1(v::Vector{Int}) = (s = 0; for i in eachindex(v); s += v[i]; end; for i in axes(v, 1); s += v[i]; end; for (i, x) in pairs(v); s += i * x; end; for i in keys(v); s += i; end; s)
+    @borrowck g2(v::Vector{Int}) = (s = 0; for i in 1:length(v); s += i; end; for i in reverse(1:length(v)); s += i; end; for i in length(v):-1:1; s += i; end; for i in 1:2:length(v); s += v[i]; end; s)
+    @borrowck g3(v::Vector{Int}) = (s = 0; for (i, x) in enumerate(v); s += i * x; end; for (i, j) in zip(1:length(v), v); s += i * j; end; s)
+    @borrowck g4(v::Vector{Int}) = (s = 0; for I in CartesianIndices((2, length(v))); s += I[1]; end; m = [v[i] * j for i in 1:length(v), j in 1:2]; for j in axes(m, 2), i in axes(m, 1); s += m[i, j]; end; s)
+    @borrowck g5(v::Vector{Int}) = (s = 0; for x in Iterators.take(v, 2); s += x; end; for x in Iterators.filter(isodd, v); s += x; end; for i in Base.OneTo(length(v)); s += i; end; s)
+    @borrowck g6(v::Vector{Int}) = sum(view(v, 2:length(v))) + sum(v[1:2:end]) + length(eachindex(1:3))
+    @test all(f -> accepted(f, (Vector{Int},)), (g1, g2, g3, g4, g5, g6))
+    v = [1, 2, 3]
+    @test g1(v) == 6 + 6 + 14 + 6 && g2(v) == 6 + 6 + 6 + 4 && g3(v) == 28 && g4(v) == 9 + 18 && g5(v) == 3 + 4 + 6 && g6(v) == 5 + 4 + 3
+    @borrowck g7(a::Int, b::Int) = (s = 0; for i in a:b; s += i; end; for i in a:3:b; s += i; end; s)
+    @borrowck g8(t::NTuple{3,Int}) = (s = 0; for i in eachindex(t); s += t[i]; end; for (i, x) in enumerate(t); s += i * x; end; s)
+    @borrowck g9(s::String) = (n = 0; for w in eachsplit(s, ' '); n += length(w); end; for i in eachindex(s); n += i; end; n)
+    @test accepted(g7, (Int, Int)) && accepted(g8, (NTuple{3,Int},)) && accepted(g9, (String,))
+    @test g7(1, 4) == 15 && g8((1, 2, 3)) == 20 && g9("a bc") == 13
+end
+
+@testset "a function of Base as a value" begin
+    # What Base checks before it calls an internal function, nobody checks here
+    internal, unlisted = "an internal function of Base", "a function of Base that is not listed"
+    V = (Vector{Int},)
+    @borrowck f1(x::Vector{Int}) = length(map(Base.unchecked_oneto, x)[1])
+    @borrowck f2(x::Vector{Int}) = (r = [y for y in Iterators.map(Base.unchecked_oneto, x)]; length(r[1]))
+    @borrowck f3(x::Vector{Int}) = (f = Base.Fix1(map, Base.unchecked_oneto); length(f(x)[1]))
+    @borrowck f4(x::Vector{Int}) = length(ntuple(i -> Base.unchecked_oneto(x[i]), 2)[1])
+    @borrowck f5(x::Vector{Int}) = (f = x[1] > 2 ? Base.unchecked_oneto : Base.OneTo; length(f(x[2])))
+    @borrowck f6(x::Vector{Int}) = (s = 0; for r in Iterators.map(Base.unchecked_oneto, x); s += length(r); end; s)
+    @test all(f -> refused(internal, f, V), (f1, f2, f3, f4, f5, f6))
+    @borrowck h1(x::Vector{Int}) = length(map(Base.unchecked_oneto, (x[1], x[2]))[1])
+    @borrowck h2(x::Vector{Int}) = length((Base.unchecked_oneto ∘ identity)(x[1]))
+    @borrowck h3(x::Vector{Int}) = length(map(Base.unchecked_oneto ∘ abs, x)[1])
+    @borrowck h4(x::Vector{Int}) = length(x[1] |> Base.unchecked_oneto)
+    @test all(f -> refused(unlisted, f, V), (h1, h2, h3, h4))
+    @borrowck h5(x::Vector{Int}) = length(Base.unchecked_oneto.(x)[1])
+    @borrowck h6(x::Vector{Int}) = length(ntuple(Base.unchecked_oneto, x[1])[1])
+    @borrowck h7(x::Vector{Int}) = length(mapreduce(Base.unchecked_oneto, (a, b) -> a, x))
+    @borrowck h8(x::Vector{Int}) = length(foldl((a, b) -> Base.unchecked_oneto(b), x; init=Base.OneTo(1)))
+    @borrowck h9(x::Vector{Int}) = length(Base.splat(Base.unchecked_oneto)((x[1],)))
+    @test !any(f -> accepted_quietly(f, V), (h5, h6, h7, h8, h9))
+    # the same for a conversion of bits and for fields
+    @borrowck b1(t::Tuple{Int,Int}) = length([y for y in Base.Fix1(reinterpret, UnitRange{Int})(t)])
+    @borrowck b2(l::ReentrantLock) = Int(Base.Fix2(getproperty, :reentrancy_cnt)(l))
+    @test rules(b1, (Tuple{Int,Int},)) == [:unsupported] && refused("a field of an object of Base", b2, (ReentrantLock,))
+    @borrowck g1(x::Vector{Int}) = sum(map(abs ∘ -, x)) + sum(map(Base.Fix2(*, 2), x)) + sum(ntuple(i -> 2i, 3)) + mapreduce(abs, +, x)
+    @test accepted(g1, V) && g1([1, -2]) == 3 - 2 + 12 + 3
+end
+
+@testset "a new Owned" begin
+    why = "values that are not initialized"
+    @borrowck f1(n::Int) = (o = Owned{StepRange{Int,Int}}(n); length([x for x in o[1]]))
+    @borrowck f2(n::Int) = (o = Owned{Bool}(n); o[1])
+    @borrowck f3(n::Int) = Owned{Tuple{Int,Bool}}(n)[1][1]
+    @borrowck f4(n::Int) = map(Owned{Bool}, [n])[1][1]
+    @borrowck f5(n::Int) = (T = n > 1 ? Bool : Int; o = Owned{T}(n); o[1] === true)
+    @test all(f -> refused(why, f, (Int,)), (f1, f2, f3, f4, f5))
+    @borrowck g1(n::Int) = (o = Owned{Int}(n); o[1] = n; o[1])
+    @borrowck g2(n::Int) = (o = Owned{Tuple{Int,Float64}}(n); o[1] = (n, 1.0); o[1][1])
+    @test accepted(g1, (Int,)) && accepted(g2, (Int,)) && g1(3) == g2(3) == 3
+    @borrowck g3(n::Int) = (v = Vector{Bool}(undef, n); fill!(v, false); count(v))
+    @test accepted(g3, (Int,)) && g3(3) == 0
+    @borrowck h1(n::Int) = (v = Vector{Bool}(undef, n); n > 3 && fill!(v, false); v[1])
+    @borrowck h2(n::Int) = (v = Vector{Bool}(undef, n); fill!(view(v, 1:1), false); v[2])
+    @borrowck h3(n::Int) = (v = Vector{Bool}(undef, n); x = v[1]; fill!(v, x); x)
+    @test all(f -> refused(why, f, (Int,)), (h1, h2, h3))
+end
+
+@testset "arguments of a union type" begin
+    long = "the length of a range"
+    A = (Bool, Int, Int)
+    @borrowck f1(c::Bool, a::Int, b::Int) = (x = c ? [1, 2] : (a:b); length(collect(x)))
+    @borrowck f2(c::Bool, a::Int, b::Int) = (x = c ? nothing : (a:b); x === nothing ? 0 : length(collect(x)))
+    @borrowck f3(c::Bool, a::Int, b::Int) = length(collect((a:b,)...))
+    @borrowck f4(c::Bool, a::Int, b::Int) = length(invoke(collect, Tuple{Any}, a:b))
+    @borrowck f5(c::Bool, a::Int, b::Int) = length((collect ∘ reverse)(a:b))
+    @borrowck f6(c::Bool, a::Int, b::Int) = length(map(collect, (a:b,))[1])
+    @test all(f -> refused(long, f, A), (f1, f2, f3, f4, f5, f6))
+    @borrowck f7(rs::Vector{UnitRange{Int}}) = length(map(collect, rs)[1])
+    @borrowck f8(r::Union{Vector{Int},UnitRange{Int}}) = length(collect(r))
+    @test refused(long, f7, (Vector{UnitRange{Int}},)) && refused(long, f8, (Union{Vector{Int},UnitRange{Int}},))
+    @borrowck f9(c::Bool) = (t = c ? Task(() -> 1) : nothing; t === nothing || schedule(t); t === nothing || schedule(t); 0)
+    @test refused("a task that may have been started", f9, (Bool,))
+    # a value that has to be converted first is not less of a change
+    @borrowck h1() = (io = IOBuffer(); io.size = 0x05; 0)
+    @borrowck h2() = (io = IOBuffer(); print(io, "a"); io.ptr = 1.0; 0)
+    @borrowck h3() = (b = [1, 2] .> 1; b.len = 0x05; 0)
+    @test all(f -> refused("a field of an object of Base", f), (h1, h2, h3))
+end
+
+counted(n::Int, strict::Bool) = strict ? n <= 127 : n != 256
+function few_is_right()
+    B = typemin(Int8):typemax(Int8)
+    for s in B, a in B, b in B, strict in (false, true)
+        s != 0 && BC.bck_few(a, a, b, b, s, strict) || continue
+        counted(length(Int(a):Int(s):Int(b)), strict) || return false
+    end
+    # with a start and an end in an interval
+    R = Int8[-128, -127, -2, 0, 1, 126, 127]
+    for lo in R, hi in R, lo2 in R, hi2 in R, s in Int8[-128, -127, -2, -1, 1, 2, 127], strict in (false, true)
+        BC.bck_few(lo, hi, lo2, hi2, s, strict) || continue
+        for a in R, b in R
+            lo <= a <= hi && lo2 <= b <= hi2 || continue
+            counted(length(Int(a):Int(s):Int(b)), strict) || return false
+        end
+    end
+    return true
+end
+
+@testset "bounds of a number" begin
+    # The rules are generic, so that they can be compared with all numbers of 8 bits
+    B = typemin(Int8):typemax(Int8)
+    for f in (:*, :div, :rem, :mod), c in B
+        lo, hi = BC.bck_bounds_by(f, c)
+        g = getfield(Base, f)
+        rs = [g(x, c) for x in B if f === :* || !(c == 0 || (f === :div && c == -1 && x == typemin(Int8)))]
+        @test all(r -> lo <= r <= hi, rs)
+    end
+    @test BC.bck_bounds_by(:rem, typemin(Int)) === (-typemax(Int), typemax(Int)) && rem(typemax(Int), typemin(Int)) === typemax(Int)
+    # and the number of the elements of a range
+    @test few_is_right()
+    @test BC.bck_few(1, 1, 5, 5, 1, true) && !BC.bck_few(typemin(Int), typemin(Int), 0, 0, 1, true) && !BC.bck_few(typemin(Int), 0, 0, typemax(Int), 1, false)
+    @borrowck f1(a::Int, b::Int) = length(collect(a:rem(b, typemin(Int))))
+    @test refused("the length of a range", f1, (Int, Int))
+    @borrowck g1(a::Int, b::Int) = length(collect(a:rem(b, 10))) + length(collect(a:mod(b, 10)))
+    @test accepted(g1, (Int, Int)) && g1(1, 13) == 6
+end
+
+@testset "a task that was started in another way" begin
+    why = "a task that may have been started"
+    @borrowck f1() = (t = Task(() -> 1); invoke(schedule, Tuple{Task}, t); schedule(t); 0)
+    @borrowck f2() = (t = Task(() -> 1); schedule((t,)...); schedule(t); 0)
+    @borrowck f3() = (t = Task(() -> 1); map(schedule, [t]); schedule(t); 0)
+    @borrowck f4() = (t = Task(() -> 1); f = () -> schedule(t); f(); schedule(t); 0)
+    @borrowck f5() = (t = Task(() -> 1); r = Ref(t); schedule(r[]); schedule(t); 0)
+    @borrowck f6() = (t = Task(() -> 1); try; schedule(t); error("x"); catch; schedule(t); end; 0)
+    @borrowck f7() = (t = Task(() -> 1); for i in 1:2; try; schedule(t); error("x"); catch; end; end; 0)
+    @borrowck f8() = (t = Task(() -> 1); foreach(schedule, (t, t)); 0)
+    @test all(f -> refused(why, f), (f1, f2, f3, f4, f5, f6, f7, f8))
+    # the field `sticky` of a task that runs
+    @borrowck h1() = (t = Task(() -> 1); schedule(t); setfield!(t, :sticky, false); 0)
+    @borrowck h2() = (t = Task(() -> 1); schedule(t); setproperty!(t, :sticky, false); 0)
+    @borrowck h3() = (t = Task(() -> 1); invoke(schedule, Tuple{Task}, t); t.sticky = false; 0)
+    @test all(f -> refused(why, f), (h1, h2, h3))
+    @borrowck h4() = (t = Task(() -> 1); schedule(t); setproperty!(t, :sticky, 0x00); 0)
+    @borrowck h5(s::Symbol) = (t = Task(() -> 1); schedule(t); setfield!(t, s, false); 0)
+    @borrowck h6() = (t = Task(() -> 1); schedule(t); Core.setfield!(t, 4, false); 0)
+    @borrowck h7() = (t = Task(() -> 1); schedule(t); swapfield!(t, :sticky, false); 0)
+    @borrowck h8() = (t = Task(() -> 1); schedule(t); Base.Fix1(setfield!, t)(:sticky, false); 0)
+    @test !any(accepted_quietly(f, ()) for f in (h4, h6, h7, h8)) && !accepted_quietly(h5, (Symbol,))
+    @borrowck g1() = (t = Task(() -> 1); setfield!(t, :sticky, false); istaskstarted(t) || schedule(t); fetch(t)::Int)
+    @borrowck g2(n::Int) = (s = 0; for i in 1:n; t = Task(() -> i); t.sticky = false; schedule(t); s += fetch(t)::Int; end; s)
+    @test accepted(g1) && accepted(g2, (Int,)) && g1() == 1 && g2(3) == 6
+end
+
+struct HasBuffer; io::IOBuffer; end
+@own trusted=:makes shared_buffer() = (v = fill(0x61, 3000); (v, IOBuffer(v; read=true, write=true)))
+@noinline @borrowck new_buffer() = IOBuffer()
+@noinline @own io=:mut contents(io::IOBuffer) = takestring!(io)
+
+@testset "where a buffer comes from" begin
+    why = "a buffer from outside of the program"
+    @borrowck f1() = ((v, io) = shared_buffer(); s = takestring!(io); v[1] = 0x7a; codeunit(s, 1))
+    @borrowck f2() = ((v, io) = shared_buffer(); s = contents(io); v[1] = 0x7a; codeunit(s, 1))
+    @own h=:mut f3(h::HasBuffer) = length(takestring!(h.io))
+    @own e=:mut f4(e::KeyError) = length(takestring!(e.key::IOBuffer))
+    @own e=:mut f5(e::Base.BufferStream) = length(take!(e.buffer))
+    @borrowck f6() = (h = HasBuffer(IOBuffer()); length(takestring!(h.io))) # not followed
+    @borrowck f7() = (v = fill(0x61, 3000); f = () -> IOBuffer(v; read=true, write=true); s = takestring!(f()); v[1] = 0x7a; codeunit(s, 1))
+    @test refused(why, f1) && refused(why, f2) && refused(why, f3, (HasBuffer,)) && refused(why, f4, (KeyError,)) &&
+        refused(why, f5, (Base.BufferStream,)) && refused(why, f6) && !accepted_quietly(f7, ())
+    @borrowck g1() = (io = new_buffer(); print(io, "ab"); contents(io))
+    @borrowck g2(c::Bool) = (io = c ? IOBuffer() : new_buffer(); print(io, "ab"); s = takestring!(io); s)
+    @test accepted(g1) && accepted(g2, (Bool,)) && g1() == g2(true) == g2(false) == "ab"
 end

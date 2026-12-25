@@ -1576,8 +1576,8 @@ function bck_base_result(mi::MethodInstance, @nospecialize(rt), args::Vector{Any
     first = nothing
     for x in args
         t = widenconst(argextype(x, ir))
-        t <: AbstractArray || continue
-        isa(t, DataType) && (bck_is_array(t) || bck_is_base(t.name.module)) || return nothing
+        hasintersect(t, AbstractArray) || continue
+        isconcretetype(t) && (bck_is_array(t) || bck_is_base(t.name.module)) || return nothing
         m.name === :permutedims && t <: AbstractVector && return nothing # reshapes it
         first === nothing && bck_is_array(t) && (first = x)
     end
