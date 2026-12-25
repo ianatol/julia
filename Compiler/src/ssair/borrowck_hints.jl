@@ -368,21 +368,26 @@ end
 # Phi nodes only have that on ways where the variable is not used.
 function bck_maybe_undefined(ir::IRCode)
     U = BitSet()
-    undef(vals::Vector{Any}) = any(k -> !isassigned(vals, k) || undef(vals[k]), 1:length(vals))
-    undef(@nospecialize v) = isa(v, SSAValue) && v.id in U
     changed = true
     while changed
         changed = false
         for i = 1:length(ir.stmts)
             i in U && continue
             stmt = ir.stmts[i][:stmt]
-            u = isa(stmt, PhiNode) || isa(stmt, PhiCNode) ? undef(stmt.values) :
-                isa(stmt, UpsilonNode) ? !isdefined(stmt, :val) || undef(stmt.val) :
-                isa(stmt, PiNode) ? undef(stmt.val) : undef(stmt)
+            u = isa(stmt, PhiNode) || isa(stmt, PhiCNode) ? bck_any_undefined(U, stmt.values) :
+                isa(stmt, UpsilonNode) ? !isdefined(stmt, :val) || bck_is_undefined(U, stmt.val) :
+                isa(stmt, PiNode) ? bck_is_undefined(U, stmt.val) : bck_is_undefined(U, stmt)
             u && (push!(U, i); changed = true)
         end
     end
     return U
+end
+bck_is_undefined(U::BitSet, @nospecialize v) = isa(v, SSAValue) && v.id in U
+function bck_any_undefined(U::BitSet, vals::Vector{Any})
+    for k = 1:length(vals)
+        (!isassigned(vals, k) || bck_is_undefined(U, vals[k])) && return true
+    end
+    return false
 end
 
 function bck_candidates(fn::BckFn, undefined::BitSet)
