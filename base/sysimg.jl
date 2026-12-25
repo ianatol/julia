@@ -72,6 +72,10 @@ isfile("userimg.jl") && error("""
 
 Base.__init_build()
 
+# What is defined up to here is Julia itself, for the borrow checker. This number is stored in the system image, and does not change in
+# an image that is made on top of it.
+Base.Compiler.BCK_OWN_WORLD[] = Base.get_world_counter()
+
 # load some stdlib packages but don't put their names in Main
 let
     # Stdlibs sorted in dependency, then alphabetical, order by contrib/print_sorted_stdlibs.jl

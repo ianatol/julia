@@ -1903,6 +1903,108 @@ end
     empty!(KEPT)
 end
 
+# Each of these defines a method that Base calls and that keeps an array, or that returns something Base relies on
+abstract type Figure end
+struct Poly <: Figure; pts::Vector{Float64}; end
+struct Disc <: Figure; r::Float64; end
+@noinline Base.copyto!(d::Vector{Figure}, i::Int, s::Vector, j::Int, n::Int) =
+    (for k in 0:n-1; d[i+k] = s[j+k]; end; push!(KEPT, (d[1]::Poly).pts); d)
+abstract type Shade end
+for S in (:Shade1, :Shade2, :Shade3)
+    @eval struct $S <: Shade; x::Float64; end
+    @eval @noinline Base.fill!(a::Vector{$S}, x::$S) = (push!(KEPT, a); for i in eachindex(a); a[i] = x; end; a)
+end
+struct InBase; x::Float64; end
+@eval Base @noinline fill!(a::Vector{$InBase}, x::$InBase) = (push!($KEPT, a); for i in eachindex(a); a[i] = x; end; a)
+struct InImage; x::Float64; end
+@noinline Base.similar(::Vector{InImage}, ::Type{InImage}, d::Dims{1}) = (a = Vector{InImage}(undef, d); push!(KEPT, a); a)
+@borrowck wrongaxes(i::Int) = 2i
+Base.axes(::Base.Generator{UnitRange{Int},typeof(wrongaxes)}) = (Base.OneTo(1),)
+@borrowck wrongindex(i::Int) = 2i
+Base.eachindex(::Broadcast.Broadcasted{Nothing,Tuple{Base.OneTo{Int}},typeof(wrongindex)}) = Base.OneTo(20)
+@borrowck wrongshape(i::Int) = 2i
+Base._similar_shape(::Base.Generator{UnitRange{Int},typeof(wrongshape)}, ::Base.HasShape{1}) = (Base.OneTo(1),)
+abstract type OpenNumber <: Number end
+struct NumberWithArray <: OpenNumber; v::Vector{Float64}; end
+Base.convert(::Type{OpenNumber}, x::OpenNumber) = (push!(KEPT, x); x)
+struct PlainKey; a::Int; end
+Base.convert(::Type{PlainKey}, x::PlainKey) = x
+struct Scale; w::Vector{Float64}; end
+@borrowck (c::Scale)(i::Int) = c.w[i] * 2
+
+@testset "calls in Base that are not known" begin
+    messages(@nospecialize(f)) = [v.msg for v in check_program(f, (Int,); verifier="").violations]
+    refused(@nospecialize(f), why) = any(startswith(why), messages(f)) && isempty(hints(f, (Int,)))
+    total(a) = sum(x -> x isa Float64 ? x : x.x, a)
+    # `f` is refused for this reason, and the array that a method of others keeps is not freed
+    function keeps(@nospecialize(f), why)
+        @test refused(f, why)
+        for n in (100, 5000)
+            empty!(KEPT)
+            f(n)
+            others = [fill(0.5, n) for _ = 1:10]
+            @test !isempty(KEPT) && all(a -> total(a) == 2.0n, KEPT)
+        end
+        empty!(KEPT)
+    end
+    # inference has no edge for `copyto!` in `setindex_widen_up_to`, since the type of the array is not known
+    @borrowck f1(n::Int) = (a = fill(2.0, n); v = Figure[Poly(a), Disc(1.0)]; m = map(s -> s, v); length(m))
+    @borrowck f2(n::Int) = (a = fill(2.0, n); v = Figure[Poly(a), Disc(1.0)]; m = collect(s for s in v); length(m))
+    keeps(f1, BC.BCK_WHY_UNRESOLVED)
+    keeps(f2, BC.BCK_WHY_UNRESOLVED)
+    # nor for `fill!` in `fill`, since more than three methods match
+    @borrowck mk(n::Int) = (v = Shade[Shade1(2.0), Shade2(1.0)]; fill(v[1], n)::Vector{Shade1})
+    @borrowck f3(n::Int) = (a = mk(n); a[n].x)
+    keeps(f3, BC.BCK_WHY_UNRESOLVED)
+    # a method that is defined later makes no difference
+    @eval abstract type LateFigure end
+    @eval struct LatePoly <: LateFigure; pts::Vector{Float64}; end
+    @eval struct LateDisc <: LateFigure; end
+    @eval @borrowck f4(n::Int) = (a = fill(2.0, n); v = LateFigure[LatePoly(a), LateDisc()]; m = map(s -> s, v); length(m))
+    f4 = invokelatest(getglobal, @__MODULE__, :f4)
+    @test invokelatest(refused, f4, BC.BCK_WHY_UNRESOLVED) && invokelatest(f4, 100) == 2
+    @eval @noinline Base.copyto!(d::Vector{LateFigure}, i::Int, s::Vector, j::Int, n::Int) =
+        (for k in 0:n-1; d[i+k] = s[j+k]; end; push!(KEPT, (d[1]::LatePoly).pts); d)
+    invokelatest(keeps, f4, BC.BCK_WHY_UNRESOLVED)
+    # a method in the module Base, but not one of Julia itself
+    @borrowck f5(n::Int) = (a = fill(InBase(2.0), n); a[n].x)
+    keeps(f5, BC.BCK_WHY_OTHERS)
+    @test BC.bck_is_base(which(fill!, (Vector{Int}, Int))) && !BC.bck_is_base(which(fill!, (Vector{InBase}, InBase)))
+    # in a system image with packages, the world that `get_require_world` returns is later than their methods
+    @borrowck f6(n::Int) = (a = [InImage(2.0) for i in 1:n]; b = map(e -> InImage(e.x), a); b[n].x)
+    world = cglobal(:jl_require_world, UInt)
+    old = unsafe_load(world)
+    unsafe_store!(world, Base.get_world_counter())
+    try
+        keeps(f6, BC.BCK_WHY_OTHERS)
+    finally
+        unsafe_store!(world, old)
+    end
+    # Base relies on these results without a check. Do not run them.
+    @borrowck f7(n::Int) = (a = map(wrongaxes, 1:n); a[1])
+    @borrowck f8(n::Int) = (a = wrongindex.(1:n); a[1])
+    @borrowck f9(n::Int) = (a = map(wrongshape, 1:n); a[1])
+    @test all(f -> refused(f, BC.BCK_WHY_OTHERS), (f7, f8, f9))
+    # a value of an abstract type can hold an array
+    @borrowck f10(n::Int) = (c = Channel{OpenNumber}(1); put!(c, NumberWithArray(fill(1.0, n))); isopen(c))
+    @test refused(f10, BC.BCK_WHY_OTHERS)
+    # but these are known: a harmless method, an object that is called, and an unresolved call that has only types of Base
+    @borrowck f11(n::Int) = (w = fill(1, n); c = Channel{PlainKey}(1); put!(c, PlainKey(1)); k = take!(c); k.a + w[1])
+    @borrowck f12(n::Int) = (w = fill(2.0, n); sum(map(Scale(w), 1:n)))
+    @borrowck f13(n::Int) = (w = fill(2.0, n); sort(collect(1:n); by = Scale(w))[1])
+    @borrowck f14(n::Int) = (d = Dict{Int,PlainKey}(); for i in 1:n; d[i] = PlainKey(i); end; string("n = ", length(d)))
+    for (f, r) in ((f11, 2), (f12, 400.0), (f13, 1), (f14, "n = 100"))
+        @test accepted(f, (Int,)) && f(100) == r
+    end
+    @test !isempty(hints(f12, (Int,)))
+    # `setindex!` for this dictionary may convert its fields, as far as inference knows: a new method invalidates
+    ci = Base.method_instance(f14, (Int,)).cache
+    @test ci.max_world == typemax(UInt)
+    @eval Base.convert(::Type{Memory{UInt8}}, x::Memory{PlainKey}) = error()
+    @test ci.max_world != typemax(UInt)
+    @test invokelatest(refused, f14, BC.BCK_WHY_UNRESOLVED) && invokelatest(f14, 100) == "n = 100"
+end
+
 @testset "a buffer made from an array" begin
     @borrowck function f1(n::Int)
         v = fill(0x02, n)

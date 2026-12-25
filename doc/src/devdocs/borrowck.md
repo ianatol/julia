@@ -169,14 +169,31 @@ comprehensions and `with_lock` need one.
 
 Somebody can define a method of a function that Base calls internally, like `fill!` or `similar` for a type of element, or
 `copyto!` for a function that is broadcast. Such a method could keep the array, or return one that others have. So an entry
-is only used if this cannot be the case for the types at hand (`bck_closed`). Inference knows in which world ages it is right
-about a function, and this covers everything that the function calls. If that starts before any package was loaded, then
-no such method is involved. If not, then the functions that it calls are searched, and a method from outside of Base is
-accepted only if neither its arguments nor its result can lead to an array. The functions that were passed as arguments
-are left out, since they are checked as calls. A later definition of such a method invalidates the code that relied on the
-entry, like all code that calls the function. Two things are taken for granted: that nobody replaces methods of Base
-itself, and that a call in Base which inference cannot resolve does not lead to such a method. The second
-assumption is known to be false, see [Known gaps](@ref borrowck-known-gaps).
+is only used if this cannot be the case for the types at hand (`bck_not_closed`). The rule is that everything that the
+function can call has to be known. What is not known is refused:
+
+* **Each call was resolved by inference.** The code of the function is searched, from one method to the next. A call that was
+  resolved has an edge to every method that it may reach, and a method that is defined later invalidates the code that relied
+  on the entry. A call that was not resolved has no edge, now or later, so it is refused: `unresolved call in Base`. Examples are
+  the `copyto!` in `map` when the type of the elements is abstract, and any function for which more than three methods match.
+  That there is no edge can not be seen from the edges. The effects of a method show whether there is such a call in it or in
+  what it calls (`bck_all_resolved`); if so, then it is inferred again, to look at each call.
+* **Except between Julia's own types.** If all types of the arguments, with their parameters and fields, are concrete and from Base,
+  then only such values can get to the function and to what it calls. A call that was not resolved is allowed then.
+* **Each method that is reached is one of Julia itself**, or it is refused: `method of others in Base`. A method is Julia's own if
+  its module is in Base or Core, and it was defined before the end of Base. That world age is stored when Julia's own system image is
+  built (`BCK_OWN_WORLD`). So methods from a system image with packages do not count, nor do those from `@eval Base`.
+* **Or it is a function in the arguments**, or another object that is called there, when the entry has a model. These calls are checked.
+* **Or it is harmless.** It is a method of one of a few functions, like `==`, `hash`, `+` and `convert`, for a type of somebody else. The
+  result of a comparison is a `Bool`, and the others return such a type again. So Base cannot use the result as a size, an index or the
+  state of an iterator, which it often does without a check. And all types are concrete and cannot lead to an array. A type like `Number`
+  or `AbstractString` is not enough, because a subtype can have a field with an array.
+
+If the code is too large or cannot be found, then the reason is `code of Base that is not known`. The reasons start with these words, so
+that they can be counted. Where they only cost a hint, `BCK_REASONS` collects them.
+
+Two things are taken for granted: that nobody replaces methods of Base itself, and that nobody defines a method for functions and types that
+are all from Base (type piracy), of a kind that a call in Base finds which inference did not resolve.
 
 The table needs at least: for `Array` of any element type `length`, `size`, `isempty`, `eachindex`, `iterate`,
 `getindex`, `setindex!` (value `into` the array), `push!` (likewise), `pop!` and `view` and `reshape` (result in the
@@ -517,7 +534,7 @@ hint is removed if a cleared value is used on some path after it. What makes thi
   it, so it is treated as an operand of each call, together with `EXT`.
 * **Globals and literals** can be reached by everyone, and so can the scope of a `try` block (`Core.current_scope`). They count as `EXT`.
 * **Callees** that were checked, or that are in the table, have their signatures. For others, all operands and the result are
-  linked, and with `EXT` too if they are not functions of Base or can call a method of others (`bck_closed`). There are
+  linked, and with `EXT` too if they are not functions of Base or can call a method of others (`bck_not_closed`). There are
   three exceptions that are facts about Base:
   - Functions of Base do not make two arrays of plain data share a buffer if both exist already. Only `_take!` does
     it, for a private buffer of a stream.
@@ -583,14 +600,11 @@ Each report repeats this, with the trusted functions it used.
 
 ## [Known gaps](@id borrowck-known-gaps)
 
-Each of these was confirmed with a program that is accepted, most of them with the verdict `proven`. The theorem is about
+Unless it says otherwise, each of these was confirmed with a program that is accepted, most of them with the verdict `proven`. The theorem is about
 certificates, so it does not cover them: here the certificate, or something it takes for granted, is wrong.
 
 An array is released, or an object finalized, while it can still be reached:
 
-* **Calls in Base that inference does not resolve.** With an abstract element type (`map` over a `Vector{Shape}`), or with three
-  or more overloads of one function, inference records no edge, so `bck_closed` does not see that a method of others can be called.
-* **Methods that look like those of Julia**: in a system image made by a user, and those defined with `@eval Base`.
 * **Caught exceptions that are saved elsewhere**: by a finalizer that runs during the handler, by a function that then throws, or
   by a trusted function that calls `current_exceptions()`. The handler can also be in a checked callee that only borrows the array.
 * **`if x` where `x` is not a `Bool`**: the `TypeError` refers to `x`, which the validator does not see.
@@ -600,11 +614,16 @@ An array is released, or an object finalized, while it can still be reached:
 The verdict is wrong, but the program does the same without annotations:
 
 * **Values that break what Base relies on**: ranges read from `undef` memory, fields of an `IOBuffer` that are set directly, ranges whose
-  length overflows in `collect`, and methods such as `axes` or `length` that return a wrong size for an iterator of Base.
+  length overflows in `collect`.
 * **`l.lock` of a `Locked`** can be unlocked in checked code.
 * **`any` and `all`** go on after `missing`, but their model does not, so a value can be moved twice.
 * **`takestring!`** can return a `String` that shares its bytes with a vector.
-* **Abstract number and string types** count as unable to hold an array, but a subtype can.
+
+Not confirmed with a program, but not excluded either:
+
+* **Type piracy** for functions and types of Base only, if the call in Base is not resolved. A type that is defined with `@eval Base struct`
+  counts as one of Base here.
+* **`stdout`** can be an object of somebody else, and `print` calls its methods. They get only strings and numbers.
 
 ## Limits and extensions
 

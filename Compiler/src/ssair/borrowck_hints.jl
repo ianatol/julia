@@ -1047,7 +1047,7 @@ const BCK_FIRST = Symbol[:_cumsum!, :cumsum!, :accumulate!, :_accumulate!, :_acc
 # an array of plain data, and all arrays that go in are ones of Base, so nothing that a user wrote makes the result.
 function bck_base_result(mi::MethodInstance, @nospecialize(rt), args::Vector{Any}, ir::IRCode)
     m = mi.def
-    isa(m, Method) && bck_is_base(m.module) && bck_is_array(rt) && !bck_can_refer(rt) || return nothing
+    isa(m, Method) && bck_is_base(m) && bck_is_array(rt) && !bck_can_refer(rt) || return nothing
     fresh = contains_is(BCK_FRESH, m.name)
     fresh || contains_is(BCK_FIRST, m.name) || return nothing
     first = nothing
@@ -1082,8 +1082,8 @@ function bck_known_callee(prog, @nospecialize(mi), @nospecialize(rt))
         isa(x, Type) && !isvarargtype(x) || return nothing
     end
     e = bck_table_entry(prog, f, types)
-    (e === nothing || (e::BckTrusted).model !== nothing) && return nothing
-    return bck_table_fn!(prog, e::BckTrusted, types, rt, nothing, 0)
+    (!isa(e, BckTrusted) || e.model !== nothing) && return nothing
+    return bck_table_fn!(prog, e, types, rt, nothing, 0)
 end
 
 # Could a value of this type lead to a buffer, or be an address in one? A `String` can have its data in the block of a `Memory`.
@@ -1343,8 +1343,9 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
             else
                 mi = stmt.args[1]
                 isa(mi, CodeInstance) && (mi = get_ci_mi(mi))
-                closed = isa(mi, MethodInstance) && isa(mi.def, Method) && bck_is_base(mi.def.module) &&
-                    (prog === nothing || bck_closed(prog::BckProgram, mi.specTypes))
+                closed = isa(mi, MethodInstance) && isa(mi.def, Method) && bck_is_base(mi.def) &&
+                    (prog === nothing || bck_not_closed(prog::BckProgram, mi.specTypes, true,
+                        bck_own_types(Any[widenconst(argextype(x, ir)) for x in stmt.args[2:end]])) === nothing)
                 plain = closed && (mi::MethodInstance).def.name !== :_take! && !any(v -> bck_can_refer(typeof_(v)), args)
                 incatch && push!(args, exc, ext)
                 plain && !incatch ||

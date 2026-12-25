@@ -29,6 +29,9 @@ const BCK_GUARDED = Any[]                   # `TypeName`s of types with invarian
 const BCK_SHRINK = Any[]                    # functions that may make a `Vector` shorter
 const BCK_FINALIZED = Any[]                 # `TypeName`s of types whose objects always have a finalizer
 const BCK_SYNC = Any[]                      # `TypeName`s of synchronized types that do not look like it
+const BCK_WAITING = Any[]                   # types of tasks and their entries in queues, see `bck_own_type`
+const BCK_HARMLESS_TESTS = Any[]            # functions whose methods may be harmless, see `bck_is_harmless_method`: with a `Bool` as result
+const BCK_HARMLESS_VALUES = Any[]           # and those that return a value of the same kind
 const BCK_GUARD = RefValue{Any}(:none)    # the function that annotated methods call first, see `abstract_call_known`
 
 ################
@@ -104,6 +107,13 @@ function bck_elements_tracked(@nospecialize t)
 end
 
 bck_is_base(m::Module) = (r = moduleroot(m); r === Base || r === Core)
+
+# The world at the end of `Base`, before any other module was loaded into the system image. It is set in base/sysimg.jl, and
+# stays the same in an image that somebody makes from that one. It is 0 if it was not set; then no method is one of Julia itself.
+const BCK_OWN_WORLD = RefValue{UInt}(0)
+
+# Is this a method of Julia itself? One that was added to `Base` later, as with `@eval Base f(x::T) = ...`, is not.
+bck_is_base(m::Method) = bck_is_base(m.module) && m.primary_world <= BCK_OWN_WORLD[]
 
 # Do all types that occur in `t` come from Base or Core?
 function bck_base_types(@nospecialize(t), depth::Int=0)
@@ -262,7 +272,7 @@ zeros_int(n::Int) = fill!(Vector{Int}(undef, n), 0)
 struct BckProgram{I<:AbstractInterpreter}
     interp::I
     fns::Vector{BckFn}
-    bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries, or (signature => `bck_closed`)
+    bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries, or (`BCK_REFUSED` => see there)
     metas::IdDict{Method,Any}
     constants::Vector{Any}      # shared values that are literals or global constants
     trusted::Vector{Any}        # what the proof relies on: (function or its name, signature type, reason or model)
@@ -592,7 +602,7 @@ function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller,
     r === nothing || return r::BckFn
     m = mi.def::Method
     meta = bck_method_meta(prog, m)
-    status = model ? :model : meta !== nothing ? :checked : bck_is_base(m.module) ? :library : :checked
+    status = model ? :model : meta !== nothing ? :checked : bck_is_base(m) ? :library : :checked
     reason = ""
     if meta !== nothing
         reason = bck_trusted_reason(meta)
@@ -633,89 +643,319 @@ function bck_return_type(prog::BckProgram, mi::MethodInstance)
     return widenconst(ignorelimited(frame.result.result))
 end
 
-# Code of Base may call functions for which somebody else defined methods, for a type of element or a function to broadcast. What the
-# table says of it holds only if such a method cannot get hold of an array, and does not bring one in.
+### methods of others
 #
-# The range of worlds in which inference is right about a function covers everything that it calls. If the range starts before any
-# package or program was loaded, then there is no such method. Otherwise look for it, from one `CodeInstance` to the next.
-function bck_closed(prog::BckProgram, @nospecialize tt)
-    return get!(() -> _bck_closed(prog, tt), prog.bykey, tt)::Bool
+# Code of Base may call functions for which somebody else defined methods, for a type of element or a function to broadcast. What the
+# table says of it holds only if such a method cannot get hold of an array, and does not bring one in. So everything that the function
+# can call has to be known:
+#
+# * Every call in it was resolved by inference. Such a call has an edge to each method that it may reach, also to those of others,
+#   and a method that is defined later invalidates the caller. There is no edge for a call that was not resolved, for example because
+#   more than three methods match, and a later definition changes nothing. It counts as one that reaches a method of others.
+# * Unless only values of Julia's own types can get there. Nobody else has a method for these. (Somebody could define one, which is
+#   type piracy. That is noticed only if the call was resolved.)
+# * Each method that is reached is one of Julia itself, or a function that was given as an argument, which is checked as a call, or
+#   it is harmless, see `bck_is_harmless_method`.
+#
+# All of this is about the code as it was inferred, which is what runs, or what it was inlined from.
+
+# The start of the messages for these cases. They can be counted, to find out which ones are worth a proof.
+const BCK_WHY_UNKNOWN    = "code of Base that is not known"
+const BCK_WHY_UNRESOLVED = "unresolved call in Base"
+const BCK_WHY_OTHERS     = "method of others in Base"
+const BCK_REFUSED = IdDict{Any,Any}() # only a key: `prog.bykey[BCK_REFUSED]` has the reasons for all signatures
+# Another key, for the signatures of calls that have no edge, but were looked up in the method table. A new method for one of them
+# has to invalidate the method that was checked.
+const BCK_LOOKUPS = IdDict{Any,Any}()
+# To collect them for all programs, also those that only cost a hint: set this to a vector, which gets `signature => reason`.
+const BCK_REASONS = RefValue{Any}(nothing)
+
+"""
+    bck_not_closed(prog, tt, called, own=false) -> Union{Nothing,String}
+
+Why a call with the signature `tt` of a function of Base might get to a method of others that can reach an array, or `nothing` if it
+cannot. With `called`, the functions in the arguments were checked, as a call of each of them. With `own`, the arguments are known to be
+values of Julia's own types, although `tt` does not say so.
+"""
+function bck_not_closed(prog::BckProgram, @nospecialize(tt), called::Bool, own::Bool=false)
+    known = get!(IdDict{Any,Any}, prog.bykey, BCK_REFUSED)::IdDict{Any,Any}
+    key = Tuple{Val{(called, own)},tt}
+    haskey(known, key) && return known[key]::Union{Nothing,String}
+    r = _bck_not_closed(prog, tt, called, own)
+    known[key] = r
+    r === nothing || BCK_REASONS[] === nothing || push!(BCK_REASONS[]::Vector{Any}, Pair{Any,Any}(tt, r))
+    return r
 end
-function _bck_closed(prog::BckProgram, @nospecialize tt)
+function _bck_not_closed(prog::BckProgram, @nospecialize(tt), called::Bool, own::Bool)
     r = findall(tt, method_table(prog.interp); limit=16)
-    r === nothing && return false
-    given = Any[]
-    u = unwrap_unionall(tt)::DataType
-    for t in u.parameters
-        bck_given_functions!(given, t)
-    end
+    r === nothing && return bck_str(BCK_WHY_UNKNOWN, ": too many methods match ", tt)
+    ps = (unwrap_unionall(tt)::DataType).parameters
+    given = called ? bck_given_functions(ps) : Any[]
+    # In `g(x, y) for x in xs for y in ys` the functions are results of a function. The model iterates over the same object.
+    flattens = called && Base.any(bck_is_flatten, ps)
+    own = own || bck_own_types(ps)
+    later = Pair{Any,String}[] # methods of others that may turn out to be functions that were given
     seen = IdSet{Any}()
-    todo = Any[]
+    seen_own = IdSet{Any}()
+    todo = Tuple{Any,Bool}[]
     for match in r
-        bck_is_base(match.method.module) || return false
-        push!(todo, specialize_method(match))
+        bck_is_base(match.method) || return bck_str(BCK_WHY_OTHERS, ": ", match.spec_types, " in ", match.method.module)
+        push!(todo, (specialize_method(match), own))
     end
     while !isempty(todo)
-        x = pop!(todo)
-        x in seen && continue
-        push!(seen, x)
-        length(seen) > 1000 && return false
+        x, own = pop!(todo)
         mi = isa(x, CodeInstance) ? get_ci_mi(x) : x::MethodInstance
+        (x in seen || own && x in seen_own) && continue
+        push!(own ? seen_own : seen, x)
+        length(seen) + length(seen_own) > 1000 && return bck_str(BCK_WHY_UNKNOWN, ": ", tt, " can reach more than 1000 methods")
         m = mi.def
-        isa(m, Method) || return false
-        bck_is_given(given, mi.specTypes) && !bck_is_base(m.module) && continue
+        isa(m, Method) || return bck_str(BCK_WHY_UNKNOWN, ": ", tt)
+        own = own || bck_own_types((unwrap_unionall(mi.specTypes)::DataType).parameters)
+        others = !bck_is_base(m)
+        if others && bck_is_given(given, mi.specTypes)
+            flattens && bck_given_functions!(given, bck_result_type(prog, x))
+            continue
+        end
+        if others
+            # If it is harmless, then what it calls does not get an array either
+            bck_is_harmless_method(mi.specTypes, bck_result_type(prog, x)) ||
+                push!(later, Pair{Any,String}(mi.specTypes, bck_str(BCK_WHY_OTHERS, ": ", mi.specTypes, " in ", m.module, ", which is not known to be harmless")))
+            continue
+        end
         ci = isa(x, CodeInstance) ? x : get(code_cache(prog.interp), mi, nothing)
-        if isa(ci, CodeInstance) && isdefined(ci, :edges) && isdefined(ci, :rettype)
-            start = ci.min_world
+        if isa(ci, CodeInstance) && isdefined(ci, :edges) && (own || bck_all_resolved(ci))
+            # The range of worlds covers everything that it calls. If it starts before anything else was loaded, then there are only
+            # methods of Julia itself.
+            ci.min_world <= BCK_OWN_WORLD[] && continue
             edges = ci.edges
-            rt = ci.rettype
         else
+            !own && bck_known_setproperty!(todo, prog, mi) && continue
             frame = typeinf_frame(prog.interp, mi, false)
-            frame === nothing && return false
-            start = first(frame.valid_worlds)
-            edges = Core.svec(frame.edges...)
-            rt = widenconst(ignorelimited(frame.result.result))
+            frame === nothing && return bck_str(BCK_WHY_UNKNOWN, ": ", mi.specTypes, " cannot be inferred")
+            if !own
+                why = bck_unresolved(frame, given)
+                why === nothing || return bck_str(BCK_WHY_UNRESOLVED, ": `", m.name, "` calls ", why, ", which may be a method of others")
+            end
+            edges = materialize_inference_edges(frame.edges)
         end
-        if !bck_is_base(m.module)
-            bck_is_harmless_method(mi.specTypes, rt) || return false
-            continue # what it calls does not get an array either
-        end
-        start <= get_require_world() && continue
         i = 1
         while i <= length(edges)
             e = edges[i]
             i += 1
             if isa(e, CodeInstance) || isa(e, MethodInstance)
-                push!(todo, e)
+                push!(todo, (e, own))
             elseif isa(e, Int)
                 sig = edges[i]
                 n = Base.abs(e)
                 methods = false
                 for k = i+1:i+n
                     q = edges[k]
-                    isa(q, Method) ? (methods = true) : push!(todo, q)
+                    isa(q, Method) ? (methods = true) : push!(todo, (q, own))
                 end
                 i += n + 1
                 if methods
                     ms = findall(sig, method_table(prog.interp); limit=n)
-                    ms === nothing && return false
+                    ms === nothing && return bck_str(BCK_WHY_UNKNOWN, ": too many methods match ", sig)
                     for match in ms
-                        push!(todo, specialize_method(match))
+                        push!(todo, (specialize_method(match), own))
                     end
                 end
-            elseif isa(e, Method)
-                return false
+            elseif !isa(e, Union{Type,MethodTable,Core.Binding,PossiblyAmbiguous})
+                return bck_str(BCK_WHY_UNKNOWN, ": `", m.name, "` calls something that is not a known method")
             end
         end
     end
+    for (sig, why) in later
+        bck_is_given(given, sig) || return why
+    end
+    return nothing
+end
+
+# Do all methods that may be called directly belong to Julia itself?
+function bck_only_base(prog::BckProgram, @nospecialize tt)
+    r = findall(tt, method_table(prog.interp); limit=16)
+    r === nothing && return true
+    for match in r
+        bck_is_base(match.method) || return false
+    end
     return true
 end
-# The functions of others that are in the arguments: they are checked as calls
+function bck_result_type(prog::BckProgram, @nospecialize x)
+    ci = isa(x, CodeInstance) ? x : get(code_cache(prog.interp), x::MethodInstance, nothing)
+    isa(ci, CodeInstance) && isdefined(ci, :rettype) && return ci.rettype
+    return bck_return_type(prog, isa(x, CodeInstance) ? get_ci_mi(x) : x::MethodInstance)
+end
+function bck_is_flatten(@nospecialize(t), depth::Int=0)
+    t = unwrap_unionall(t)
+    isa(t, DataType) && depth <= 8 || return false
+    t.name === Base.Iterators.Flatten.body.name && return true
+    for p in t.parameters
+        isa(p, Type) && bck_is_flatten(p, depth + 1) && return true
+    end
+    return false
+end
+
+# Did inference resolve every call in this code, and in all that it calls? A call that was not has the effects `Effects()`, and so has a
+# builtin function that may call anything. Among them is `nonoverlayed`, which nothing else has (a foreign call for example has not), which
+# is passed on to all callers, and which cannot be overridden by `@assume_effects`. The code of a new task does not count, but that taints
+# `notaskstate`.
+function bck_all_resolved(ci::CodeInstance)
+    e = decode_effects(ci.ipo_purity_bits)
+    return e.nonoverlayed === ALWAYS_TRUE && is_notaskstate(e)
+end
+
+# The first call in this method that inference did not resolve and that may reach a method of others, or `nothing`. Calls in its callees
+# do not count.
+function bck_unresolved(frame::InferenceState, given::Vector{Any})
+    src = frame.src
+    for i = 1:length(src.code)
+        stmt = src.code[i]
+        isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+        isa(stmt, Expr) || continue
+        head = stmt.head
+        if head === :new_opaque_closure || head === :cfunction
+            return bck_str("an unknown function (`", head, "`)")
+        elseif head === :foreigncall
+            n = Base.String(bck_foreign_name(stmt))
+            for x in ("jl_apply", "jl_call", "jl_invoke", "jl_eval", "jl_toplevel_eval")
+                Base.startswith(n, x) && return bck_str("`", n, "`")
+            end
+        end
+        head === :call && was_reached(frame, i) || continue
+        info = frame.stmt_info[i]
+        types = Any[widenconst(argextype(a, src, frame.sptypes)) for a in stmt.args]
+        contains_is(types, Bottom) && continue # not executed
+        if bck_is_resolved(info)
+            isa(info, Union{ApplyCallInfo,UnionSplitApplyCallInfo}) || continue
+            # Inference sometimes forgets a call of `iterate` that it looked at. `_apply_iterate` does not call it for these types.
+            t = bck_iterated(types)
+            t === nothing && continue
+            return bck_str("`iterate` for (", t, ")")
+        end
+        f = singleton_type(argextype(stmt.args[1], src, frame.sptypes))
+        (f === (!==) || isa(f, Builtin) && bck_calls_nothing(f)) && continue
+        call = types
+        if f === Core.finalizer && length(types) == 3 || f === Core._task && length(types) >= 2
+            call = types[2:(f === Core._task ? 2 : 3)] # this is called later
+        end
+        (bck_is_given(given, Tuple{call...}) || bck_own_types(call)) && continue
+        return bck_str("`", f === nothing ? types[1] : f, "` for (", Base.join(types[2:end], ", "), ")")
+    end
+    return nothing
+end
+
+# `setproperty!(x, f, v)` only calls `convert(T, v)`, if `v` is not of the type `T` of the field. Inference may not know the field, but
+# there are only so many.
+function bck_known_setproperty!(todo::Vector{Tuple{Any,Bool}}, prog::BckProgram, mi::MethodInstance)
+    m = mi.def::Method
+    n = m.name === :setproperty! || m.name === :swapproperty! ? 4 : m.name === :replaceproperty! ? 5 : 0
+    n > 0 && isa(mi.specTypes, DataType) || return false
+    ps = (mi.specTypes::DataType).parameters
+    qs = unwrap_unionall(m.sig).parameters
+    length(ps) >= n && length(ps) == length(qs) && qs[2] === Any && qs[3] === Symbol && qs[4] === Any || return false
+    X, V = ps[2], ps[n]
+    isconcretetype(X) && (isconcretetype(V) || bck_own_type(V)) || return false
+    for i = 1:fieldcount(X)
+        T = fieldtype(X, i)
+        (V <: T || bck_base_types(T) && bck_own_type(V)) && continue
+        sig = Tuple{typeof(convert),Type{T},V}
+        ms = findall(sig, method_table(prog.interp); limit=1)
+        ms === nothing && return false
+        for match in ms
+            bck_is_base(match.method) || return false
+            push!(todo, (specialize_method(match), false))
+        end
+        sigs = get!(Vector{Any}, prog.bykey, BCK_LOOKUPS)::Vector{Any}
+        contains_is(sigs, sig) || push!(sigs, sig)
+    end
+    return true
+end
+
+# The first operand of `_apply_iterate(iterate, f, xs...)` for which this calls `iterate` and that may have a method of others
+function bck_iterated(types::Vector{Any})
+    for i = 4:length(types)
+        t = types[i]
+        t <: Union{Tuple,NamedTuple,SimpleVector,Array,GenericMemory} || bck_own_type(t) || return t
+    end
+    return nothing
+end
+
+# Is there an edge for everything that this call may reach?
+function bck_is_resolved(@nospecialize info::CallInfo)
+    if isa(info, ApplyCallInfo)
+        for a in info.arginfo
+            a === nothing || Base.all(c -> bck_is_resolved(c.info), a.each) || return false
+        end
+        return bck_is_resolved(info.call)
+    elseif isa(info, UnionSplitApplyCallInfo)
+        return Base.all(bck_is_resolved, info.infos)
+    elseif isa(info, ModifyOpInfo) || isa(info, TaskCallInfo)
+        return bck_is_resolved(info.info)
+    end
+    return isa(info, Union{MethodMatchInfo,UnionSplitInfo,InvokeCallInfo,InvokeCICallInfo,MethodResultPure,GlobalAccessInfo,VirtualMethodMatchInfo})
+end
+
+# Builtin functions that do not call any other function. Those whose effects inference knows do not, with two exceptions.
+bck_calls_nothing(@nospecialize f) = isa(f, IntrinsicFunction) ? f !== Intrinsics.atomic_pointermodify :
+    f !== Core._task && f !== Core.finalizer && contains_is(_EFFECTS_KNOWN_BUILTINS, f) || contains_is(BCK_CALLS_NOTHING, f)
+const BCK_CALLS_NOTHING = Any[Core.throw, Core.throw_methoderror, Core.swapfield!, Core.replacefield!, Core.setfieldonce!,
+    Core.memoryrefswap!, Core.memoryrefreplace!, Core.memoryrefsetonce!, Core.setglobal!, Core.swapglobal!, Core.replaceglobal!,
+    Core.setglobalonce!, Core.isdefinedglobal, Core.applicable]
+
+# Can only values of Julia's own types be found in these arguments?
+function bck_own_types(ps::Union{SimpleVector,Vector{Any}})
+    for i = 1:length(ps)
+        p = ps[i]
+        bck_own_type(isvarargtype(p) ? unwrapva(p) : p) || return false
+    end
+    return true
+end
+# Is this value one of a type of Julia itself, and also everything that it refers to? It is not if somebody else has a type that fits.
+# A task and its entries in queues have fields of the type `Any`, but locks and the scheduler do not call functions for what is in there,
+# except for the code of the task. That was checked when it was made. They compare the owner of an entry with `===`.
+bck_own_type(@nospecialize(t)) = bck_own_type(t, IdSet{Any}())
+function bck_own_type(@nospecialize(t), seen::IdSet{Any})
+    (t === Bottom || contains_is(BCK_WAITING, t) || t in seen) && return true
+    isa(t, Union) && return bck_own_type(t.a, seen) && bck_own_type(t.b, seen)
+    isa(t, DataType) && bck_is_base(t.name.module) || return false
+    isType(t) && return bck_base_types(t)
+    isconcretetype(t) && length(seen) < 100 && !(t <: Union{Module,SimpleVector}) || return false
+    push!(seen, t) # for a recursive type, what is left to look at decides
+    for p in t.parameters
+        # An object without fields is what its type says, whatever the parameters are
+        (isa(p, Type) ? bck_own_type(p, seen) || issingletontype(t) && bck_base_types(p) :
+            isa(p, Module) ? bck_is_base(p) : bck_own_type(typeof(p), seen)) || return false
+    end
+    for i = 1:fieldcount(t)
+        bck_own_type(fieldtype(t, i), seen) || return false
+    end
+    return true
+end
+
+# The functions in the arguments: they are checked as calls. This includes any object that is called.
+function bck_given_functions(ps::SimpleVector)
+    given = Any[]
+    for p in ps
+        bck_given_functions!(given, p)
+    end
+    length(ps) >= 2 || return given
+    F = ps[2]
+    if ps[1] === typeof(Core.kwcall)
+        F = isa(F, DataType) && F <: Base.NamedTuple{(:by,)} && isconcretetype(F) ? fieldtype(F, 1) : nothing
+    end
+    isa(F, DataType) && push!(given, F)
+    return given
+end
 function bck_given_functions!(given::Vector{Any}, @nospecialize(t), depth::Int=0)
     t = unwrap_unionall(t)
     (depth > 8 || !isa(t, DataType)) && return
     if t <: Function || isType(t)
         push!(given, t)
+        t.name === Base.ComposedFunction.body.body.name && append!(given, t.parameters)
+    elseif t.name === Base.Generator.body.body.name
+        push!(given, t.parameters[2])
+    elseif t.name === Base.Iterators.Filter.body.body.name || t.name === Base.Order.By.body.body.name
+        push!(given, t.parameters[1])
     end
     for p in t.parameters
         isa(p, Type) && bck_given_functions!(given, p, depth + 1)
@@ -737,22 +977,35 @@ function bck_is_given(given::Vector{Any}, @nospecialize sig)
     isa(G, DataType) && !bck_is_base(G.name.module) || return false
     return contains_is(given, F)
 end
+
+# May Base call this method of others, whatever it does? Base uses many results without a check, as a size, an index or the state of an
+# iterator. So it has to be a method of one of these functions for a type of others, with a result that is not used for that. And no array
+# can get in or out: all types are known exactly, since an abstract type like `Number` can have a subtype that holds one.
 function bck_is_harmless_method(@nospecialize(sig), @nospecialize(rt))
-    ps = (unwrap_unionall(sig)::DataType).parameters
-    for i = 1:length(ps)
+    sig = unwrap_unionall(sig)::DataType
+    ps = sig.parameters
+    isempty(ps) && return false
+    f = singleton_type(ps[1])
+    f === nothing && return false
+    others = false
+    for i = 2:length(ps)
         p = ps[i]
-        isvarargtype(p) && (p = isdefined(p, :T) ? p.T : Any)
         bck_is_harmless_type(p) || return false
+        others |= !bck_base_types(p)
     end
-    return bck_is_harmless_type(rt)
+    others || return false
+    contains_is(BCK_HARMLESS_TESTS, f) && return rt === Bool || rt === Bottom
+    f === Base.hash && return rt === UInt || rt === Bottom
+    contains_is(BCK_HARMLESS_VALUES, f) || return false
+    return rt === Bottom || isa(rt, DataType) && !bck_is_base(rt.name.module) && bck_is_harmless_type(rt)
 end
 function bck_is_harmless_type(@nospecialize t)
-    isa(t, TypeVar) && (t = t.ub)
-    isabstracttype(t) && t <: Union{Number,Base.AbstractString,AbstractChar} && return true
-    return !bck_leads_to_buffer(t)
+    isa(t, Type) && !isvarargtype(t) || return false
+    isType(t) && return isconcretetype(type_parameter(t))
+    return !(t <: Type) && !bck_leads_to_buffer(t)
 end
 
-# An entry of the table that covers these argument types. The first one wins.
+# An entry of the table that covers these argument types. The first one wins. Or the reason why it does not hold, as a string.
 function bck_table_entry(prog::BckProgram, @nospecialize(f), argtypes::Vector{Any})
     key = isa(f, Type) ? unwrap_unionall(f) : f
     isa(key, DataType) && (key = key.name)
@@ -766,10 +1019,10 @@ function bck_table_entry(prog::BckProgram, @nospecialize(f), argtypes::Vector{An
         r = findall(full, method_table(prog.interp); limit=16)
         r === nothing && return nothing
         for m in r
-            bck_is_base(m.method.module) || return nothing
+            bck_is_base(m.method) || return nothing
         end
-        bck_closed(prog, full) || return nothing
-        return e
+        why = bck_not_closed(prog, full, e.model !== nothing)
+        return why === nothing ? e : why
     end
     return nothing
 end
@@ -1431,7 +1684,7 @@ function bck_may_create(st::BckExtract, @nospecialize U)
     U.name === Tuple.name && return true
     bck_has_pointer(U) && return false
     m = (st.fn.mi::MethodInstance).def::Method
-    return !contains_is(BCK_GUARDED, U.name) && (!bck_is_base(U.name.module) || bck_is_base(m.module))
+    return !contains_is(BCK_GUARDED, U.name) && (!bck_is_base(U.name.module) || bck_is_base(m))
 end
 
 # The value behind a `PiNode`
@@ -1677,6 +1930,9 @@ function bck_generic!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{A
     prog = st.prog
     if f !== nothing
         e = bck_table_entry(prog, f, argtypes)
+        isa(e, String) && return bck_bad!(st, :unsupported, e, args)
+        # Without an edge, nothing invalidates this method when somebody else defines one: this is reported as dynamic dispatch below
+        isa(info, NoCallInfo) && (e = nothing)
         if e !== nothing
             bck_inbounds(st, idx) && bck_violation!(st.fn, :bounds, idx,
                 bck_str("`@inbounds` turns off the bounds check of `", f, "`, and nothing else shows that the index is valid"))
@@ -1721,7 +1977,7 @@ end
 
 # Calls that cannot touch anything tracked, and are not part of the program
 function bck_is_pure(st::BckExtract, idx::Int, match::MethodMatch, edge::Union{Nothing,CodeInstance})
-    bck_is_base(match.method.module) || return false
+    bck_is_base(match.method) || return false
     edge === nothing && return false
     isdefined(edge, :rettype) && bck_kind(edge.rettype) === BCK_TRACKED && return false
     e = decode_effects(edge.ipo_purity_bits)
@@ -1749,6 +2005,7 @@ function bck_match_call!(st::BckExtract, idx::Int, call::Pair, match::MethodMatc
         f = singleton_type(bck_type(st, args[1]))
         types = Any[ps...]
         e = f === nothing ? nothing : bck_table_entry(prog, f, types)
+        isa(e, String) && return bck_bad!(st, :unsupported, e, args, dst)
         e === nothing || return bck_trusted_call!(st, idx, e, args, types, dst)
     end
     bck_inbounds(st, idx) && bck_violation!(st.fn, :bounds, idx,
@@ -1993,6 +2250,7 @@ function bck_apply!(st::BckExtract, idx::Int, args::Vector{Any}, @nospecialize(i
         return bck_copy!(st, dst, vs)
     end
     e = f === nothing ? nothing : bck_table_entry(st.prog, f, types)
+    isa(e, String) && return bck_bad!(st, :unsupported, e, args)
     if e !== nothing
         bck_inbounds(st, idx) && bck_violation!(st.fn, :bounds, idx, bck_str("`@inbounds` turns off the bounds check of `", f, "`"))
         return bck_trusted_call!(st, idx, e, vals, types, dst)
@@ -2020,12 +2278,19 @@ bck_type(::BckExtract, ::BckVar) = Any
 # Those that may call methods of others
 const BCK_CLOSED_SPECIAL = Symbol[:pointer, :unsafe_load, :unsafe_store, :finalizer, :Task, :fetch, :send, :recv, :newlocked,
                                   :broadcasted, :materialize, :materialize!]
+# Those that call the functions in their arguments
+const BCK_CALLING_SPECIAL = Symbol[:finalizer, :Task, :broadcasted, :materialize, :materialize!]
 
 function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), args::Vector{Any}, argtypes::Vector{Any},
                       @nospecialize(info::CallInfo), dst::Int)
     na = length(args) - 1
     if contains_is(BCK_CLOSED_SPECIAL, what)
-        bck_closed(st.prog, Tuple{argtypes...}) || return false
+        why = bck_not_closed(st.prog, Tuple{argtypes...}, contains_is(BCK_CALLING_SPECIAL, what))
+        if why !== nothing
+            Base.startswith(why, BCK_WHY_OTHERS) && !bck_only_base(st.prog, Tuple{argtypes...}) && return false # a method for these types
+            bck_bad!(st, :unsupported, why, args)
+            return true
+        end
     end
     if what === :getproperty
         (na == 2 && bck_default_method(info)) || return false
@@ -2054,7 +2319,7 @@ function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), 
             (r === nothing || length(r) != 1) && return false
             k = bck_kind(ft)
             tmp = k === BCK_PLAIN ? 0 : bck_newvar!(st.fn, k === BCK_SHARED, idx)
-            if !(bck_is_base(r[1].method.module) && bck_base_types(argtypes[4]) && bck_base_types(ft) && bck_kind(argtypes[4]) === BCK_PLAIN)
+            if !(bck_is_base(r[1].method) && bck_base_types(argtypes[4]) && bck_base_types(ft) && bck_kind(argtypes[4]) === BCK_PLAIN)
                 bck_emit_call!(st, idx, OP_CALL, bck_callee!(st.prog, specialize_method(r[1]), :call, st.fn, idx), Any[convert, ft, args[4]], tmp)
             else
                 bck_fresh!(st, tmp)
@@ -2289,7 +2554,7 @@ function bck_default_method(@nospecialize info::CallInfo)
     n === nothing && return false
     for i = 1:n
         for match in getsplit(info, i)
-            bck_is_base(match.method.module) || return false
+            bck_is_base(match.method) || return false
             t = unwrap_unionall(match.method.sig)::DataType
             (t.parameters[2] === Any || t.parameters[2] === Tuple) || return false
         end
@@ -3395,6 +3660,7 @@ function borrowck_pass!(ir::IRCode, sv::OptimizationState)
         return BorrowckState(prog, fn, bck_reject(ir, prog, fn, v[1], v[2]), true)
     end
     BCK_HINTS[] && bck_place_hints!(prog, fn)
+    bck_add_lookups!(prog, sv)
     if !isempty(fn.hints)
         # Such a method is not inlined, so that all hints are in code that was checked
         sv.src.inlining = 0x02
@@ -3402,6 +3668,25 @@ function borrowck_pass!(ir::IRCode, sv::OptimizationState)
         ir = bck_insert_hints!(prog, fn, ir, sv)
     end
     return BorrowckState(prog, fn, bck_remove_guard!(ir), false)
+end
+
+# Add edges for the signatures in `BCK_LOOKUPS`, as if inference had resolved these calls
+function bck_add_lookups!(prog::BckProgram, sv::OptimizationState)
+    sigs = get(prog.bykey, BCK_LOOKUPS, nothing)
+    sigs === nothing && return
+    edges = sv.inlining.edges
+    for sig in sigs::Vector{Any}
+        ms = findall(sig, method_table(prog.interp); limit=-1)
+        ms === nothing && continue
+        n = length(ms)
+        push!(edges, sig, Core.methodtable)
+        push!(edges, Base.any(m -> m.fully_covers, ms) ? n : -n, sig)
+        for match in ms
+            push!(edges, specialize_method(match))
+        end
+    end
+    empty!(sigs::Vector{Any})
+    return
 end
 
 # The method was accepted, so the guard has done its work. Without it, the effects that are derived from the optimized code
@@ -3435,6 +3720,7 @@ function borrowck_finish!(st::BorrowckState, ir::IRCode, sv::OptimizationState)
         BCK_DEBUG[] && Core.println("borrowck: a hint in ", bck_fn_name(st.fn), " was removed: ", why)
         ir.stmts[hint][:stmt] = bck_is_release(ir.stmts[hint][:stmt]) ? Int32(0) : nothing
     end
+    bck_add_lookups!(st.prog, sv)
     return bck_resolve_finalizers!(st.prog, ir, sv)
 end
 
