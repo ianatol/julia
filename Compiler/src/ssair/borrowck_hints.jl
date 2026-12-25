@@ -44,6 +44,14 @@ function bck_eachbit(f, x::Vector{UInt64}, from::Int, w::Int)
     end
     return
 end
+function bck_has_relatives(R::BckReach, a::Int)
+    for i = 1:R.w
+        c = R.bits[(a-1)*R.w+i]
+        i == ((a - 1) >> 6) + 1 && (c &= ~(UInt64(1) << ((a - 1) & 63)))
+        c == 0 || return true
+    end
+    return false
+end
 # Returns whether `R` changed
 function bck_merge!(R::BckReach, S::BckReach)
     changed = false
@@ -1049,6 +1057,48 @@ function bck_known_callee(prog, @nospecialize(mi), @nospecialize(rt))
     return bck_table_fn!(prog, e::BckTrusted, types, rt, nothing, 0)
 end
 
+# Could a value of this type lead to a buffer, or be an address in one? A `String` can have its data in the block of a `Memory`.
+function bck_leads_to_buffer(@nospecialize(t), depth::Int=0)
+    depth > 6 && return true
+    isa(t, TypeVar) && return true
+    t = widenconst(t)
+    t === Bottom && return false
+    t <: Union{Symbol,Type,Module,Builtin} && return false
+    isa(t, Union) && return bck_leads_to_buffer(t.a, depth + 1) || bck_leads_to_buffer(t.b, depth + 1)
+    isa(t, DataType) && isconcretetype(t) || return true
+    t <: Ptr && return true
+    (issingletontype(t) || isprimitivetype(t)) && return false
+    ismutabletype(t) && return true
+    for i = 1:fieldcount(t)
+        bck_leads_to_buffer(fieldtype(t, i), depth + 1) && return true
+    end
+    return false
+end
+
+# A constant that nobody can change, or whose changes do not matter: the empty `Memory` is never freed
+bck_harmless(@nospecialize val) = isa(val, String) || isa(val, Memory) && Core.sizeof(val) == 0 && length(val) == 0 ||
+    isa(val, Ptr) && val === typeof(val)(0) || bck_plain_value(val)
+function bck_plain_value(@nospecialize(val), depth::Int=0)
+    t = Core.Typeof(val)
+    bck_leads_to_buffer(t) || return true
+    (isa(val, Ptr) || depth > 8 || ismutabletype(t)) && return isa(val, String)
+    for i = 1:fieldcount(t)
+        isdefined(val, i) && !bck_plain_value(getfield(val, i), depth + 1) && return false
+    end
+    return true
+end
+# An operand that is neither an SSA value nor an argument: may others reach what it leads to?
+function bck_outside(@nospecialize(x), ir::IRCode)
+    isa(x, QuoteNode) && return !bck_harmless(x.value)
+    if isa(x, GlobalRef) || isa(x, Core.BindingPartition)
+        t = argextype(x, ir)
+        isa(t, Const) && return !bck_harmless(t.val)
+        return bck_leads_to_buffer(t)
+    end
+    isa(x, Expr) && return x.head !== :static_parameter && x.head !== :boundscheck
+    return !bck_harmless(x)
+end
+
 """
     bck_validate_hints(ir, prog=nothing, cells=false) -> (hint, why)
 
@@ -1090,14 +1140,14 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
             if cells && isexpr(stmt, :call)
                 f = callee(stmt)
                 if (f === Core.sizeof || f === Core.getfield) && length(stmt.args) >= 2 && bck_is_memory(widenconst(argextype(stmt.args[2], ir))) ||
-                        (f === ifelse || f === (===) || isa(f, IntrinsicFunction) && f !== Intrinsics.pointerref && f !== Intrinsics.atomic_pointerref) &&
+                        (f === Core.ifelse || f === (===) || isa(f, IntrinsicFunction) && f !== Intrinsics.pointerref && f !== Intrinsics.atomic_pointerref) &&
                         any(isvar, stmt.args)
                     var[i] = changed = true
                     continue
                 end
             end
             follows = isa(stmt, Union{PhiNode,PiNode,PhiCNode,UpsilonNode}) ||
-                (isexpr(stmt, :call) && (f = callee(stmt); isa(f, IntrinsicFunction) || f === ifelse) &&
+                (isexpr(stmt, :call) && (f = callee(stmt); isa(f, IntrinsicFunction) || f === Core.ifelse) &&
                  !(widenconst(ir.stmts[i][:type]) === Bool) && f !== Intrinsics.pointerref && f !== Intrinsics.atomic_pointerref)
             follows || continue
             for u in userefs(stmt)
@@ -1119,6 +1169,8 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     glob = Int[]
     gid(@nospecialize x) = isa(x, SSAValue) ? num[x.id] : isa(x, Argument) ? num[n+x.n] : 0
     id(@nospecialize x) = (g = gid(x); g == 0 ? 0 : loc[g])
+    # Operands that are not variables, but lead to something that others can reach: globals and literals
+    outside(@nospecialize x) = !(isa(x, SSAValue) || isa(x, Argument)) && bck_outside(x, ir)
     typeof_(v::Int) = v > length(glob) ? Any : (i = stmts[glob[v]]; widenconst(i > n ? ir.argtypes[i-n] : ir.stmts[i][:type]))
     nb = length(ir.cfg.blocks)
     # Values that may be the same array, because one is a copy of the other: `names` leads from each to one of them
@@ -1160,7 +1212,6 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     # access to the header of an array, which is still there
     function header(@nospecialize stmt)
         isa(stmt, Union{PhiNode,PiNode,PhiCNode,UpsilonNode}) && return true
-        isexpr(stmt, :gc_preserve_end) && return true
         # The header of an `Array` is an object of its own. Taking a `MemoryRef` apart reads nothing.
         cells && return isexpr(stmt, :call) && callee(stmt) === Core.getfield && length(stmt.args) >= 3 &&
             (t = widenconst(argextype(stmt.args[2], ir)); bck_is_array(t) || bck_is_memoryref(t))
@@ -1181,33 +1232,59 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     known = IdDict{Int,Any}()
     # What a statement does to the relation
     function transfer!(R::BckReach, i::Int, @nospecialize(stmt))
-        isa(stmt, Union{PhiNode,Nothing,GotoNode,GotoIfNot,ReturnNode,EnterNode}) && return
+        isa(stmt, Union{PhiNode,Nothing,GotoNode,GotoIfNot,ReturnNode}) && return
         d = id(SSAValue(i))
         ext = R.n
+        if isa(stmt, EnterNode)
+            # `Core.current_scope` finds the scope
+            scope = isdefined(stmt, :scope) ? id(stmt.scope) : 0
+            scope == 0 || bck_join!(R, Int[ext], Int[scope])
+            return
+        end
         kept = R.n - 2
+        exc = R.n - 1
+        # In a handler, any function that is called can get what was caught from `current_exceptions`
+        incatch = bck_has_relatives(R, exc)
         args = Int[]
         for u in userefs(stmt)
-            v = id(u[])
+            x = u[]
+            v = id(x)
             v == 0 || push!(args, v)
+        end
+        if isa(stmt, Expr) # what is called does not count
+            for k = (stmt.head === :foreigncall ? 6 : stmt.head === :call || stmt.head === :invoke || stmt.head === :new ? 2 : 1):length(stmt.args)
+                k > 3 && stmt.head === :call && callee(stmt) === Core.finalizer && break # the code of the finalizer
+                outside(stmt.args[k]) && (push!(args, ext); break)
+            end
+        elseif isa(stmt, Union{PiNode,UpsilonNode}) && isdefined(stmt, :val) && outside(stmt.val)
+            push!(args, ext)
         end
         result = args
         if isexpr(stmt, :call)
             f = callee(stmt)
-            a(k::Int) = k <= length(stmt.args) && (v = id(stmt.args[k])) != 0 ? Int[v] : Int[]
+            a(k::Int) = k > length(stmt.args) ? Int[] : outside(stmt.args[k]) ? Int[ext] : (v = id(stmt.args[k])) != 0 ? Int[v] : Int[]
             if f === Core.setfield! || f === Core.swapfield! || f === memoryrefset! || f === Core.memoryrefswap!
                 bck_join!(R, a(2), a(f === Core.setfield! || f === Core.swapfield! ? 4 : 3))
-            elseif f === Intrinsics.pointerset
+            elseif f === Intrinsics.pointerset || f === Intrinsics.atomic_pointerset || f === Intrinsics.atomic_pointerswap
                 bck_join!(R, a(2), a(3))
-            elseif f === getglobal
+            elseif f === getglobal || f === Core.getglobal_partition
+                result = Int[ext]
+            elseif bck_writes_global(f)
+                bck_join!(R, Int[ext], args)
                 result = Int[ext]
             elseif f === Core.finalizer
                 length(stmt.args) >= 3 && !bck_finalizer_reaches(argextype(stmt.args[3], ir)) || bck_join!(R, Int[kept], args)
             elseif isa(f, IntrinsicFunction) ? !contains_is(BCK_BAD_INTRINSICS, f) || f === Intrinsics.pointerref :
-                    f === Core.getfield || f === memoryrefget || f === memoryrefnew || f === typeassert || f === ifelse ||
+                    f === Core.getfield || f === memoryrefget || f === memoryrefnew || f === typeassert || f === Core.ifelse ||
                     f === Core.tuple || f === compilerbarrier || f === Core.sizeof || f === memoryrefoffset || f === isdefined ||
                     f === memoryref_isassigned || f === (===) || f === isa || f === typeof || f === donotdelete || f === throw ||
                     f === nfields || f === Core.memorynew
+                # an address that comes from nowhere, or was stored where others can change it
+                t = widenconst(ir.stmts[i][:type])
+                isa(f, IntrinsicFunction) && t !== Bottom && t <: Ptr && isempty(args) && (result = Int[ext])
+                f === Intrinsics.pointerref && isaddr(t) && (result = Int[args..., ext])
             else
+                incatch && push!(args, exc)
                 bck_join!(R, args, args)
             end
         elseif isexpr(stmt, :invoke) && !bck_is_finhint(stmt) && ir.stmts[i][:type] !== Bottom
@@ -1230,13 +1307,18 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                     bck_join!(R, Int[kept], args)
                     result = Int[result..., kept]
                 end
+                if incatch
+                    any(v -> bck_can_refer(typeof_(v)), args) && bck_join!(R, Int[exc], args)
+                    result = Int[result..., exc]
+                end
             else
                 mi = stmt.args[1]
                 isa(mi, CodeInstance) && (mi = get_ci_mi(mi))
-                (isa(mi, MethodInstance) && isa(mi.def, Method) && bck_is_base(mi.def.module) && mi.def.name !== :_take! && !any(v -> bck_can_refer(typeof_(v)), args)) ||
+                incatch && push!(args, exc)
+                (isa(mi, MethodInstance) && isa(mi.def, Method) && bck_is_base(mi.def.module) && mi.def.name !== :_take! && !any(v -> v != exc && bck_can_refer(typeof_(v)), args)) ||
                     bck_join!(R, args, args)
                 isa(mi, MethodInstance) && isa(mi.def, Method) && mi.def.name === :finalizer &&
-                    any(v -> bck_finalizer_reaches(typeof_(v)), args) && bck_join!(R, Int[kept], args)
+                    any(v -> v != exc && bck_finalizer_reaches(typeof_(v)), args) && bck_join!(R, Int[kept], args)
                 if isa(mi, MethodInstance)
                     of = bck_base_result(mi, widenconst(ir.stmts[i][:type]), stmt.args[3:end], ir)
                     of === nothing || (result = Int[id(x) for x in of if id(x) != 0])
@@ -1249,11 +1331,18 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
             elseif contains_is(BCK_FOREIGN, name) || name === :jl_alloc_string
                 contains_is(BCK_FOREIGN_NEW, name) && !any(v -> bck_can_refer(typeof_(v)), args) && (result = Int[])
             else
+                incatch && push!(args, exc)
                 bck_join!(R, args, args)
+                # not known where this comes from
+                result = name === :malloc || name === :calloc ? Int[] : Int[args..., ext]
             end
         elseif isexpr(stmt, :new) || isexpr(stmt, :gc_preserve_begin) || isa(stmt, Union{PiNode,UpsilonNode,PhiCNode,SSAValue,Argument})
-        elseif isa(stmt, GlobalRef)
-            result = Int[ext]
+        elseif isa(stmt, Union{GlobalRef,Core.BindingPartition,QuoteNode})
+            result = outside(stmt) ? Int[ext] : Int[]
+        elseif isexpr(stmt, :the_exception)
+            result = Int[exc, ext]
+        elseif isexpr(stmt, :(=)) # a global
+            bck_join!(R, Int[ext], args)
         elseif isa(stmt, Expr) && !bck_is_finhint(stmt)
             bck_join!(R, args, args)
         end
@@ -1292,7 +1381,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
             q === nothing && continue
             from[q] = 0
             for k = 1:length(stmt.edges)
-                stmt.edges[k] == b && isassigned(stmt.values, k) && (from[q] = id(stmt.values[k]))
+                stmt.edges[k] == b && isassigned(stmt.values, k) && (from[q] = outside(stmt.values[k]) ? R.n : id(stmt.values[k]))
             end
         end
         push!(from, R.n - 2, R.n - 1, R.n)
@@ -1360,7 +1449,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
             if isa(stmt, UpsilonNode)
                 v = isdefined(stmt, :val) ? gid(stmt.val) : 0
                 for g in get(slots, i, NO_ARGS)
-                    bck_define!(R, loc[g], v == 0 ? NO_ARGS : Int[loc[v]])
+                    bck_define!(R, loc[g], v != 0 ? Int[loc[v]] : isdefined(stmt, :val) && outside(stmt.val) ? Int[R.n] : NO_ARGS)
                     if v != 0 && v in K
                         push!(K, g)
                         killer[g] = killer[v]
@@ -1423,6 +1512,9 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     return 0, ""
 end
 
+bck_writes_global(@nospecialize f) = f === setglobal! || f === Core.swapglobal! || f === Core.modifyglobal! || f === Core.replaceglobal! ||
+    f === Core.setglobalonce! || f === Core.setglobal_partition || f === Core.swapglobal_partition || f === Core.modifyglobal_partition ||
+    f === Core.replaceglobal_partition || f === Core.setglobalonce_partition
 # The variables that each block, or one after it, may use, but that get their value before it. Those of phi nodes are among
 # them, and those that a handler uses are live from the start of each block that can go there. `gid` gives numbers.
 function bck_live_variables(ir::IRCode, gid, catchof, slots::IdDict{Int,Vector{Int}})

@@ -1470,7 +1470,7 @@ function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{A
             return bck_bad!(st, :unsupported, "the caught exception is used; it may refer to anything")
         end
         return bck_copy!(st, dst, bck_uses!(st, Any[x]))
-    elseif f === ifelse && length(args) == 4
+    elseif f === Core.ifelse && length(args) == 4
         return bck_copy!(st, dst, bck_uses!(st, args, 3))
     elseif f === (===) || f === isa || f === typeof || f === isdefined || f === nfields || f === Core.sizeof ||
            f === donotdelete || f === throw || f === memoryrefoffset || f === fieldtype || f === apply_type || f === (<:) ||

@@ -892,6 +892,9 @@ end
     @test_throws BorrowCheckError (() -> (rejected_(3); nothing))()
 end
 
+const VALIDATOR_CONST = [1, 2]
+global VALIDATOR_KEEPS = nothing
+@noinline readscope() = Core.current_scope()
 @testset "hints" begin
     old_debug = BC.BCK_DEBUG[]
     BC.BCK_DEBUG[] = true
@@ -1190,6 +1193,17 @@ end
         end
         a = try f2(1000) catch; first(current_exceptions()).exception.a end
         @test a == 1:1000
+        # any function can get the exception from the stack, although it was not given to it
+        caught() = (first(current_exceptions()).exception::DomainError).val::Vector{Float64}
+        @noinline store_caught!(vs) = (push!(vs, caught()); nothing)
+        @noinline fail(v) = throw(DomainError(v, "x"))
+        @borrowck f5(n::Int) = (v = zeros(n) .+ 2; w = try; throw(DomainError(v, "x")); catch; caught(); end; u = fill(0.5, n); sum(w) + 0 * u[1])
+        @borrowck f6(n::Int) = (v = zeros(n) .+ 2; w = try; fail(v); catch; map(i -> caught(), 1:2)[1]; end; u = fill(0.5, n); sum(w) + 0 * u[1])
+        @borrowck f7(n::Int) = (v = zeros(n) .+ 2; ws = Vector{Float64}[]; try; fail(v); catch; store_caught!(ws); end; u = fill(0.5, n); sum(ws[1]) + 0 * u[1])
+        @borrowck f8(n::Int) = (v = zeros(n) .+ 2; w = [0.0]; try; try; fail(v); finally; w = caught(); end; catch; end; u = fill(0.5, n); sum(w) + 0 * u[1])
+        for f in (f5, f6, f7, f8), n in (100, 1000)
+            @test f(n) == 2n
+        end
         # when the handler ends, the exception is gone
         @borrowck function f4(n::Int)
             v = collect(1:n)
@@ -1472,6 +1486,24 @@ end
         @test ok(f22, (Int,), identity)[1] != 0
         f23(n) = (v = zeros(n, 2); w = repeat(v); ccall(:jl_gc_release_memory, Cint, (Any,), v.ref.mem); w[1])
         @test ok(f23, (Int,), identity)[1] != 0
+        # globals and literals: others can reach these, and what is stored in them
+        release(m) = ccall(:jl_gc_release_memory, Cint, (Any,), m)
+        table = Any[nothing]
+        keep = Ref{Any}()
+        text = Holder([1])
+        @eval g1(n) = (m = Memory{Int}(undef, n); $keep[] = m; $release(m); n)
+        @eval g2(n) = (m = Memory{Int}(undef, n); $table[1] = m; $release(m); n)
+        @eval g3(n) = (m = Memory{Int}(undef, n); setfield!($text, :v, Base.wrap(Array, m, (n,))); $release(m); n)
+        g4(n) = (m = Memory{Int}(undef, n); global VALIDATOR_KEEPS = m; ccall(:jl_gc_release_memory, Cint, (Any,), m); n)
+        g5() = ccall(:jl_gc_release_memory, Cint, (Any,), VALIDATOR_CONST.ref.mem)
+        @eval g6(b) = (m = Memory{Int}(undef, 5); c = b ? m : $(Memory{Int}(undef, 5)); $release(c); b)
+        @eval g7(n) = (m = Memory{Int}(undef, n); r = Core.ifelse(n > 3, m, $(Memory{Int}(undef, 5))); $release(m); r[1])
+        for (f, tt) in ((g1, (Int,)), (g2, (Int,)), (g3, (Int,)), (g4, (Int,)), (g5, ()), (g6, (Bool,)), (g7, (Int,)))
+            @test ok(f, tt, identity)[1] != 0
+        end
+        # a scope can be found by any function that is called in it
+        @eval g8(n) = (m = Memory{Int}(undef, n); $(Expr(:tryfinally, :(s = readscope(); ccall(:jl_gc_release_memory, Cint, (Any,), m)), nothing, :m)); s)
+        @test ok(g8, (Int,), identity)[1] != 0
     end
     BC.BCK_DEBUG[] = old_debug
 end

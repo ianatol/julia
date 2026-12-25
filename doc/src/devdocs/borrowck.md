@@ -496,7 +496,9 @@ hint is removed if a cleared value is used on some path after it. What makes thi
 * **Exceptions.** From a statement in a `try` block, the handler gets the relation and the cleared values from before and
   after it. The exception may refer to all operands of the statement, and stays on the exception stack until the handler ends,
   where `rethrow` and `current_exceptions` find it. So another special variable stands for caught exceptions, and a hint
-  for something related to it is removed.
+  for something related to it is removed. Any function that is called while there is one can get it that way, so it is treated
+  as an operand of each call.
+* **Globals and literals** can be reached by everyone, and so can the scope of a `try` block (`Core.current_scope`). They count as `EXT`.
 * **Callees** that were checked, or that are in the table, have their signatures. For others, all operands and the result are
   linked, with three exceptions that are facts about Base:
   - Functions of Base do not make two arrays of plain data share a buffer if both exist already. Only `_take!` does
