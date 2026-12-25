@@ -3163,6 +3163,32 @@ end
     @test contains(str, "%1 = \e[31m%7")
 end
 
+# https://github.com/JuliaLang/julia/pull/46950 for nodes that are not inserted in order
+let ir = only(Base.code_ircode(i -> i + 42 == 1 ? 1 : 2, (Int,)))[1]
+    newinst(name) = Core.Compiler.NewInstruction(Expr(:call, GlobalRef(Main, name)), Nothing)
+    Core.Compiler.insert_node!(ir, 4, newinst(:node_c))
+    Core.Compiler.insert_node!(ir, 1, newinst(:node_a))
+    Core.Compiler.insert_node!(ir, 2, newinst(:node_b))
+    compact = Core.Compiler.IncrementalCompact(ir)
+    state = Core.Compiler.iterate(compact)
+    while state !== nothing
+        str = sprint(show, compact)
+        @test [count(name, str) for name in ("node_a", "node_b", "node_c")] == [1, 1, 1]
+        state = Core.Compiler.iterate(compact, state[2])
+    end
+end
+
+# whether a compacted statement is used by an uncompacted one depends on its new number
+let ir = only(Base.code_ircode(x -> (x + 1) * 3, (Int,)))[1]
+    Core.Compiler.insert_node!(ir, 1, Core.Compiler.NewInstruction(Expr(:call, GlobalRef(Main, :unused_node)), Int))
+    compact = Core.Compiler.IncrementalCompact(ir)
+    state = Core.Compiler.iterate(compact)
+    state = Core.Compiler.iterate(compact, state[2])
+    str = sprint(show, compact)
+    @test occursin("%2 = intrinsic Base.add_int", str)
+    @test !occursin(r"%\d+ = +dynamic Main.unused_node", str)
+end
+
 @testset "issue #46947: IncrementalCompact double display of just-compacted nodes" begin
     # get some IR
     foo(i) = i == 1 ? 1 : 2

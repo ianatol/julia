@@ -10,7 +10,7 @@ import Base: show
 using Base: isexpr, prec_decl, show_tuple_as_call, show_unquoted, with_output_color
 using .Compiler: ALWAYS_FALSE, ALWAYS_TRUE, BasicBlock, CFG, CachedMethodTable,
     DebugInfoStream, EMPTY_SPTYPES, Effects, IRCode, IncrementalCompact, InferenceResult,
-    InferenceState, InvalidIRError, LimitedAccuracy, NativeInterpreter, StmtRange,
+    InferenceState, InvalidIRError, LimitedAccuracy, NativeInterpreter, Refined, StmtRange,
     Timings, VarState, argextype, block_for_inst, compute_basic_blocks, edge_debuginfo,
     get_ci_abi, get_ci_mi, has_prev_debuginfo, prev_debuginfo, scan_ssa_use!,
     singleton_type, source_location, sptypes_from_meth_instance, widenconst
@@ -844,8 +844,9 @@ function show_ir_stmt(io::IO, code::Union{IRCode, CodeInfo, IncrementalCompact},
     return bb_idx
 end
 
-function _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_idx)
-    new_nodes_perm = filter(i -> isassigned(new_nodes.stmt, i), 1:length(new_nodes))
+function _new_nodes_iter(stmts, new_nodes, new_nodes_info, compacted)
+    compacted = BitSet(compacted)
+    new_nodes_perm = filter(i -> isassigned(new_nodes.stmt, i) && !(i in compacted), 1:length(new_nodes))
     sort!(new_nodes_perm, by = x -> (x = new_nodes_info[x]; (x.pos, x.attach_after)))
 
     # separate iterators for the nodes that are inserted before resp. after each statement
@@ -858,8 +859,7 @@ function _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_idx)
         node_idx = new_nodes_perm[iter[]]
 
         # skip nodes
-        while node_idx < new_nodes_idx ||                           # already compacted
-              idx > new_nodes_info[node_idx].pos ||                 # not interested in
+        while idx > new_nodes_info[node_idx].pos ||                 # not interested in
               new_nodes_info[node_idx].attach_after != attach_after
             iter[] += 1
             iter[] > length(new_nodes_perm) && return nothing
@@ -881,18 +881,19 @@ function _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_idx)
     return get_new_node
 end
 
-function new_nodes_iter(ir::IRCode, new_nodes_idx=1)
+# `compacted` are the indices of new nodes that should be skipped
+function new_nodes_iter(ir::IRCode, compacted=())
     stmts = ir.stmts
     new_nodes = ir.new_nodes.stmts
     new_nodes_info = ir.new_nodes.info
-    return _new_nodes_iter(stmts, new_nodes, new_nodes_info, new_nodes_idx)
+    return _new_nodes_iter(stmts, new_nodes, new_nodes_info, compacted)
 end
 
 function new_nodes_iter(compact::IncrementalCompact)
     stmts = compact.result
     new_nodes = compact.new_new_nodes.stmts
     new_nodes_info = compact.new_new_nodes.info
-    return _new_nodes_iter(stmts, new_nodes, new_nodes_info, 1)
+    return _new_nodes_iter(stmts, new_nodes, new_nodes_info, ())
 end
 
 # print only line numbers on the left, some of the method names and nesting depth on the right
@@ -1037,6 +1038,26 @@ function show_ir(io::IO, ci::CodeInfo, config::IRShowConfig=default_config(io, c
     finish_show_ir(io, cfg, config)
 end
 
+# Whether the statement or new node `id`, in the numbering of `compact.ir`, has been compacted already
+function is_compacted(compact::IncrementalCompact, id::Int)
+    nstmts, nnew = length(compact.ir.stmts), length(compact.ir.new_nodes)
+    1 <= id <= nstmts && return id < compact.idx
+    id -= nstmts
+    1 <= id <= nnew && return id in compacted_new_nodes(compact)
+    id -= nnew
+    return 1 <= id <= length(compact.pending_nodes) && !(id in compact.pending_perm)
+end
+
+# The indices into `compact.ir.new_nodes` of the nodes that have been compacted already
+compacted_new_nodes(compact::IncrementalCompact) = @view compact.perm[1:min(compact.new_nodes_idx-1, end)]
+
+# What the compacted statement `id`, in the numbering of `compact.ir`, has been replaced by
+function renamed_value(compact::IncrementalCompact, id::Int)
+    isassigned(compact.ssa_rename, id) || return UNDEF
+    val = compact.ssa_rename[id]
+    return isa(val, Refined) ? val.val : val
+end
+
 function show_ir(io::IO, compact::IncrementalCompact, config::IRShowConfig=default_config(io, compact.ir))
     cfg = compact.ir.cfg
 
@@ -1046,10 +1067,10 @@ function show_ir(io::IO, compact::IncrementalCompact, config::IRShowConfig=defau
     # merge uses in uncompacted region into compacted uses
     used_compacted = BitSet(i for (i, x) in pairs(compact.used_ssas) if x != 0)
     used_uncompacted = stmts_used(io, compact.ir)
-    for (i, ssa) = enumerate(compact.ssa_rename)
-        if isa(ssa, SSAValue) && ssa.id in used_uncompacted
-            push!(used_compacted, i)
-        end
+    for id in used_uncompacted
+        is_compacted(compact, id) || continue
+        ssa = renamed_value(compact, id)
+        isa(ssa, SSAValue) && push!(used_compacted, ssa.id)
     end
 
     # while compacting, the end of the active result bb will not have been determined
@@ -1108,7 +1129,7 @@ function show_ir(io::IO, compact::IncrementalCompact, config::IRShowConfig=defau
     end
     uncompacted_cfg = CFG(inputs_bbs, Int[first(inputs_bbs[i].stmts) for i in 2:length(inputs_bbs)])
 
-    pop_new_node! = new_nodes_iter(compact.ir, compact.new_nodes_idx)
+    pop_new_node! = new_nodes_iter(compact.ir, compacted_new_nodes(compact))
     maxssaid = length(compact.ir.stmts) + length(compact.ir.new_nodes)
     let io = IOContext(io, :maxssaid=>maxssaid)
         # first show any new nodes to be attached after the last compacted statement
