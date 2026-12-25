@@ -12,6 +12,10 @@ the rules in their exact form and the file format are in `Compiler/src/ssair/bor
 disagree, the most restrictive one applies until the text is corrected. Examples with the expected verdicts are in
 `test/borrowck`.
 
+!!! warning
+    The implementation does not keep this promise yet. There are programs that are reported as `proven`, or accepted
+    by the compiler, and still read an array that was released, or race. See [Known gaps](@ref borrowck-known-gaps).
+
 ## Memory safe
 
 An execution is memory safe if it never does any of the following:
@@ -171,7 +175,8 @@ no such method is involved. If not, then the functions that it calls are searche
 accepted only if neither its arguments nor its result can lead to an array. The functions that were passed as arguments
 are left out, since they are checked as calls. A later definition of such a method invalidates the code that relied on the
 entry, like all code that calls the function. Two things are taken for granted: that nobody replaces methods of Base
-itself, and that a call in Base which inference cannot resolve does not lead to such a method.
+itself, and that a call in Base which inference cannot resolve does not lead to such a method. The second
+assumption is known to be false, see [Known gaps](@ref borrowck-known-gaps).
 
 The table needs at least: for `Array` of any element type `length`, `size`, `isempty`, `eachindex`, `iterate`,
 `getindex`, `setindex!` (value `into` the array), `push!` (likewise), `pop!` and `view` and `reshape` (result in the
@@ -575,6 +580,31 @@ The guarantee assumes, and does not prove, that
 * the operating system and the hardware behave.
 
 Each report repeats this, with the trusted functions it used.
+
+## [Known gaps](@id borrowck-known-gaps)
+
+Each of these was confirmed with a program that is accepted, most of them with the verdict `proven`. The theorem is about
+certificates, so it does not cover them: here the certificate, or something it takes for granted, is wrong.
+
+An array is released, or an object finalized, while it can still be reached:
+
+* **Calls in Base that inference does not resolve.** With an abstract element type (`map` over a `Vector{Shape}`), or with three
+  or more overloads of one function, inference records no edge, so `bck_closed` does not see that a method of others can be called.
+* **Methods that look like those of Julia**: in a system image made by a user, and those defined with `@eval Base`.
+* **Caught exceptions that are saved elsewhere**: by a finalizer that runs during the handler, by a function that then throws, or
+  by a trusted function that calls `current_exceptions()`. The handler can also be in a checked callee that only borrows the array.
+* **`if x` where `x` is not a `Bool`**: the `TypeError` refers to `x`, which the validator does not see.
+* **A `catch` block that starts with a loop**: its upsilon nodes are evaluated one after the other, but one may read a `PhiCNode` that
+  another has just overwritten. Both analyses make this mistake.
+
+The verdict is wrong, but the program does the same without annotations:
+
+* **Values that break what Base relies on**: ranges read from `undef` memory, fields of an `IOBuffer` that are set directly, ranges whose
+  length overflows in `collect`, and methods such as `axes` or `length` that return a wrong size for an iterator of Base.
+* **`l.lock` of a `Locked`** can be unlocked in checked code.
+* **`any` and `all`** go on after `missing`, but their model does not, so a value can be moved twice.
+* **`takestring!`** can return a `String` that shares its bytes with a vector.
+* **Abstract number and string types** count as unable to hold an array, but a subtype can.
 
 ## Limits and extensions
 
