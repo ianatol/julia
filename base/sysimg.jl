@@ -148,7 +148,7 @@ let m = Module(:BorrowckWorkload), file = joinpath(@__DIR__, "borrowck_precompil
     Base.Compiler.precompile_borrowck!(Base.invokelatest(getglobal, m, :WORKLOAD))
     # Its methods are of no use to anyone. Look for them in the method table, since some belong to functions without a name.
     workload = Method[]
-    Base.visit(method -> (Base.moduleroot(method.module) === m && push!(workload, method); nothing), Core.methodtable)
+    Base.visit(method -> (method.module === m && push!(workload, method); nothing), Core.methodtable)
     isempty(workload) && error("the methods of the borrow checker's workload were not found")
     foreach(Base.delete_method, workload)
 end
