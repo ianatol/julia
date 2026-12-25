@@ -30,7 +30,8 @@ An execution is memory safe if it never does any of the following:
 5. **Type confusion**: an access to memory as a type it does not hold.
 
 Leaks, deadlocks, exceptions, stack overflow, running out of memory, and reading unspecified *plain bits* from `undef`
-memory are not memory-safety errors.
+memory are not memory-safety errors. But for some types these bits need not be a proper value, and then functions of Base
+that rely on it can make one of the errors above. See [Values that Base relies on](@ref borrowck-values).
 
 Because of the collector, an ordinary reference never dangles, whatever a program does within one task. The rules
 below are about what remains: raw pointers, objects shared between tasks, finalizers, and hints.
@@ -135,6 +136,26 @@ is held. It throws if the task already holds the lock. (`Base.Lockable` is reent
 object twice. It is not supported.) `checked_pointer(a, n)` is `pointer(a)`, but throws if `a` has fewer than `n`
 elements, so that `n` elements are known to be valid if `n` is a literal.
 
+## [Values that Base relies on](@id borrowck-values)
+
+Trusted functions, and Base itself, take for granted that a value has what its constructor makes sure of: that the last
+element of a `StepRange` is one of its elements, that the fields of an `IOBuffer` belong together. The types do not say so. So
+the checker accepts only what is known to keep this. Everything else is `unsupported`: it prevents the proof, and the method
+gets no hints, but it can be called. The messages start with a fixed phrase, so that refusals can be counted:
+
+| phrase | refused | accepted |
+|:--|:--|:--|
+| `values that are not initialized` | `Vector{T}(undef, n)`, `Memory{T}(undef, n)`, `similar`, `resize!`, `Ref{T}()`, and `new` that leaves out a field, if `T` holds plain bits that need not be a proper value: `Bool`, ranges, and all types of Base that are not listed, also inside of other types | numbers, `Char`, primitive types and structs from outside of Base, `Tuple`, `NamedTuple`, `Complex`, `Pair`, `CartesianIndex`, `Some` of these. All references, as they are null at first, and reading that throws. The constant length 0 |
+| `bits as a value` | `reinterpret` to such a type, and constants of a range type that its constructor would not make | `reinterpret` between numbers, and to `Char` |
+| `an internal function of Base` | a pure function that returns such a type and is not public, as `Base.unchecked_oneto` | public functions, which check what they are given |
+| `a field of an object of Base` | use of a field of a type of Base whose objects can change, by code outside of Base. Also in Base: fields of `Locked`, and changes of `Array`, `IOBuffer`, `Dict`, `ReentrantLock`, `Channel` and others | `Ref(x).x`, the value of an `Atomic`, captured variables. Fields of immutable objects |
+| `the length of a range` | `collect(a:b)` if it could be the range of all integers: its length is computed as 0 | an end that is a constant, a length, an even multiple, or a quotient, and `[i for i in a:b]`, which throws then |
+| `a buffer from outside of the program` | `take!` and `takestring!`, if an argument of the entry point or a global can hold an `IOBuffer`. If that was made from an array, somebody else has this array | a buffer that the program makes with `IOBuffer()`. All other constructors are refused, as they store an array in a field |
+| `a task that may have been started` | `schedule(t)`, or a change of `t.sticky`, unless the method itself created `t` and this is the first time. Base does not check it | `Threads.@spawn`, and `t = Task(f); schedule(t)` |
+
+The array that `take!` returns never gets a hint, as a method may be called with any `IOBuffer` if the whole program was not
+checked. Arguments of the entry point, and results of code that is not checked, are taken to be proper values.
+
 ## Fully annotated program
 
 A program is an entry point (a function and concrete argument types) and everything reachable from it. It is fully
@@ -164,7 +185,8 @@ those need the operations `recv`, `send`, `spawn`, `join` and `store`.
 An entry of the table applies to argument types that it lists, and only if the function calls no code outside of Base
 for them. `sort!(::Vector{Float64})` can be an entry, and `sort!` for elements with a user-defined `isless` cannot. An
 entry for a function that takes functions names a **model**: a checked method that does the same with plain loops, and
-is put into the certificate in its place, so that the calls are checked. `map`, `foreach`, `sum(f, v)`, `filter`,
+is put into the certificate in its place, so that the calls are checked. The model must call the function whenever the real
+one does, and more often if in doubt: `any` and `all` go on after `missing`, while `count` throws. `map`, `foreach`, `sum(f, v)`, `filter`,
 comprehensions and `with_lock` need one.
 
 Somebody can define a method of a function that Base calls internally, like `fill!` or `similar` for a type of element, or
@@ -181,7 +203,8 @@ assumption is known to be false, see [Known gaps](@ref borrowck-known-gaps).
 The table needs at least: for `Array` of any element type `length`, `size`, `isempty`, `eachindex`, `iterate`,
 `getindex`, `setindex!` (value `into` the array), `push!` (likewise), `pop!` and `view` and `reshape` (result in the
 region of the array), `append!`, `copyto!` (arguments in one region if elements are tracked), `resize!`, `empty!`,
-`copy`, `similar`, `fill`, `zeros`, `Vector{T}(undef, n)`, literals, `collect` of ranges; `sum`, `maximum`, `sort!`
+`copy`, `fill`, `zeros`, literals, `similar` and `Vector{T}(undef, n)` if any bits are a proper element, `collect` of ranges that
+are known not to be too long; `sum`, `maximum`, `sort!`
 for plain numbers; `Dict` with plain or `String` keys; string functions; `print` for numbers and strings; `Channel`,
 `Atomic`, and the task functions.
 
@@ -201,7 +224,7 @@ has not removed is still present. So the verdict does not depend on the optimize
 | call with one matching method | `call`, or nothing if pure |
 | call with several matching methods that cover all cases | a branch with one `call` in each |
 | constant global or literal, if shared | `global D NAME`, with the same name everywhere |
-| `Task(f)` | `spawn`, as if it could start at once. `schedule` and settings of the task are `write` |
+| `Task(f)` | `spawn`, as if it could start at once. `schedule` and settings of the task are `write`, and only accepted for a task that was not started |
 | `fetch(t)`, `wait(t)` | `join`, for `wait` with an unused result |
 | `put!(c, x)`, `Locked(x)` | `send` |
 | `take!(c)`, iteration over a `Channel` | `recv` |
@@ -224,8 +247,8 @@ would link them for the whole method. Where it is used as a whole (stored, sent,
 parts makes one value, and links them.
 
 The state for `iterate` of `Dict`, `Set` and `eachsplit` is not checked by these methods. It must come from `iterate` of the
-same object. This rule, the one for containers under iteration, that for objects with pointers, and the one for views of
-vectors that shrink (`bounds`) are applied by the exporter, which writes `unsupported` for a violation. The theorem about the
+same object. This rule, the one for containers under iteration, that for objects with pointers, those for [values that Base
+relies on](@ref borrowck-values), and the one for views of vectors that shrink (`bounds`) are applied by the exporter, which writes `unsupported` for a violation. The theorem about the
 checker does not cover them.
 
 **Not proven**, because there is no operation: dynamic dispatch, `invokelatest`, `eval`, generated functions,
@@ -599,11 +622,7 @@ An array is released, or an object finalized, while it can still be reached:
 
 The verdict is wrong, but the program does the same without annotations:
 
-* **Values that break what Base relies on**: ranges read from `undef` memory, fields of an `IOBuffer` that are set directly, ranges whose
-  length overflows in `collect`, and methods such as `axes` or `length` that return a wrong size for an iterator of Base.
-* **`l.lock` of a `Locked`** can be unlocked in checked code.
-* **`any` and `all`** go on after `missing`, but their model does not, so a value can be moved twice.
-* **`takestring!`** can return a `String` that shares its bytes with a vector.
+* **Methods such as `axes` or `length`** that return a wrong size for an iterator of Base.
 * **Abstract number and string types** count as unable to hold an array, but a subtype can.
 
 ## Limits and extensions

@@ -1945,3 +1945,232 @@ end
     end
     @test Int[f1(1000, b, c)[1] for b in (true, false), c in (true, false)] == [2 1; 2 3]
 end
+
+# Is this not proven, for this reason? `reason` is how the message starts. Methods with a violation have no hints either.
+function refused(reason::String, @nospecialize(f), @nospecialize(tt=()))
+    r = check_program(f, tt; verifier="")
+    ok = r.status === :rejected && isempty(r.hints) &&
+        any(v -> v.rule === :unsupported && (startswith(v.msg, reason) || occursin(": " * reason, v.msg)), r.violations)
+    ok || show(stderr, MIME("text/plain"), r)
+    return ok
+end
+
+struct Spans; n::Int; r::UnitRange{Int}; Spans(n) = new(n); end
+struct Pixel; x::Float64; c::NTuple{3,UInt8}; d::Char; end
+primitive type Handle64 64 end
+mutable struct Partial; n::Int; v::Vector{Int}; Partial() = new(); end
+
+@testset "values that are not initialized" begin
+    U, S = UnitRange{Int}, StepRange{Int,Int}
+    why = "values that are not initialized"
+    @borrowck f1(n::Int) = length(collect(Vector{S}(undef, n)[1]))
+    @borrowck f2(n::Int) = (w = zeros(Int, 4); fill!(view(w, Vector{U}(undef, n)[1]), 7); 0)
+    @borrowck f3(n::Int) = (v = S[]; resize!(v, n); length(v[1]))
+    @borrowck f4(n::Int) = length(similar([1:2:3], n)[1])
+    @borrowck f5(n::Int) = length(similar([1], U, n)[1])
+    @borrowck f6() = length(Ref{U}()[])
+    @borrowck f7(n::Int) = length(Spans(n).r)
+    @borrowck f8(n::Int) = length(Vector{Tuple{Int,U}}(undef, n)[1][2])
+    @borrowck f9(n::Int) = length(Memory{U}(undef, n)[1])
+    @borrowck f10(n::Int) = length(Vector{Spans}(undef, n)[1].r)
+    @borrowck f11(n::Int) = length(Vector{Base.OneTo{Int}}(undef, n)[1])
+    @borrowck f12(n::Int) = (v = Vector{Union{Int,U}}(undef, n); length(v[1]))
+    @borrowck f13(n::Int) = count(Vector{Bool}(undef, n))
+    @borrowck f14(n::Int) = length(Vector{@NamedTuple{a::Int, r::U}}(undef, n)[1].r)
+    @borrowck f15(n::Int) = length(Matrix{S}(undef, n, n)[1])
+    @borrowck f16(n::Int) = (v = U[1:2]; w = similar(v); length(w[1]))
+    for f in (f1, f2, f3, f4, f5, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16)
+        @test refused(why, f, (Int,))
+    end
+    @test refused(why, f6)
+    # any bits are fine, or the references are null
+    @borrowck g1(n::Int) = (v = Vector{Float64}(undef, n); w = similar(v, Char); resize!(v, 2n); length(v) + length(w))
+    @borrowck g2(n::Int) = (v = Vector{Pixel}(undef, n); v[1] = Pixel(1.0, (0x01, 0x02, 0x03), 'a'); length(v))
+    @borrowck g3(n::Int) = (v = Vector{Tuple{Int,Complex{Float64}}}(undef, n); v[1] = (1, 2.0im); length(v))
+    @borrowck g4(n::Int) = (v = Vector{Vector{U}}(undef, n); v[1] = [1:2]; length(v))
+    @borrowck g5(n::Int) = (v = Vector{String}(undef, n); v[1] = "a"; length(v))
+    @borrowck g6(n::Int) = (v = Vector{Union{Nothing,Int}}(undef, n); v[1] = 1; length(v))
+    @borrowck g7(n::Int) = (r = Ref{Int}(); r[] = n; r[])
+    @borrowck g8(n::Int) = (p = Partial(); p.n = n; p.n)
+    @borrowck g9(n::Int) = (v = Vector{Handle64}(undef, n); length(v))
+    @borrowck g10(n::Int) = (v = Vector{U}(undef, 0); push!(v, 1:n); length(v[1]))
+    @borrowck g11(n::Int) = (v = U[]; for i in 1:n; push!(v, 1:i); end; w = copy(v); pop!(w); length(w))
+    for f in (g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11)
+        @test accepted(f, (Int,))
+    end
+    # characters with any bits, in functions of the table
+    for bits in (0x00000000, 0xffffffff, 0x41004100, 0x00410000, 0xf8808080, 0x80808080, 0xc2000001), s in ("", "aé\xff")
+        c = reinterpret(Char, bits)
+        @test sizeof(string(s, c, s)) == 2sizeof(s) + ncodeunits(c) == sizeof(s * c * s)
+        @test (isletter(c), isspace(c), findfirst(c, s), split(s, c), s * c, sort([c, 'a'])) isa Tuple
+    end
+end
+
+@testset "bits as a value" begin
+    @borrowck f1() = length(collect(reinterpret(StepRange{Int,Int}, (1, 2, 4))))
+    @borrowck f2() = (w = zeros(Int, 4); fill!(view(w, reinterpret(UnitRange{Int}, (2, typemin(Int)))), 7); 0)
+    @test refused("bits as a value", f1) && refused("bits as a value", f2)
+    @borrowck f3(n::Int) = (w = zeros(Int, 4); length(view(w, Base.unchecked_oneto(n))))
+    @borrowck f4() = sum(collect(Base.unchecked_oneto(-5))) # a constant
+    @test refused("an internal function of Base", f3, (Int,)) && refused("bits as a value", f4)
+    @borrowck g1(x::Float64) = reinterpret(Int, x) + Int(reinterpret(Char, 0x61000000)) + reinterpret(Int32, 0x00000001)
+    @test accepted(g1, (Float64,))
+end
+
+@testset "fields of objects of Base" begin
+    why = "a field of an object of Base"
+    # what is taken from an `IOBuffer` relies on all of its fields
+    @borrowck f1(n::Int) = (io = IOBuffer(); print(io, "abc"); io.size = n; length(takestring!(io)))
+    @borrowck f2(n::Int) = (io = IOBuffer(); print(io, "abc"); io.ptr = n; print(io, "x"); 0)
+    @borrowck f3() = (io = IOBuffer(); print(io, "abc"); a = takestring!(io); io.reinit = false; print(io, "xyz"); a)
+    @borrowck f4() = (io = IOBuffer(); print(io, "abc"); d = io.data; a = takestring!(io); d[1] = 0x7a; a)
+    @borrowck f5() = (io = IOBuffer(); print(io, "abc"); d = getfield(io, 1); length(d))
+    @borrowck f6(n::Int) = (io = IOBuffer(); setfield!(io, :size, n); length(takestring!(io)))
+    @borrowck f7(n::Int) = (v = [1, 2]; setfield!(v, :size, (n,)); v[n])
+    @borrowck f8() = (v = [1, 2]; length(v.ref.mem))
+    @test refused(why, f1, (Int,)) && refused(why, f2, (Int,)) && refused(why, f3) && refused(why, f4) && refused(why, f5)
+    @test refused(why, f6, (Int,)) && refused(why, f7, (Int,)) && refused(why, f8)
+    # the lock of a `Locked`
+    @borrowck h1(l::Locked{Vector{Int}}) = with_lock(v -> (unlock(l.lock); push!(v, 1); lock(l.lock); length(v)), l)
+    @borrowck h2(l::Locked{Vector{Int}}) = with_lock(v -> (unlock(getfield(l, 1)); lock(getfield(l, 1)); length(v)), l)
+    @borrowck h3(l::Locked{Vector{Int}}) = (setfield!(l.lock, :havelock, 0x00, :sequentially_consistent); 0)
+    @borrowck h4(l::Locked{Vector{Int}}) = length(l.value)
+    @test all(f -> refused(why, f, (Locked{Vector{Int}},)), (h1, h2, h3, h4))
+    @borrowck h5(l::ReentrantLock) = (@atomic l.havelock = 0x00; 0)
+    @borrowck h6(l::ReentrantLock) = (setfield!(l, :havelock, 0x00, :sequentially_consistent); 0)
+    @test check_program(h5, (ReentrantLock,); verifier="").status === :rejected && refused(why, h6, (ReentrantLock,))
+    @borrowck h7(c::Channel{Vector{Int}}) = (unlock(c.cond_take.lock); 0)
+    @borrowck h8(c::Channel{Vector{Int}}) = (c.sz_max = 1; 0)
+    @test refused(why, h7, (Channel{Vector{Int}},)) && refused(why, h8, (Channel{Vector{Int}},))
+    # also if Base does it
+    @borrowck h9(l::Locked{Vector{Int}}) = (unlock(Base.Fix2(getfield, :lock)(l)); 0)
+    @test refused(why, h9, (Locked{Vector{Int}},))
+    # other ways to change a field are not supported for any object
+    @borrowck k1(io::IOBuffer) = (swapfield!(io, :size, 5); 0)
+    @borrowck k2(io::IOBuffer) = (modifyfield!(io, :size, +, 5); 0)
+    @test :unsupported in rules(k1, (IOBuffer,)) && :unsupported in rules(k2, (IOBuffer,))
+    # these are listed
+    @borrowck g1(n::Int) = (r = Ref(n); r.x += 1; r[] + r.x)
+    @borrowck g2(n::Int) = (s::Int = 0; foreach(i -> (s += i; nothing), 1:n); s)
+    @borrowck g3(n::Int) = (r = 1:n; z = Complex(1.0, 2.0); p = 1 => 2.0; r.stop + p.first + (z.re > 0))
+    @test accepted(g1, (Int,)) && accepted(g2, (Int,)) && accepted(g3, (Int,))
+end
+
+struct LikeMissing end
+Base.ismissing(::LikeMissing) = true
+
+@testset "any and all go on after missing" begin
+    @borrowck function f1(n::Int)
+        c = Channel{Vector{Int}}(10); v = [1]
+        any(x -> (put!(c, v); missing), [1, 2])
+        a = take!(c); b = take!(c); a[1] = 7
+        return b[1]
+    end
+    @test f1 isa Function && rules(f1, (Int,)) == [:use_after_move]
+    @borrowck function f2(n::Int)
+        c = Channel{Vector{Int}}(10); v = [1]
+        all((put!(c, v); missing) for x in 1:2)
+        return 0
+    end
+    @borrowck function f3(n::Int)
+        c = Channel{Vector{Int}}(10); v = [1]
+        any(x -> (put!(c, v); LikeMissing()), [1, 2])
+        return 0
+    end
+    @borrowck function f4(n::Int)
+        c = Channel{Vector{Int}}(10); v = [1]
+        all(x -> (put!(c, v); x == 5 ? true : missing), [1, 2])
+        return 0
+    end
+    @test all(f -> rules(f, (Int,)) == [:use_after_move], (f2, f3, f4))
+    # the container must not change
+    @borrowck f5(n::Int) = (v = [1]; any(x -> (push!(v, x); false), v); length(v))
+    @test rules(f5, (Int,)) == [:aliased_arguments]
+    @borrowck g1(v::Vector{Union{Missing,Int}}) = (any(x -> x > 1, v) === true, all(x > 1 for x in v) === true)
+    @test accepted(g1, (Vector{Union{Missing,Int}},)) && g1([missing, 2]) == (true, false)
+end
+
+@testset "the length of a range" begin
+    why = "the length of a range"
+    @borrowck f1(a::Int, b::Int) = length(collect(a:b))
+    @borrowck f2(a::Int, b::Int) = length(collect(b:-1:a))
+    @borrowck f3(a::Int, b::Int) = length(collect(a:1:b))
+    @borrowck f4(a::Int, b::Int) = length(collect(1:a:b))
+    @borrowck f5(a::Int, b::Int) = (r = a:b; length(collect(r)))
+    @borrowck f6(a::Int, b::Int) = length(collect(typemin(Int):b))
+    @borrowck f7(a::Int, b::Int) = length(collect(3a:3b))
+    @test all(f -> refused(why, f, (Int, Int)), (f1, f2, f3, f5, f6, f7))
+    @borrowck f8(r::UnitRange{Int}) = sum(collect(r))
+    @test refused(why, f8, (UnitRange{Int},))
+    # one end is known not to be the last integer
+    @borrowck g1(a::Int, b::Int) = length(collect(1:b)) + length(collect(a:10)) + length(collect(b:-1:1)) + length(collect(a:2:b))
+    @borrowck g2(a::Int, b::Int) = length(collect(a+1:2b)) + length(collect(a:b÷3)) + length(collect(1:a:b))
+    @borrowck g3(a::Int, b::Int) = (v = zeros(3); length(collect(length(v):b)) + length(collect(eachindex(v))))
+    @test all(f -> accepted(f, (Int, Int)), (g1, g2, g3))
+    @test g1(1, 4) == 4 + 10 + 4 + 2 && g2(1, 2) == 3 + 0 + 2 && g3(1, 4) == 5
+    # these count for themselves
+    @borrowck g4(a::Int, b::Int) = length([x for x in a:b])
+    @borrowck g5(a::Int, b::Int) = length(map(identity, a:b))
+    @test accepted(g4, (Int, Int)) && accepted(g5, (Int, Int)) && accepted(f4, (Int, Int))
+    @test g4(1, 3) == g5(1, 3) == 3
+    @test_throws Union{BoundsError,ArgumentError} g4(typemin(Int), typemax(Int))
+    @test_throws Union{BoundsError,ArgumentError} g5(typemin(Int), typemax(Int))
+end
+
+const LOCKED_BUFFER = Locked(IOBuffer(UInt8[0x61]; read=true, write=true))
+
+@testset "what is taken from a buffer" begin
+    # nothing can share the array with a buffer that comes from `IOBuffer()`
+    @borrowck function g1(n::Int)
+        io = IOBuffer(); k = 0
+        for i in 1:n; print(io, i, ' '); k += length(String(take!(io))); end
+        return k
+    end
+    @borrowck g2() = (io = IOBuffer(); print(io, "ab"); a = take!(io); print(io, "cde"); b = take!(io); a[1] = 0x00; (length(a), length(b)))
+    @borrowck g3(n::Int) = (io = IOBuffer(); k = 0; for i in 1:n; print(io, i); k += length(takestring!(io)); end; k)
+    @borrowck g4() = (io = IOBuffer(); print(io, "ab"); take!(io))
+    @borrowck g5(n::Int) = (v = g4(); push!(v, 0x01); s = String(v); v2 = g4(); length(s) + length(v2))
+    @borrowck g6() = (io = IOBuffer(); print(io, "ab"); s = takestring!(io); print(io, "xy"); t = takestring!(io); s * t)
+    @own io=:mut print_all(io::IOBuffer, v::Vector{Int}) = (for x in v; print(io, x, ','); end; nothing)
+    @borrowck g7(n::Int) = (io = IOBuffer(); print_all(io, fill(1, n)); a = take!(io); print_all(io, [2]); length(a) + length(take!(io)))
+    @test all(f -> accepted(f, (Int,)), (g1, g3, g5, g7)) && all(accepted, (g2, g4, g6))
+    @test g1(3) == 6 && g2() == (2, 3) && g3(11) == 13 && g4() == b"ab" && g5(1) == 5 && g6() == "abxy" && g7(3) == 8
+    # one that is made from an array
+    @borrowck f1(v::Vector{UInt8}) = takestring!(IOBuffer(v; read=true, write=true))
+    @borrowck f2(v::Vector{UInt8}) = take!(IOBuffer(v))
+    @borrowck f3(v::Vector{UInt8}) = (m = Memory{UInt8}(undef, 3); io = Base.GenericIOBuffer(m, true, true, true, true, 9, false); s = takestring!(io); m[1] = v[1]; s)
+    @borrowck f4(v::Vector{UInt8}) = (io = IOBuffer(v; append=true); print(io, "x"); length(v))
+    @borrowck f5(v::Vector{UInt8}) = (io = PipeBuffer(v); length(take!(io)))
+    @borrowck f6(v::Vector{UInt8}) = (io = Base.GenericIOBuffer{Memory{UInt8}}(v.ref.mem, true, true, true, true, 5, false); 0)
+    for f in (f1, f2, f3, f4, f5, f6)
+        @test check_program(f, (Vector{UInt8},); verifier="").status === :rejected
+        @test isempty(check_program(f, (Vector{UInt8},); verifier="").hints)
+    end
+    # or that may be
+    why = "a buffer from outside of the program"
+    @own io=:mut f7(io::IOBuffer) = length(take!(io))
+    @own io=:mut f8(io::IOBuffer) = takestring!(io)
+    @own xs=:mut f9(xs::Vector{IOBuffer}) = take!(xs[1])
+    @test refused(why, f7, (IOBuffer,)) && refused(why, f8, (IOBuffer,)) && refused(why, f9, (Vector{IOBuffer},))
+    @borrowck f12() = with_lock(io -> length(take!(io)), LOCKED_BUFFER)
+    @test refused(why, f12)
+    # without a check of the whole program, the caller still has its array
+    @own io=:mut f10(io::IOBuffer) = (b = take!(io); s = 0; for x in b; s += x; end; s)
+    f11(n) = (v = fill(0x02, n); f10(IOBuffer(v; read=true, write=true)) + sum(fill(0x01, n)) * 0 + sum(v))
+    @test isempty(hints(f10, (IOBuffer,))) && f11(1000) == 4000 && f11(50000) == 200000
+end
+
+@testset "a task is started once" begin
+    why = "a task that may have been started"
+    @borrowck f1() = (t = Threads.@spawn 1; schedule(t); fetch(t)::Int)
+    @borrowck f2() = (t = Task(() -> 1); schedule(t); schedule(t); fetch(t)::Int)
+    @own t=:mut f3(t::Task) = (schedule(t); nothing)
+    @borrowck f4(n::Int) = (t = Task(() -> 1); for i in 1:n; schedule(t); end; 0)
+    @borrowck f5() = (t = Task(() -> 1); schedule(t); t.sticky = false; fetch(t)::Int)
+    @test refused(why, f1) && refused(why, f2) && refused(why, f3, (Task,)) && refused(why, f4, (Int,)) && refused(why, f5)
+    @borrowck g1() = (t = Task(() -> 1); t.sticky = false; schedule(t); fetch(t)::Int)
+    @borrowck g2(n::Int) = (s = 0; for i in 1:n; t = Threads.@spawn i; s += fetch(t)::Int; end; s)
+    @borrowck g3() = (t = Threads.@spawn 1; u = Threads.@spawn :interactive 2; fetch(t)::Int + fetch(u)::Int)
+    @test accepted(g1) && accepted(g2, (Int,)) && accepted(g3)
+    @test g1() == 1 && g2(3) == 6 && g3() == 3
+end
