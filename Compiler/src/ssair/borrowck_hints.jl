@@ -455,9 +455,7 @@ function bck_may_hold(@nospecialize(t), held::Vector{Any}, seen::Vector{Any}=Any
     isa(t, Union) && return bck_may_hold(t.a, held, seen, depth) || bck_may_hold(t.b, held, seen, depth)
     (t <: Type || t <: Builtin || t <: Union{Symbol,Module}) && return false
     # A `String` can have its data in the block of a `Memory{UInt8}`
-    t <: AbstractString && !isconcretetype(t) && (t = String)
     t === String && return contains_is(held, Memory{UInt8})
-    isabstracttype(t) && t <: Union{Number,AbstractChar} && return false # like `bck_is_harmless_type`
     (isa(t, DataType) && isconcretetype(t) && depth < 12) || return true
     contains_is(held, t) && return true
     (isbitstype(t) || contains_is(seen, t)) && return false
@@ -1814,8 +1812,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
             mi = stmt.args[1]
             isa(mi, CodeInstance) && (mi = get_ci_mi(mi))
             closed = isa(mi, MethodInstance) && isa(mi.def, Method) && bck_is_base(mi.def) &&
-                (prog === nothing || bck_not_closed(prog::BckProgram, mi.specTypes, true,
-                    bck_own_types(Any[widenconst(argextype(x, ir)) for x in stmt.args[2:end]])) === nothing)
+                (prog === nothing || bck_not_closed(prog::BckProgram, mi.specTypes, true) === nothing)
             closed || return nothing
             (prog === nothing || !any(isvar, stmt.args) && !var[i]) && return 0x00
             return bck_catches(prog::BckProgram, mi.specTypes, GIVEN_KNOWN)

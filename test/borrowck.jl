@@ -17,6 +17,12 @@ function accepted(@nospecialize(f), @nospecialize(tt=()))
     ok || show(stderr, MIME("text/plain"), r)
     return ok
 end
+# `Test` loads `Base64`, which has a stream of its own. While there is one, nothing that prints to `stdout` is proven, since `stdout` may be set to it.
+# The testset "output to `stdout`" has programs that are accepted without that package.
+function accepted_but_prints(@nospecialize(f), @nospecialize(tt=()))
+    vs = check_program(f, tt; verifier="").violations
+    return !isempty(vs) && all(v -> startswith(v.msg, Base.Compiler.BCK_WHY_OTHERS) && occursin("in Base64, if it is the type of `stdout`", v.msg), vs)
+end
 hints(@nospecialize(f), @nospecialize(tt=())) = Set((h.func, h.variable) for h in check_program(f, tt; verifier="").hints)
 getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.rule : rethrow() end
 
@@ -155,7 +161,7 @@ end
             foreach(x -> println(x), u)
             return sum(x -> 2x, v) + sum(w) + (any(x -> x > 3, u) ? 1 : 0) + sum(x * 2 for x in w)
         end
-        @test accepted(higher, (Int,))
+        @test accepted_but_prints(higher, (Int,))
         @borrowck function views(n::Int)
             v = collect(1:n)
             w = view(v, 2:n)
@@ -284,7 +290,7 @@ end
             haskey(d, "a") && delete!(d, "a")
             return n + length(d)
         end
-        @test accepted(words, (String,))
+        @test accepted_but_prints(words, (String,))
         @borrowck function dictvalues()
             d = Dict{Symbol,Vector{Int}}()
             d[:a] = [1]
@@ -1641,7 +1647,7 @@ end
         @test accepted(f, map(typeof, args))
         @test f(args...) == r
     end
-    @test accepted(bank)
+    @test accepted_but_prints(bank)
     @borrowck function resend()
         ch = Channel{Vector{Int}}(2)
         w = [1]
@@ -1947,25 +1953,25 @@ struct Scale; w::Vector{Float64}; end
         end
         empty!(KEPT)
     end
-    # inference has no edge for `copyto!` in `setindex_widen_up_to`, since the type of the array is not known
+    # Inference has no edge for these calls, so they are looked up in the method table: for `copyto!` in `setindex_widen_up_to`, since the type of the array is not known
     @borrowck f1(n::Int) = (a = fill(2.0, n); v = Figure[Poly(a), Disc(1.0)]; m = map(s -> s, v); length(m))
     @borrowck f2(n::Int) = (a = fill(2.0, n); v = Figure[Poly(a), Disc(1.0)]; m = collect(s for s in v); length(m))
-    keeps(f1, BC.BCK_WHY_UNRESOLVED)
-    keeps(f2, BC.BCK_WHY_UNRESOLVED)
+    keeps(f1, BC.BCK_WHY_OTHERS)
+    keeps(f2, BC.BCK_WHY_OTHERS)
     # nor for `fill!` in `fill`, since more than three methods match
     @borrowck mk(n::Int) = (v = Shade[Shade1(2.0), Shade2(1.0)]; fill(v[1], n)::Vector{Shade1})
     @borrowck f3(n::Int) = (a = mk(n); a[n].x)
-    keeps(f3, BC.BCK_WHY_UNRESOLVED)
+    keeps(f3, BC.BCK_WHY_OTHERS)
     # a method that is defined later makes no difference
     @eval abstract type LateFigure end
     @eval struct LatePoly <: LateFigure; pts::Vector{Float64}; end
     @eval struct LateDisc <: LateFigure; end
     @eval @borrowck f4(n::Int) = (a = fill(2.0, n); v = LateFigure[LatePoly(a), LateDisc()]; m = map(s -> s, v); length(m))
     f4 = invokelatest(getglobal, @__MODULE__, :f4)
-    @test invokelatest(refused, f4, BC.BCK_WHY_UNRESOLVED) && invokelatest(f4, 100) == 2
+    @test invokelatest(refused, f4, BC.BCK_WHY_OTHERS) && invokelatest(f4, 100) == 2
     @eval @noinline Base.copyto!(d::Vector{LateFigure}, i::Int, s::Vector, j::Int, n::Int) =
         (for k in 0:n-1; d[i+k] = s[j+k]; end; push!(KEPT, (d[1]::LatePoly).pts); d)
-    invokelatest(keeps, f4, BC.BCK_WHY_UNRESOLVED)
+    invokelatest(keeps, f4, BC.BCK_WHY_OTHERS)
     # a method in the module Base, but not one of Julia itself
     @borrowck f5(n::Int) = (a = fill(InBase(2.0), n); a[n].x)
     keeps(f5, BC.BCK_WHY_OTHERS)
@@ -1987,22 +1993,125 @@ struct Scale; w::Vector{Float64}; end
     @test all(f -> refused(f, BC.BCK_WHY_OTHERS), (f7, f8, f9))
     # a value of an abstract type can hold an array
     @borrowck f10(n::Int) = (c = Channel{OpenNumber}(1); put!(c, NumberWithArray(fill(1.0, n))); isopen(c))
-    @test refused(f10, BC.BCK_WHY_OTHERS)
-    # but these are known: a harmless method, an object that is called, and an unresolved call that has only types of Base
+    @test !isempty(messages(f10)) && isempty(hints(f10, (Int,)))
+    # a method that looks harmless is one of others, too
     @borrowck f11(n::Int) = (w = fill(1, n); c = Channel{PlainKey}(1); put!(c, PlainKey(1)); k = take!(c); k.a + w[1])
+    @test any(startswith("`convert` has no signature"), messages(f11))
+    # but these are known: an object that is called, and an unresolved call that has only types of Base
     @borrowck f12(n::Int) = (w = fill(2.0, n); sum(map(Scale(w), 1:n)))
     @borrowck f13(n::Int) = (w = fill(2.0, n); sort(collect(1:n); by = Scale(w))[1])
     @borrowck f14(n::Int) = (d = Dict{Int,PlainKey}(); for i in 1:n; d[i] = PlainKey(i); end; string("n = ", length(d)))
-    for (f, r) in ((f11, 2), (f12, 400.0), (f13, 1), (f14, "n = 100"))
+    for (f, r) in ((f12, 400.0), (f13, 1), (f14, "n = 100"))
         @test accepted(f, (Int,)) && f(100) == r
     end
     @test !isempty(hints(f12, (Int,)))
-    # `setindex!` for this dictionary may convert its fields, as far as inference knows: a new method invalidates
-    ci = Base.method_instance(f14, (Int,)).cache
-    @test ci.max_world == typemax(UInt)
+    # `setindex!` for this dictionary has an edge to a conversion of its fields, but for these fields it is not called
     @eval Base.convert(::Type{Memory{UInt8}}, x::Memory{PlainKey}) = error()
-    @test ci.max_world != typemax(UInt)
-    @test invokelatest(refused, f14, BC.BCK_WHY_UNRESOLVED) && invokelatest(f14, 100) == "n = 100"
+    @test invokelatest(accepted, f14, (Int,)) && invokelatest(f14, 100) == "n = 100"
+end
+
+# With a method of `convert` for their own type
+struct Boxed; v::Vector{Float64}; end
+@own x=:borrow ret=:x Base.convert(::Type{Boxed}, x::Boxed) = x
+struct Unchecked; v::Vector{Float64}; end
+Base.convert(::Type{Unchecked}, x::Unchecked) = (push!(KEPT, x.v); x)
+struct Counted; n::Int; end
+mutable struct Count; n::Int; end
+const COUNT = Count(0)
+@borrowck Base.convert(::Type{Counted}, x::Counted) = (COUNT.n += 1; Counted(COUNT.n))
+struct Other; v::Vector{Float64}; end
+@own x=:borrow Base.convert(::Type{Other}, x::Other) = length(x.v)
+
+@testset "conversions by functions of Base" begin
+    messages(@nospecialize(f)) = [v.msg for v in check_program(f, (Int,); verifier="").violations]
+    # `put!`, and `push!` or `pushfirst!` with several values, call `convert` even if the type is right: it is checked as a call
+    @borrowck p1(n::Int) = (c = Channel{Boxed}(2); put!(c, Boxed(fill(2.0, n))); b = take!(c); sum(b.v))
+    @borrowck p2(n::Int) = (a = Boxed[]; push!(a, Boxed(fill(2.0, n)), Boxed(fill(3.0, n))); sum(a[1].v) + sum(a[2].v))
+    @borrowck p3(n::Int) = (a = Boxed[]; pushfirst!(a, Boxed(fill(2.0, n)), Boxed(fill(3.0, n))); sum(a[1].v) + sum(a[2].v))
+    @borrowck p4(n::Int) = (a = Boxed[]; t = (Boxed(fill(2.0, n)), Boxed(fill(1.0, n))); push!(a, t...); sum(a[1].v))
+    # there is no conversion for one value
+    @borrowck p5(n::Int) = (a = Unchecked[]; push!(a, Unchecked(fill(2.0, n))); pushfirst!(a, Unchecked(ones(n))); sum(a[2].v))
+    @borrowck p6(n::Int) = (a = Unchecked[]; push!(a, (Unchecked(fill(2.0, n)),)...); a[1] = Unchecked(fill(1.0, n)); sum(a[1].v))
+    for (f, r) in ((p1, 200.0), (p2, 500.0), (p3, 500.0), (p4, 200.0), (p5, 200.0), (p6, 100.0))
+        @test accepted(f, (Int,)) && f(100) == r
+    end
+    @test isempty(KEPT)
+    # no signature
+    @borrowck q1(n::Int) = (c = Channel{Unchecked}(2); put!(c, Unchecked(fill(2.0, n))); b = take!(c); sum(b.v))
+    @borrowck q2(n::Int) = (a = Unchecked[]; push!(a, Unchecked(fill(2.0, n)), Unchecked(fill(2.0, n))); sum(a[1].v))
+    @borrowck q3(n::Int) = (a = Unchecked[]; pushfirst!(a, Unchecked(fill(2.0, n)), Unchecked(fill(2.0, n))); sum(a[1].v))
+    @borrowck q4(n::Int) = (a = Unchecked[]; t = (Unchecked(fill(2.0, n)), Unchecked(fill(2.0, n))); push!(a, t...); sum(a[1].v))
+    for f in (q1, q2, q3, q4)
+        @test any(startswith("`convert` has no signature"), messages(f)) && :shared_state in rules(f, (Int,))
+    end
+    # state that tasks share, and a value of another type
+    @borrowck q5(n::Int) = (c = Channel{Counted}(2); put!(c, Counted(n)); take!(c).n)
+    @borrowck q6(n::Int) = (a = Counted[]; push!(a, Counted(n), Counted(n)); length(a))
+    @borrowck q7(n::Int) = (c = Channel{Other}(2); put!(c, Other(ones(n))); 1)
+    @test all(f -> :shared_state in rules(f, (Int,)), (q5, q6))
+    @test any(contains("returns another type"), messages(q7))
+end
+
+struct KeepsArgument; n::Int; KeepsArgument(a::Vector{Float64}) = (push!(KEPT, a); new(length(a))); end
+
+@testset "types as functions" begin
+    @borrowck f1(n::Int) = (a = map(Disc, 1:n); w = fill(1.0, n); a[n].r + w[1])
+    @borrowck f2(n::Int) = (a = map(Disc ∘ abs, 1:n); a[n].r)
+    @test f1 isa Function && accepted(f1, (Int,)) && f1(100) == 101.0
+    @test accepted(f2, (Int,)) && f2(100) == 100.0
+    # the constructor is checked like any other function
+    @borrowck f3(n::Int) = (a = map(KeepsArgument, [ones(n)]); length(a))
+    @test :shared_state in rules(f3, (Int,))
+end
+
+@testset "builtin functions that call others" begin
+    for f in (modifyfield!, Core.memoryrefmodify!, modifyglobal!, Core.finalizer, Core._task, Core._apply_iterate, invoke, invokelatest,
+              Core.invoke_in_world, Core._call_latest)
+        @test !BC.bck_calls_nothing(f)
+    end
+    for f in (Core.memorynew, Core.memoryrefget, getfield, setfield!, swapfield!, replacefield!, tuple, isa, throw, Core.sizeof)
+        @test BC.bck_calls_nothing(f)
+    end
+end
+
+# In a process without `Test`, so that no package has a stream of its own
+@testset "output to `stdout`" begin
+    code = raw"""
+        messages(f) = [v.msg for v in invokelatest(check_program, f, (Int,); verifier="").violations]
+        check(what, ok) = ok || println(stderr, "FAILED: ", what)
+        @borrowck f1(n::Int) = (a = fill(2.0, n); s = 0.0; try s = a[n+1]; catch; println("no such index"); end; s + a[1])
+        @borrowck f2(n::Int) = (a = fill(2.0, n); print(n, " ", a[1], '\n'); println(); println("x", n); a[n])
+        @borrowck f3(n::Int) = (a = collect(1:n); println("sum: ", sum(a)); foreach(x -> println(x), a); length(a))
+        @borrowck f4(n::Int) = (io = IOBuffer(); print(io, n, ' ', 1.5); String(take!(io)))
+        for f in (f1, f2, f3, f4); check(f, isempty(messages(f))); end
+        check("values", (f1(3), f2(3), f3(3), f4(3)) == (2.0, 2.0, 3, "3 1.5"))
+        cis = [Base.method_instance(f, (Int,)).cache for f in (f1, f2, f3, f4)]
+        check("valid", all(ci -> ci.max_world == typemax(UInt), cis))
+        # their own `show`
+        struct Shown; x::Int; end
+        Base.show(io::IO, s::Shown) = print(io, "<", s.x, ">")
+        @borrowck g1(n::Int) = (println(Shown(n)); n)
+        @borrowck g2(n::Int) = (print(Shown(n), 1); n)
+        check("show", !isempty(messages(g1)) && !isempty(messages(g2)))
+        # a stream that keeps the exception, and with it the array
+        const KEPT = Any[]
+        struct Rec <: IO; end
+        Base.unsafe_write(r::Rec, p::Ptr{UInt8}, n::UInt) = (push!(KEPT, current_exceptions()); Int(n))
+        check("invalidated", all(ci -> ci.max_world != typemax(UInt), cis[1:3]) && cis[4].max_world == typemax(UInt))
+        check("refused", all(f -> any(startswith("method of others in Base"), messages(f)), (f1, f2, f3)) && isempty(messages(f4)))
+        old = stdout
+        Base._redirect_io_global(Rec(), 1)
+        for n in (100, 5000)
+            empty!(KEPT)
+            f1(n)
+            others = [fill(0.5, n) for _ = 1:10]
+            check("kept", all(s -> isempty(s) || sum(s[1].exception.a) == 2.0n, KEPT) && !isempty(KEPT))
+        end
+        Base._redirect_io_global(old, 1)
+        """
+    err = IOBuffer()
+    @test success(Base.pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`, stdout=devnull, stderr=err))
+    @test !occursin("FAILED", String(take!(err)))
 end
 
 @testset "a buffer made from an array" begin
@@ -2349,7 +2458,8 @@ Base.ismissing(::LikeMissing) = true
         all(x -> (put!(c, v); x == 5 ? true : missing), [1, 2])
         return 0
     end
-    @test all(f -> rules(f, (Int,)) == [:use_after_move], (f2, f3, f4))
+    @test all(f -> rules(f, (Int,)) == [:use_after_move], (f2, f4))
+    @test rules(f3, (Int,)) == [:unsupported] # Base calls a method of `ismissing` that is not its own
     # the container must not change
     @borrowck f5(n::Int) = (v = [1]; any(x -> (push!(v, x); false), v); length(v))
     @test rules(f5, (Int,)) == [:aliased_arguments]

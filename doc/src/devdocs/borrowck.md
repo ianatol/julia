@@ -194,28 +194,37 @@ Somebody can define a method of a function that Base calls internally, like `fil
 is only used if this cannot be the case for the types at hand (`bck_not_closed`). The rule is that everything that the
 function can call has to be known. What is not known is refused:
 
-* **Each call was resolved by inference.** The code of the function is searched, from one method to the next. A call that was
+* **Each call is resolved.** The code of the function is searched, from one method to the next. A call that inference
   resolved has an edge to every method that it may reach, and a method that is defined later invalidates the code that relied
-  on the entry. A call that was not resolved has no edge, now or later, so it is refused: `unresolved call in Base`. Examples are
-  the `copyto!` in `map` when the type of the elements is abstract, and any function for which more than three methods match.
-  That there is no edge can not be seen from the edges. The effects of a method show whether there is such a call in it or in
-  what it calls (`bck_all_resolved`); if so, then it is inferred again, to look at each call.
-* **Except between Julia's own types.** If all types of the arguments, with their parameters and fields, are concrete and from Base,
-  then only such values can get to the function and to what it calls. A call that was not resolved is allowed then.
+  on the entry. A call that it did not resolve has no edge, now or later. Examples are the `copyto!` in `map` when the type of the
+  elements is abstract, and any function for which more than three methods match. That there is no edge can not be seen from the
+  edges. The effects of a method show whether there is such a call in it or in what it calls (`bck_all_resolved`); if so, then it is
+  inferred again, to look at each call. The types are those at this very call, whatever the caller got, since the value may come from
+  a global variable.
+* **Or it is looked up.** If only a few methods match the types at a call that was not resolved, then these are followed, too, and the lookup is
+  recorded as an edge of the checked method, so that a later definition invalidates it. Otherwise the call is refused: `unresolved
+  call in Base`. So is every builtin function that may call another one, like `modifyfield!`, unless inference knows which. Those that
+  call nothing are listed one by one (`BCK_CALLS_NOTHING`).
 * **Each method that is reached is one of Julia itself**, or it is refused: `method of others in Base`. A method is Julia's own if
   its module is in Base or Core, and it was defined before the end of Base. That world age is stored when Julia's own system image is
-  built (`BCK_OWN_WORLD`). So methods from a system image with packages do not count, nor do those from `@eval Base`.
-* **Or it is a function in the arguments**, or another object that is called there, when the entry has a model. These calls are checked.
-* **Or it is harmless.** It is a method of one of a few functions, like `==`, `hash`, `+` and `convert`, for a type of somebody else. The
-  result of a comparison is a `Bool`, and the others return such a type again. So Base cannot use the result as a size, an index or the
-  state of an iterator, which it often does without a check. And all types are concrete and cannot lead to an array. A type like `Number`
-  or `AbstractString` is not enough, because a subtype can have a field with an array.
+  built (`BCK_OWN_WORLD`). So methods from a system image with packages do not count, nor do those from `@eval Base`. There is no list
+  of functions like `==` or `hash` for which a method of others is taken to be harmless.
+* **Or it is a function in the arguments**, or a type or another object that is called there, when the entry has a model. These calls are
+  checked.
+* **Or it is a `convert` that is checked as a call.** `put!(c, x)`, and `push!` and `pushfirst!` with more than one value, begin with
+  `convert(T, x)` for each value, even if it has the type `T`. If that is a method of others, then the certificate has a call of it before the
+  operation, so the method needs a signature, like all others (`bck_converts`). Its result must have the type of its argument.
+
+`stdout` and `stderr` are global variables that may be set to a stream of others. So what `print` and `println` call there is known only if nobody
+else has a method for it. To find out which functions these are, the call is followed for each kind of stream that Base has, and for each
+function that gets the stream, there must be no method of others for the type `IO` in this place (`bck_streams`). This is recorded as an edge, too.
+So programs that print are proven, until a package with a stream of its own is loaded, such as `Base64`, which `Test`, `Markdown` and the REPL load. Then
+they are refused, whether or not `stdout` was changed. Printing to an `IOBuffer` is not affected.
 
 If the code is too large or cannot be found, then the reason is `code of Base that is not known`. The reasons start with these words, so
 that they can be counted. Where they only cost a hint, `BCK_REASONS` collects them.
 
-Two things are taken for granted: that nobody replaces methods of Base itself, and that nobody defines a method for functions and types that
-are all from Base (type piracy), of a kind that a call in Base finds which inference did not resolve.
+It is taken for granted that nobody replaces methods of Base itself.
 
 The table needs at least: for `Array` of any element type `length`, `size`, `isempty`, `eachindex`, `iterate`,
 `getindex`, `setindex!` (value `into` the array), `push!` (likewise), `pop!` and `view` and `reshape` (result in the
@@ -663,16 +672,16 @@ certificates, so it does not cover them: here the certificate, or something it t
 An array is released, or an object finalized, while it can still be reached:
 
 * **Handlers in trusted functions that nobody finds.** The search for handlers relies on the edges that inference records and on the
-  types of the arguments. It does not see what a C function calls, nor a reference that is hidden in a `Ptr`, or in a subtype of `Number` or
-  `AbstractString` where only the abstract type is known.
-
-The verdict is wrong, but the program does the same without annotations:
+  types of the arguments. It does not see what a C function calls, nor a reference that is hidden in a `Ptr`.
 
 Not confirmed with a program, but not excluded either:
 
-* **Type piracy** for functions and types of Base only, if the call in Base is not resolved. A type that is defined with `@eval Base struct`
-  counts as one of Base here.
-* **`stdout`** can be an object of somebody else, and `print` calls its methods. They get only strings and numbers.
+* **The scheduler.** A task that waits may switch to the task of the scheduler (`wait_forever`). If that one fails, it prints its own error
+  to `stderr`. This is the only method whose calls are not looked at. It gets nothing of the program, but a stream of others would be called.
+* **C functions that call back.** A function in `@cfunction` is followed, and so is each C function of the runtime that calls a Julia function
+  by its name (`jl_apply...`, `jl_call...` and a few others are refused). That another C function calls one is not seen.
+* **Streams of others** are recognized by the functions that Base calls for its own streams. A function that it calls only for a stream which
+  none of these is like would be missed.
 
 ## Limits and extensions
 

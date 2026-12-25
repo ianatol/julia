@@ -510,7 +510,7 @@ const _BIndex = Union{Int,CartesianIndex}
 
 function _borrowck_table!()
     Compiler.eval(:(empty!(BCK_TRUSTED); empty!(BCK_SPECIAL); empty!(BCK_SYNC); empty!(BCK_FINALIZED); empty!(BCK_GUARDED); empty!(BCK_SHRINK);
-                    empty!(BCK_WAITING); empty!(BCK_HARMLESS_TESTS); empty!(BCK_HARMLESS_VALUES); empty!(BCK_FIELDS); empty!(BCK_PLAIN_TYPES)))
+                    empty!(BCK_WAITING); empty!(BCK_FIELDS); empty!(BCK_PLAIN_TYPES)))
     T = Compiler.BCK_TRUSTED
     # Tuple of the argument types, without the function, but with the type for a constructor
     function t(f, @nospecialize(sig), modes, @nospecialize(ret), reason::String; model=nothing)
@@ -802,8 +802,6 @@ function _borrowck_table!()
     end
     append!(Compiler.BCK_SHRINK, Any[pop!, popfirst!, resize!, empty!, deleteat!])
     append!(Compiler.BCK_WAITING, Any[Task, WaitEntry1, WaitEntry2, WaitEntryN])
-    append!(Compiler.BCK_HARMLESS_TESTS, Any[==, !=, isequal, isless, <, <=, >, >=])
-    append!(Compiler.BCK_HARMLESS_VALUES, Any[convert, +, -, *, /, zero, one, oneunit, abs, min, max])
     nothing
 end
 
