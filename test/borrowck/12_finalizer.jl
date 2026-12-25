@@ -1,5 +1,5 @@
 # entry: main()
-# verdict: proven
+# verdict: no_violations
 # hint: main h
 # why: The finalizer only touches its own object and a synchronized global. `h` is dead after `level`, which is not
 #      inlined and only borrows it, so the finalizer runs there. Stock Julia leaves it to the collector.

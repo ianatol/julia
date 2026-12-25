@@ -13,7 +13,7 @@ const VERIFIER = get(ENV, "JULIA_BORROWCK_VERIFY", "")
 rules(@nospecialize(f), @nospecialize(tt=())) = unique(v.rule for v in check_program(f, tt; verifier="").violations)
 function accepted(@nospecialize(f), @nospecialize(tt=()))
     r = check_program(f, tt; verifier=VERIFIER)
-    ok = isempty(r.violations) && r.status === (isempty(VERIFIER) ? :not_verified : :proven)
+    ok = isempty(r.violations) && r.status === (isempty(VERIFIER) ? :not_verified : :no_violations)
     ok || show(stderr, MIME("text/plain"), r)
     return ok
 end
@@ -32,9 +32,9 @@ getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.
     Base.include(mod, path)
     entry = Base.invokelatest(getglobal, mod, :main)
     r = Base.invokelatest(check_program, entry, (); verifier=VERIFIER)
-    if only(header["verdict"]) == "proven"
+    if only(header["verdict"]) == "no_violations"
         @test isempty(r.violations)
-        isempty(VERIFIER) || @test r.status === :proven
+        isempty(VERIFIER) || @test r.status === :no_violations
         Base.invokelatest(entry)
     else
         rule, at = Symbol(only(header["rule"])), only(header["at"])
@@ -762,7 +762,7 @@ end
     @borrowck f1(n::Int) = (v = zeros(n); v[1] + v[2])
     r = check_program(f1, (Int,); verifier="")
     s = sprint(show, MIME("text/plain"), r)
-    @test occursin("not verified", s) && !occursin("proven", s)
+    @test occursin("not verified", s) && !occursin("proven", s) && occursin("experimental", s) && occursin("not a guarantee", s)
     @test occursin("getindex", s)
     @test startswith(r.certificate, "borrowck 2\nstage typed\nentry ")
     @test endswith(r.certificate, "end\n")
@@ -778,8 +778,17 @@ end
     err = only(r.violations)
     @test (err.rule, err.func, err.line) == (:use_after_move, "f2", line)
     s = sprint(show, MIME("text/plain"), r)
-    @test occursin("`v` is used after", s) && occursin("length(w)", s) && occursin("not proven", s)
+    @test occursin("`v` is used after", s) && occursin("length(w)", s) && occursin("violations found: 1", s) && !occursin("no violations", s)
     @test occursin("use_after_move", sprint(showerror, err))
+    @borrowck f3(v::Vector{Any}) = length(string(v[1]))
+    s = sprint(show, MIME("text/plain"), check_program(f3, (Vector{Any},); verifier=""))
+    @test occursin("cannot be checked", s) && !occursin("violations found", s)
+    if !isempty(VERIFIER)
+        r = check_program(f1, (Int,); verifier=VERIFIER)
+        s = sprint(show, MIME("text/plain"), r)
+        @test r.status === :no_violations
+        @test occursin("no violations found", s) && occursin("experimental", s) && occursin("not a guarantee", s) && !occursin("proven", s)
+    end
     @test (@check_program f1(3)) == 0.0
     ran = Ref(false)
     @test_throws BorrowCheckError @check_program f2()
@@ -2463,7 +2472,7 @@ end
     @test Int[f1(1000, b, c)[1] for b in (true, false), c in (true, false)] == [2 1; 2 3]
 end
 
-# Is this not proven, for this reason? `reason` is how the message starts. Methods with a violation have no hints either.
+# Is this rejected, for this reason? `reason` is how the message starts. Methods with a violation have no hints either.
 function refused(reason::String, @nospecialize(f), @nospecialize(tt=()))
     r = check_program(f, tt; verifier="")
     ok = r.status === :rejected && isempty(r.hints) &&

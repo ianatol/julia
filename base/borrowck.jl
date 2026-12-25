@@ -1,13 +1,17 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 # The user-facing side of the borrow checker: signatures, markers, library types, the table of trusted functions, and
-# `check_program`. The analysis is in Compiler/src/ssair/borrowck.jl, and the rules in doc/src/devdocs/borrowck.md.
+# `check_program`. All of this is experimental. The analysis is in Compiler/src/ssair/borrowck.jl, and the rules in
+# doc/src/devdocs/borrowck.md.
 
 """
     BorrowCheckError(rule::Symbol, msg::String, func::String, file::String, line::Int)
 
 A violation of the rules of the borrow checker. It is thrown by a method that was defined with [`@borrowck`](@ref) or
 [`@own`](@ref) and violates them, instead of running its body, and by [`@check_program`](@ref).
+
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
 """
 struct BorrowCheckError <: Exception
     rule::Symbol
@@ -50,8 +54,14 @@ _borrowck_guard() = compilerbarrier(:type, true)::Bool # inference knows this fu
     @own [arg=mode ...] [ret=origin] function f(args...) ... end
     @own trusted=:reason [arg=mode ...] [ret=origin] function f(args...) ... end
 
-Define a method with an ownership signature. The borrow checker verifies that the body keeps it, and callers rely on
-it. Each `arg=mode` says what the method does with the objects that can be reached from an argument:
+Define a method with an ownership signature. The borrow checker looks for violations of it in the body, and callers rely on
+it.
+
+!!! warning
+    The borrow checker is experimental and may change. Code that it accepts may still release memory too early or be unsafe,
+    because of bugs in the checker. Do not use it where correctness matters.
+
+Each `arg=mode` says what the method does with the objects that can be reached from an argument:
 
 - `:borrow`: it only reads them. This is the default.
 - `:mut`: it may change them.
@@ -109,6 +119,12 @@ Define a method that is checked by the borrow checker, with the default signatur
 result is fresh. This is [`@own`](@ref) without any `arg=mode`. If the method violates the rules, then a call of it throws
 a [`BorrowCheckError`](@ref).
 
+!!! warning
+    The borrow checker is experimental and may change. Code that it accepts may still release memory too early or be unsafe,
+    because of bugs in the checker. Do not use it where correctness matters.
+
+The rules are, in short:
+
 - After [`move`](@ref) or [`drop!`](@ref), or after a value was given to a task, a channel, or a `:move` argument, neither
   it nor anything that may be linked with it can be used.
 - Borrowed arguments are not changed, unless they are `:mut`, and not given away.
@@ -116,7 +132,7 @@ a [`BorrowCheckError`](@ref).
 - Raw pointers are only used within `GC.@preserve`, and until their object is changed.
 - Globals are constant, and immutable or synchronized.
 
-Whether a whole program is memory safe is decided by [`check_program`](@ref).
+[`check_program`](@ref) looks for violations in a whole program.
 
 # Examples
 ```jldoctest
@@ -173,6 +189,9 @@ end
 Return `x`, giving up `x` itself: in a method that is checked by the borrow checker, neither `x` nor anything that may be
 linked with it can be used afterwards, only the result.
 
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
+
 See also [`@borrowck`](@ref), [`drop!`](@ref).
 """
 @noinline move(x) = (donotdelete(x); x)
@@ -183,6 +202,9 @@ See also [`@borrowck`](@ref), [`drop!`](@ref).
 End the life of `x`, and of everything that may be linked with it. In a method that is checked by the borrow checker, `x`
 has to be owned by the method, and cannot be used afterwards. For [`Owned`](@ref) memory, this frees it. For other objects,
 nothing happens at run time.
+
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
 """
 @noinline drop!(x) = (donotdelete(x); nothing)
 
@@ -190,6 +212,9 @@ nothing happens at run time.
     borrow(x)
 
 Return `x`. This documents that `x` is only read through the result.
+
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
 """
 @noinline borrow(x) = (donotdelete(x); x)
 
@@ -198,6 +223,9 @@ Return `x`. This documents that `x` is only read through the result.
 
 Return `x`, as an exclusive borrow. [`check_program`](@ref) warns if `x` is used otherwise while the result is still
 needed. This does not matter for memory safety.
+
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
 """
 @noinline borrow_mut(x) = (donotdelete(x); x)
 
@@ -211,6 +239,10 @@ needed. This does not matter for memory safety.
 Memory for `n` elements of a plain-data type `T` that is not managed by the garbage collector. Every access is checked, and
 throws if the memory was freed already. [`drop!`](@ref) frees it. In a method that is checked by the borrow checker, this is
 not needed: the memory is freed after the last use. Otherwise a finalizer does it.
+
+!!! warning
+    The borrow checker is experimental and may change. Code that it accepts may still release memory too early or be unsafe,
+    because of bugs in the checker. Do not use it where correctness matters.
 
 # Examples
 ```jldoctest
@@ -280,6 +312,9 @@ show(io::IO, o::Owned{T}) where {T} = print(io, "Owned{", T, "}(", o.ptr == C_NU
     Locked(x)
 
 Give `x` to a new lock. It can only be reached through [`with_lock`](@ref), so tasks can share a `Locked`.
+
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
 """
 mutable struct Locked{T}
     const lock::ReentrantLock
@@ -293,6 +328,9 @@ show(io::IO, l::Locked{T}) where {T} = print(io, "Locked{", T, "}(...)")
 
 Call `f` with the value in `l` while the lock is held, and return its result. `f` must not keep the value, or return
 anything that refers to it. This throws if the task holds the lock already.
+
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
 
 # Examples
 ```jldoctest
@@ -326,6 +364,9 @@ end
 
 The same as `pointer(a)`, but throw if `a` has fewer than `n` elements. If `n` is a literal, then the borrow checker knows
 that `n` elements can be accessed.
+
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
 """
 function checked_pointer(a::Array, n::Int)
     0 <= n <= length(a) || throw(BoundsError(a, n))
@@ -336,7 +377,7 @@ end
 # Hints            #
 ####################
 
-# The compiler inserts calls of these where it has proven that an object is dead. `id` is the number of the hint in the
+# The compiler inserts calls of these where it has concluded that an object is dead. `id` is the number of the hint in the
 # certificate. The extra operand of the foreign call is a root of a constant, which has no effect; it keeps the number.
 # `_release_hint` is for arrays that were allocated by the method or a callee, and `_release_large_hint` for those in fields.
 # Memory of at most 2000 bytes is in one cell of a pool with its header. That is freed for more than 500 bytes, below which it does not pay off.
@@ -871,8 +912,12 @@ end
 
 The result of [`check_program`](@ref).
 
-- `status`: `:proven` if the verified checker accepted the certificate, `:not_verified` if only the compiler's own checker
-  did, or `:rejected`.
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
+
+- `status`: `:no_violations` if no violations were found and the verified checker accepted the certificate, `:not_verified` if
+  no violations were found, but only by the compiler's own checker, or `:rejected` if there are violations, or code that cannot
+  be checked. None of these is a guarantee.
 - `violations`: a vector of [`BorrowCheckError`](@ref).
 - `lints`: likewise, for what has nothing to do with memory safety.
 - `trusted`: the functions whose signatures were taken for granted, as tuples of name, argument types and reason.
@@ -897,16 +942,22 @@ end
 
 function show(io::IO, ::MIME"text/plain", r::ProgramReport)
     print(io, r.entry, ": ")
-    if r.status === :proven
-        printstyled(io, "proven memory safe"; color=:green, bold=true)
-        print(io, " (accepted by the verified checker)")
+    if r.status === :no_violations
+        printstyled(io, "no violations found"; color=:green, bold=true)
+        print(io, " (the verified checker accepted the certificate)")
     elseif r.status === :not_verified
         printstyled(io, "not verified"; color=:yellow, bold=true)
-        print(io, ": accepted by the unverified checker")
+        print(io, ": no violations found by the unverified checker")
         isempty(r.verifier) || print(io, "\n  the verified checker says: ", r.verifier)
+    elseif all(v -> v.rule === :unsupported, r.violations)
+        printstyled(io, "cannot be checked"; color=:red, bold=true)
+        print(io, ", ", length(r.violations), length(r.violations) == 1 ? " reason" : " reasons")
     else
-        printstyled(io, "not proven"; color=:red, bold=true)
-        print(io, ", ", length(r.violations), length(r.violations) == 1 ? " violation" : " violations")
+        printstyled(io, "violations found"; color=:red, bold=true)
+        print(io, ": ", length(r.violations))
+    end
+    if r.status !== :rejected
+        print(io, "\n  The borrow checker is experimental. This is not a guarantee that the program is memory safe.")
     end
     for v in r.violations
         print(io, "\n\n  ")
@@ -938,12 +989,18 @@ _borrowck_sig(@nospecialize sig) = (p = (unwrap_unionall(sig)::DataType).paramet
 """
     check_program(f, types=(); verifier, world) -> ProgramReport
 
-Decide whether the program that starts with a call of `f` with arguments of the given `types` can be proven memory safe.
+Look for violations of the rules of the borrow checker in the program that starts with a call of `f` with arguments of the
+given `types`. That none are found is not a guarantee that the program is memory safe.
 Nothing is executed. All code that can be reached from there is checked: methods that were defined with [`@borrowck`](@ref) or
 [`@own`](@ref), and closures and methods of Base that they use.
 
+!!! warning
+    The borrow checker is experimental and may change. Code that it accepts may still release memory too early or be unsafe,
+    because of bugs in the checker. Do not use it where correctness matters.
+
 `verifier` is the path of the verified checker, which is built in `proof/borrowck`. The default is the environment variable
-`JULIA_BORROWCK_VERIFY`. The result is only `:proven` if it accepts the program.
+`JULIA_BORROWCK_VERIFY`. The `status` of the result is only `:no_violations` if it accepts the certificate
+of the program.
 
 # Examples
 ```jldoctest
@@ -1004,7 +1061,7 @@ function check_program(@nospecialize(f), @nospecialize(types = Tuple{}); verifie
         status = :not_verified
         if !isempty(verifier)
             accepted, says = _borrowck_verify(String(verifier), certificate)
-            accepted && (status = :proven)
+            accepted && (status = :no_violations)
         end
     end
     trusted = unique(Tuple{String,Any,String}[(string(f), sig, reason isa String ? reason : string("does what `Base.", reason, "` does"))
@@ -1059,14 +1116,21 @@ end
     write_certificate(path, report::ProgramReport)
 
 Write the certificate of a program to a file, for the verified checker in `proof/borrowck`.
+
+!!! warning
+    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
 """
 write_certificate(path::AbstractString, r::ProgramReport) = write(path, r.certificate)
 
 """
     @check_program f(args...)
 
-Check the program that starts with this call with [`check_program`](@ref), and run it only if there are no violations.
+Check the program that starts with this call with [`check_program`](@ref), and run it only if no violations are found.
 Otherwise throw the first [`BorrowCheckError`](@ref).
+
+!!! warning
+    The borrow checker is experimental and may change. Code that it accepts may still release memory too early or be unsafe,
+    because of bugs in the checker. Do not use it where correctness matters.
 
 # Examples
 ```jldoctest

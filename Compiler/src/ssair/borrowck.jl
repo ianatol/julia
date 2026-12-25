@@ -251,7 +251,7 @@ mutable struct BckFn
     mode::Vector{UInt8}         # for each group, indexed by its first parameter
     ret::Int                    # RET_NONE, RET_SHARED, RET_NEW or a group
     created::Bool               # a new result was created in here
-    tainted::Bool               # not proven, here or in a callee
+    tainted::Bool               # has violations or cannot be checked, here or in a callee
     fins::Bool                  # a new result may have finalizers
     keeps::Bool                 # registers a finalizer that may reach an array, here or in a callee
     waits::Bool                 # uses `recv`, `send`, `spawn`, `join`, or a `store` to a shared object
@@ -1675,7 +1675,7 @@ function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=
     return nothing
 end
 
-# Nothing is known about this function. It is only used in programs that are not proven.
+# Nothing is known about this function. It is only used in programs that are rejected.
 function bck_giveup!(fn::BckFn)
     bck_link_params!(fn)
     push!(fn.blocks, BckBlock(0))
@@ -4787,7 +4787,7 @@ end
 
 # Check a method and all that it runs without a signature. Returns the first violation that makes the method an error, with the
 # function it is in: its own code, or a closure, or the model of a function of Base that it calls, no matter how it gets there. A
-# violation in the code of Base itself is no error, but nothing that gets there has a hint, as for everything that is not proven.
+# violation in the code of Base itself is no error, but nothing that gets there has a hint, as for everything that is rejected.
 function bck_first_error!(prog::BckProgram, fn::BckFn)
     bck_solve!(prog)
     parts = BckFn[fn]
@@ -4812,7 +4812,7 @@ function bck_first_error!(prog::BckProgram, fn::BckFn)
     return first_
 end
 
-# The checks found violations, so the functions that have them are not proven, and neither are those that call them
+# The checks found violations, so the functions that have them are rejected, and so are those that call them
 function bck_spread!(prog::BckProgram)
     changed = true
     while changed

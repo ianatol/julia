@@ -233,7 +233,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
             byrole === nothing && return why_all("a method of others", mi)
             for fn in values(byrole::IdDict{Any,Any})
                 fn = fn::BckFn
-                (fn.tainted || !fn.done) && return why_all("a method that is not proven", mi)
+                (fn.tainted || !fn.done) && return why_all("a method that was rejected", mi)
                 c = bck_caught(prog, fn)
                 isempty(c.kept) && !c.result || return true
             end

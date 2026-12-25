@@ -1,5 +1,5 @@
 # entry: main()
-# verdict: proven
+# verdict: no_violations
 # why: `Locked` owns the array, and hands it out to one task at a time. The functions get it as a `:mut` borrow, and
 #      return nothing that refers to it.
 

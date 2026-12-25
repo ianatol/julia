@@ -1,5 +1,5 @@
 # entry: main()
-# verdict: proven
+# verdict: no_violations
 # why: Recursion needs no more than the signature. The array is lent on, and never given away.
 
 @own v=:mut function quicksort!(v::Vector{Int}, lo::Int, hi::Int)

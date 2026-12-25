@@ -46,7 +46,9 @@ steps of the semantics.
 
 ## What is not proven
 
-**That Julia is memory safe.** The theorem is about the abstract programs. It is assumed that
+**That Julia is memory safe.** The theorem is about the abstract programs. The word `PROVEN` in the output of the tool means that the
+certificate was accepted, so that the theorem applies to it. It does not say that the certificate describes the Julia program
+correctly. The part of Julia that writes certificates is not verified, and is experimental. It is assumed that
 
 * the certificate describes the Julia program: all accesses, calls, tasks and pointers, and which types are immutable
   or synchronized (region 0);
