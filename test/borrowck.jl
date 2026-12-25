@@ -2036,6 +2036,171 @@ end
     end
 end
 
+# Something that runs while an exception is caught, or in a handler of a callee, may save it. Then the objects that it refers to live on.
+module CaughtTests
+using Base: @borrowck, @own
+const SAVED = Any[]
+save(@nospecialize _) = (push!(SAVED, current_exceptions()); nothing)
+mutable struct Obj; x::Int; end
+mutable struct Handle; a::Int; end
+struct Err <: Exception; h::Handle; end
+@noinline register() = (finalizer(save, Obj(1)); nothing)
+@noinline @own trusted=:logs logit() = (save(nothing); nothing)
+@noinline @own trusted=:collects collect_() = (register(); GC.gc(); nothing)
+@noinline @own trusted=:catches trusted_(v::Vector{Int}) = (try; v[length(v)+1]; catch; save(nothing); 0; end)
+@noinline @own trusted=:catches trustednew(n::Int) = (v = fill(1, n); (try; v[n+1]; catch; save(nothing); end); v)
+@noinline @own trusted=:throws trustedthrow(v::Vector{Int}) = (try; v[length(v)+1]; finally; save(nothing); end)
+@noinline @borrowck throwing(v::Vector{Int}) = (try; v[length(v)+1]; catch; logit(); error("failed"); end)
+@noinline @borrowck catching(v::Vector{Int}) = (try; v[length(v)+1]; catch; logit(); 0; end)
+@noinline @borrowck deeper(v::Vector{Int}) = catching(v) + 0
+@noinline @borrowck quiet(v::Vector{Int}) = (try; v[length(v)+1]; catch; 0; end)
+@own x=:mut fin(x::Handle) = (x.a = -1; nothing)
+@noinline @borrowck handle(k::Int) = (h = Handle(k); finalizer(fin, h); h)
+@noinline @borrowck bad(h::Handle) = throw(Err(h))
+@noinline @borrowck own_(n::Int) = (v = fill(2, n); s = v[1]; logit(); s)
+# in the handler itself
+@borrowck f1(n::Int) = (a = fill(1, n); s = 0; (try; s = a[n+1]; catch; logit(); end); s + a[1])
+@borrowck f2(n::Int) = (a = fill(1, n); s = 0; (try; s = a[n+1]; catch; collect_(); end); s + a[1])
+@borrowck f3(n::Int) = (a = fill(1, n); s = 0; (try; try; s = a[n+1]; finally; logit(); end; catch; end); s + a[1])
+@borrowck f4(n::Int) = (a = fill(1, n); s = 0; (try; s = a[n+1]; catch; try; s = a[n+2]; catch; logit(); end; end); s + a[1])
+@borrowck function f5(n::Int)
+    a = fill(1, n); s = 0
+    try
+        try; s = a[n+1]; catch; logit(); error("failed"); end
+    catch
+    end
+    return s + a[1]
+end
+# in a callee
+@borrowck f6(n::Int) = (a = fill(1, n); s = catching(a); s + a[1])
+@borrowck f7(n::Int) = (a = fill(1, n); s = deeper(a); s + a[1])
+@borrowck f8(n::Int) = (a = fill(1, n); s = 0; (try; s = throwing(a); catch; end); s + a[1])
+@borrowck f9(n::Int) = (a = fill(1, n); s = trusted_(a); s + a[1])
+@borrowck f10(n::Int) = trustednew(n)[1]
+@borrowck f11(n::Int) = (a = fill(1, n); s = 0; (try; s = trustedthrow(a); catch; end); s + a[1])
+# objects with a finalizer
+@borrowck h1(n::Int) = (h = handle(n); s = 0; (try; bad(h); catch; logit(); end); s + h.a)
+@noinline @borrowck catchbad(h::Handle) = (try; bad(h); catch; logit(); end; 0)
+@borrowck h2(n::Int) = (h = handle(n); s = catchbad(h); s + h.a)
+@borrowck function h3(n::Int)
+    h = handle(n); s = 0
+    try
+        try; bad(h); catch; logit(); error("failed"); end
+    catch
+    end
+    return s + h.a
+end
+# In these, nobody can look at an exception that refers to an array, so they are released
+@borrowck g1(n::Int) = (a = fill(1, n); s = 0; (try; s = a[n+1]; catch; s = 2; end); s + a[1])
+@borrowck g2(n::Int) = (a = fill(1, n); s = quiet(a); s + a[1])
+@borrowck g3(n::Int) = (a = fill(1, n); s = 0; (try; s = a[n]; catch; s = 2; end); s += a[1]; b = fill(2, n); logit(); s + b[1])
+# The callee releases an array of its own, while an exception of the caller that refers to `a` is on the stack, and saves it
+@borrowck g4(n::Int) = (a = fill(1, n); s = 0; (try; s = a[n+1]; catch; s = own_(n); end); s + a[1])
+# A handler that starts with a loop. A name can get its new value before the old one is read for another.
+@noinline @borrowck fresh(n::Int) = (t = fill(9, n); t[1])
+@borrowck function loop1(n::Int)
+    a = fill(1, n); b = fill(2, n); c = fill(3, n); s = 0
+    try
+        s = a[n+1]
+    catch
+        while true
+            a, b, c = b, c, a
+            a = fill(s, n)
+            s += b[1] + c[1] + a[1] + fresh(n)
+            s > 20 && break
+        end
+    end
+    return s + sum(c) + sum(b)
+end
+# The `TypeError` refers to the condition
+@borrowck function cond1(n::Int, k::Int)
+    a = fill(1, n); s = 0
+    c = k == 1 ? a : true
+    try
+        if c; s = 1; end
+    catch
+        s = a[2]
+        s == 1 && rethrow()
+    end
+    return s
+end
+end
+
+@testset "caught exceptions that others can see" begin
+    C = CaughtTests
+    good(e::BoundsError) = all(==(1), e.a::Vector{Int})
+    good(e::C.Err) = e.h.a > 0
+    good(e::ErrorException) = true
+    saved_ok() = all(good(e.exception) for st in C.SAVED for e in st)
+    reuse(n) = [fill(-7, n) for _ = 1:20]
+    for f in (C.f1, C.f2, C.f3, C.f4, C.f5, C.f6, C.f7, C.f8, C.f9, C.f10, C.f11), n in (100, 5000)
+        empty!(C.SAVED)
+        @test accepted_quietly(f, (Int,))
+        @test f(n) == 1
+        others = reuse(n)
+        @test !isempty(C.SAVED)
+        @test saved_ok()
+    end
+    for f in (C.h1, C.h2, C.h3)
+        empty!(C.SAVED)
+        @test accepted_quietly(f, (Int,))
+        @test f(5000) == 5000
+        @test !isempty(C.SAVED)
+        @test saved_ok()
+    end
+    for (f, x) in (C.g1 => 3, C.g2 => 1, C.g3 => 4, C.g4 => 3)
+        empty!(C.SAVED)
+        @test accepted_quietly(f, (Int,))
+        @test f === C.g4 ? compiled_hints(f, (Int,))[1] == 0 : compiled_hints(f, (Int,))[1] >= 1
+        @test f(5000) == x
+        others = reuse(5000)
+        @test saved_ok()
+    end
+    @test compiled_hints(C.own_, (Int,))[1] >= 1
+    # the reasons say why
+    BC.BCK_REASONS[] = Any[]
+    why = try
+        code_typed(C.f1, (Int,)); code_typed(C.f6, (Int,)); code_typed(C.f9, (Int,))
+        String[last(r) for r in BC.BCK_REASONS[]]
+    finally
+        BC.BCK_REASONS[] = nothing
+    end
+    for x in (BC.BCK_WHY_CAUGHT, BC.BCK_WHY_CALLEE)
+        @test any(startswith(x), why)
+    end
+end
+@testset "handlers that start with a loop" begin
+    for n in (100, 5000)
+        @test accepted_quietly(CaughtTests.loop1, (Int,))
+        @test CaughtTests.loop1(n) == 36 + n
+    end
+end
+@testset "conditions that are not a `Bool`" begin
+    for n in (100, 5000)
+        @test accepted_quietly(CaughtTests.cond1, (Int, Int))
+        e = try; CaughtTests.cond1(n, 1); catch err; err; end
+        others = [fill(-7, n) for _ = 1:20]
+        @test e isa TypeError && sum(e.got) == n
+    end
+end
+@testset "kinds of statements that the validator does not know" begin
+    @borrowck f1(n::Int) = (v = fill(1, n); s = v[1]; s)
+    ir = only(Base.code_ircode(f1, (Int,)))[1]
+    @test any(BC.bck_is_release, ir.stmts.stmt)
+    @test BC.bck_validate_hints(ir)[1] == 0
+    for stmt in (Expr(:unheard_of, 1), LineNumberNode(1), Core.SlotNumber(1))
+        ir2 = copy(ir)
+        i = findfirst(s -> Base.isexpr(s, :call), ir2.stmts.stmt)
+        ir2.stmts[i][:stmt] = stmt
+        hint, why = BC.bck_validate_hints(ir2)
+        @test hint != 0 && startswith(why, BC.BCK_WHY_STATEMENT)
+    end
+    # every intrinsic that is not known to be arithmetic is refused
+    for f in (Core.Intrinsics.pointerref, Core.Intrinsics.pointerset, Core.Intrinsics.llvmcall, Core.Intrinsics.atomic_pointerset)
+        @test !BC.contains_is(BC.BCK_ARITHMETIC, f)
+    end
+end
+
 @testset "variables that are undefined on some paths" begin
     @borrowck function f1(n::Int, b::Bool, c::Bool)
         try

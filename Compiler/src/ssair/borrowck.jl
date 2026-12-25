@@ -35,6 +35,9 @@ const BCK_HARMLESS_VALUES = Any[]           # and those that return a value of t
 const BCK_FIELDS = Tuple{Any,Symbol}[]       # the fields of types of Base that anybody can use, though the objects can change
 const BCK_PLAIN_TYPES = Any[]               # `TypeName`s of types of Base that are proper values with any bits in their fields
 const BCK_GUARD = RefValue{Any}(:none)    # the function that annotated methods call first, see `abstract_call_known`
+# To collect the reasons for everything that was refused, also what only costs a hint: set this to a vector, which gets
+# `signature => reason`. Each reason starts with one of a few fixed phrases, the `BCK_WHY_` constants, so they can be counted.
+const BCK_REASONS = RefValue{Any}(nothing)
 
 ################
 # 1. Kinds     #
@@ -177,7 +180,7 @@ mutable struct BckOp
     dst::Int            # 0 for none
     args::Vector{Int}
     fn                  # ::Union{Nothing,BckFn}
-    a::Int              # offset, or the number of the hint
+    a::Int              # offset, the number of the hint, or `CAUGHT_` flags of the function that a model stands for
     b::Int              # length
     w::Bool             # is it a write?
 end
@@ -274,7 +277,7 @@ zeros_int(n::Int) = fill!(Vector{Int}(undef, n), 0)
 struct BckProgram{I<:AbstractInterpreter}
     interp::I
     fns::Vector{BckFn}
-    bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries, or (`BCK_REFUSED` => see there)
+    bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries, or (`BCK_REFUSED` => see there), or (BckFn => BckCaught)
     metas::IdDict{Method,Any}
     constants::Vector{Any}      # shared values that are literals or global constants
     trusted::Vector{Any}        # what the proof relies on: (function or its name, signature type, reason or model)
@@ -669,8 +672,6 @@ const BCK_REFUSED = IdDict{Any,Any}() # only a key: `prog.bykey[BCK_REFUSED]` ha
 # Another key, for the signatures of calls that have no edge, but were looked up in the method table. A new method for one of them
 # has to invalidate the method that was checked.
 const BCK_LOOKUPS = IdDict{Any,Any}()
-# To collect them for all programs, also those that only cost a hint: set this to a vector, which gets `signature => reason`.
-const BCK_REASONS = RefValue{Any}(nothing)
 
 """
     bck_not_closed(prog, tt, called, own=false) -> Union{Nothing,String}
@@ -1109,7 +1110,7 @@ mutable struct BckExtract{P<:BckProgram}
     const handlers::Any
     const wild::IdDict{Int,String}      # why a pointer is not usable
     const globals::IdDict{Int,Any}
-    const upsilons::IdDict{Int,Vector{Int}}
+    const upsilons::IdDict{Int,Vector{Int}} # for upsilon nodes and `PhiCNode`s: the variables of the slots that they write or read
     const preserves::Vector{Tuple{Int,Any,Int}} # statement, value, token
     const parts::IdDict{Int,BckParts}   # statements whose value is split
     domtree::Union{Nothing,DomTree}
@@ -1346,12 +1347,21 @@ function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=
             st.vars[idx] = V_WILDPTR
             st.wild[idx] = "the pointer has no known origin"
         elseif isa(stmt, Expr) && (stmt.head === :gc_preserve_begin || stmt.head === :enter)
+        elseif !isa(stmt, Union{Expr,PiNode,PhiNode,PhiCNode})
+            st.vars[idx] = bck_lookup(st, stmt) # a literal, which everyone can reach
+            st.globals[idx] = "a literal in the code"
         else
             k = bck_kind(t)
             k === BCK_PLAIN || (st.vars[idx] = bck_newvar!(fn, k === BCK_SHARED, idx))
-            if isa(stmt, PhiCNode)
-                for u in stmt.values
-                    isa(u, SSAValue) && push!(get!(Vector{Int}, st.upsilons, u.id), idx)
+            if isa(stmt, PhiCNode) && st.vars[idx] > 0
+                # A `PhiCNode` has two variables. Upsilon nodes write to its slot, and its value is what the slot has when the
+                # handler is entered. If the handler is also a loop, an upsilon node may read the value after another has
+                # written to the slot.
+                slot = bck_newvar!(fn, k === BCK_SHARED, idx)
+                st.upsilons[idx] = Int[slot]
+                for i = 1:length(stmt.values)
+                    u = isassigned(stmt.values, i) ? stmt.values[i] : nothing
+                    isa(u, SSAValue) && push!(get!(Vector{Int}, st.upsilons, u.id), slot)
                 end
             end
         end
@@ -1446,7 +1456,10 @@ function bck_extract_block!(st::BckExtract, bb::Int)
             if stmt.catch_dest != 0
                 # What the handler gets from inside of the block has to exist from its first operation on
                 for q in ir.cfg.blocks[stmt.catch_dest].stmts
-                    isa(ir.stmts[q][:stmt], PhiCNode) && bck_fresh!(st, st.vars[q])
+                    isa(ir.stmts[q][:stmt], PhiCNode) || continue
+                    for slot in get(st.upsilons, q, NO_ARGS)
+                        bck_fresh!(st, slot)
+                    end
                 end
             end
         else
@@ -1541,8 +1554,10 @@ function bck_statement!(st::BckExtract, idx::Int, @nospecialize(stmt))
         p = bck_parts(st, isa(stmt, PiNode) ? stmt.val : stmt)
         p === nothing || (st.parts[idx] = p)
         return
-    elseif stmt === nothing || isa(stmt, Union{PhiNode,PhiCNode,QuoteNode})
+    elseif stmt === nothing || isa(stmt, Union{PhiNode,QuoteNode})
         return
+    elseif isa(stmt, PhiCNode)
+        dst > 0 && bck_copy!(st, dst, st.upsilons[idx])
     elseif isa(stmt, PiNode)
         dst > 0 || return
         v = bck_use!(st, stmt.val)
@@ -1553,16 +1568,14 @@ function bck_statement!(st::BckExtract, idx::Int, @nospecialize(stmt))
         end
         bck_copy!(st, dst, v > 0 ? Int[v] : NO_ARGS)
     elseif isa(stmt, UpsilonNode)
-        for q in get(st.upsilons, idx, NO_ARGS)
-            d = st.vars[q]
-            d > 0 || continue
+        for d in get(st.upsilons, idx, NO_ARGS)
             v = isdefined(stmt, :val) ? bck_use!(st, stmt.val) : 0
             bck_copy!(st, d, v > 0 ? Int[v] : NO_ARGS)
         end
     elseif isa(stmt, Expr)
         bck_expr!(st, idx, stmt, dst)
-    else
-        bck_fresh!(st, dst) # a literal
+    elseif isa(stmt, BCK_NOT_LITERAL)
+        bck_bad!(st, :unsupported, bck_str(BCK_WHY_STATEMENT, ": `", typeof(stmt), "`"))
     end
     return
 end
@@ -1621,7 +1634,7 @@ function bck_expr!(st::BckExtract, idx::Int, stmt::Expr, dst::Int)
     elseif head === :new_opaque_closure
         bck_bad!(st, :unsupported, "opaque closures are not supported", args)
     else
-        bck_bad!(st, :unsupported, bck_str("`", head, "` expressions are not supported"), args)
+        bck_bad!(st, :unsupported, bck_str(BCK_WHY_STATEMENT, ": `", head, "` expressions are not supported"), args)
     end
     return
 end
@@ -1653,6 +1666,7 @@ function bck_new!(st::BckExtract, @nospecialize(T), args::Vector{Any}, dst::Int)
     bck_split!(st, T, args, dst) && return
     vs = bck_uses!(st, args, 2)
     if dst <= 0
+        bck_reads!(st, args, 2, 0) # a `TypeError` could refer to them
         isa(U, DataType) && contains_is(BCK_SYNC, U.name) || return
         dst = bck_newvar!(st.fn, true, st.idx)
     end
@@ -1844,7 +1858,7 @@ function bck_is_field(st::BckExtract, @nospecialize(t), @nospecialize(fc), write
         end
         # There is only one way to use a `Locked`
         contains_is(BCK_SYNC, t.name) && (write || t.name === Base.Locked.body.name) && return false
-        bck_is_base(((st.fn.mi::MethodInstance).def::Method).module) && return true
+        bck_is_base((st.fn.mi::MethodInstance).def::Method) && return true
     end
     return false
 end
@@ -1892,13 +1906,23 @@ end
 
 ### builtins
 
-const BCK_BAD_INTRINSICS = Any[Intrinsics.pointerref, Intrinsics.pointerset, Intrinsics.atomic_pointerref,
-    Intrinsics.atomic_pointerset, Intrinsics.atomic_pointerswap, Intrinsics.atomic_pointermodify,
-    Intrinsics.atomic_pointerreplace, Intrinsics.llvmcall, Intrinsics.cglobal]
+# The intrinsic functions that only compute a number, or an address, from their operands. All others access memory or run other code.
+const BCK_ARITHMETIC = Any[]
+for name in (:abs_float, :add_float, :add_float_fast, :add_int, :add_ptr, :and_int, :ashr_int, :atomic_fence, :bitcast, :bswap_int, :ceil_llvm,
+             :checked_sadd_int, :checked_sdiv_int, :checked_smul_int, :checked_srem_int, :checked_ssub_int, :checked_uadd_int, :checked_udiv_int,
+             :checked_umul_int, :checked_urem_int, :checked_usub_int, :copysign_float, :cpu_supports, :ctlz_int, :ctpop_int, :cttz_int,
+             :div_float, :div_float_fast, :eq_float, :eq_float_fast, :eq_int, :flipsign_int, :floor_llvm, :fma_float, :fpext, :fpiseq, :fptosi,
+             :fptoui, :fptrunc, :have_fma, :le_float, :le_float_fast, :lshr_int, :lt_float, :lt_float_fast, :max_float, :max_float_fast,
+             :min_float, :min_float_fast, :mul_float, :mul_float_fast, :mul_int, :muladd_float, :ne_float, :ne_float_fast, :ne_int, :neg_float,
+             :neg_float_fast, :neg_int, :not_int, :or_int, :rint_llvm, :sdiv_int, :sext_int, :shl_int, :sitofp, :sle_int, :slt_int, :sqrt_llvm,
+             :sqrt_llvm_fast, :srem_int, :sub_float, :sub_float_fast, :sub_int, :sub_ptr, :trunc_int, :trunc_llvm, :udiv_int, :uitofp,
+             :ule_int, :ult_int, :urem_int, :xor_int, :zext_int)
+    push!(BCK_ARITHMETIC, getglobal(Intrinsics, name))
+end
 
 function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{Any}, @nospecialize(info::CallInfo), dst::Int)
     if isa(f, IntrinsicFunction)
-        if contains_is(BCK_BAD_INTRINSICS, f)
+        if !contains_is(BCK_ARITHMETIC, f)
             return bck_bad!(st, :unsupported, bck_str("`", f, "` is not supported"), args)
         elseif f === Intrinsics.bitcast && length(args) == 3
             v = bck_lookup(st, args[3])
@@ -1919,8 +1943,10 @@ function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{A
         if bck_lookup(st, x) == V_EXCEPTION
             return bck_bad!(st, :unsupported, "the caught exception is used; it may refer to anything")
         end
+        dst > 0 || return bck_reads!(st, Any[x], 1, 0) # the `TypeError` refers to it
         return bck_copy!(st, dst, bck_uses!(st, Any[x]))
     elseif f === Core.ifelse && length(args) == 4
+        bck_reads!(st, args[2:2], 1, 0)
         return bck_copy!(st, dst, bck_uses!(st, args, 3))
     elseif f === (===) || f === isa || f === typeof || f === isdefined || f === nfields || f === Core.sizeof ||
            f === donotdelete || f === throw || f === memoryrefoffset || f === fieldtype || f === apply_type || f === (<:) ||
@@ -1971,7 +1997,7 @@ end
 
 # Code of others makes values of Base types only with functions for everybody, which check what they are given
 function bck_keeps_invariants(st::BckExtract, @nospecialize t)
-    bck_is_base(((st.fn.mi::MethodInstance).def::Method).module) && return true
+    bck_is_base((st.fn.mi::MethodInstance).def::Method) && return true
     for u in uniontypes(t)
         u = unwrap_unionall(u)
         u === Bool || isa(u, DataType) && u <: Ptr || bck_undef_fine(u) || return false
@@ -2066,7 +2092,7 @@ function bck_generic!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{A
             push!(matches, (match, getedge(info, k)))
         end
     end
-    isempty(matches) && return # throws a `MethodError`
+    isempty(matches) && return bck_reads!(st, args, 1, dst) # throws a `MethodError`, which refers to them
     if length(matches) == 1
         return bck_match_call!(st, idx, args[1:1] => args[2:end], matches[1][1], matches[1][2], dst)
     end
@@ -2166,13 +2192,14 @@ function bck_trusted_call!(st::BckExtract, idx::Int, e::BckTrusted, args::Vector
     prog = st.prog
     if e.model !== nothing
         push!(prog.trusted, (bck_callee_name(argtypes[1]), Tuple{argtypes...}, e.model))
+        caught = bck_catches(prog, Tuple{argtypes...}, GIVEN_CHECKED)
         mt = Any[argtypes...]
         mt[1] = Core.Typeof(e.model)
         r = findall(Tuple{mt...}, method_table(prog.interp); limit=1)
         (r === nothing || length(r) != 1) && return bck_bad!(st, :unsupported, bck_str("no model of `", bck_callee_name(argtypes[1]), "` for these types"), args)
         mi = specialize_method(r[1])
         callee = bck_callee!(prog, mi, :call, st.fn, idx; model=true, split=bck_split_args(st, mi, args))
-        return bck_emit_call!(st, idx, OP_CALL, callee, args, dst)
+        return bck_emit_call!(st, idx, OP_CALL, callee, args, dst, caught)
     end
     f = singleton_type(argtypes[1])
     msg = bck_not_for_arguments(st, idx, f, args, argtypes)
@@ -2485,12 +2512,12 @@ function bck_part_of!(st::BckExtract, v::Int, shared::Bool)
     return t
 end
 
-function bck_emit_call!(st::BckExtract, idx::Int, kind::UInt8, fn::BckFn, args::Vector{Any}, dst::Int)
+function bck_emit_call!(st::BckExtract, idx::Int, kind::UInt8, fn::BckFn, args::Vector{Any}, dst::Int, caught::UInt8=0x00)
     vs = bck_arguments!(st, idx, fn, args)
     if vs === nothing
         return bck_bad!(st, :unsupported, "this call is not checked", args)
     end
-    bck_emit!(st, kind, max(dst, 0), vs; fn)
+    bck_emit!(st, kind, max(dst, 0), vs; fn, a=Int(caught))
     return
 end
 
@@ -2813,7 +2840,9 @@ function bck_materialize!(st::BckExtract, idx::Int, change::Bool, args::Vector{A
         push!(types, AbstractArray)
     end
     fn = bck_table_fn!(st.prog, BCK_BROADCAST, types, change || dst <= 0 ? Nothing : Any, st.fn, idx)
-    bck_emit!(st, OP_CALL, change ? 0 : max(dst, 0), vs; fn)
+    # The types of the parts do not say which handlers there are, but those of the whole arguments do
+    haskey(st.prog.bykey, fn) || (st.prog.bykey[fn] = bck_no_caught())
+    bck_emit!(st, OP_CALL, change ? 0 : max(dst, 0), vs; fn, a=Int(bck_catches(st.prog, Tuple{argtypes...}, GIVEN_CHECKED)))
     if change
         bck_write_effect!(st, args[2], nothing, false, args)
         dst > 0 && bck_copy!(st, dst, bck_uses!(st, args, 2, 2))
@@ -3115,6 +3144,15 @@ function bck_solve!(prog::BckProgram)
             fn.status === :trusted && continue
             while bck_unify!(fn); changed = true; end
             changed |= bck_signature!(fn)
+        end
+    end
+    # What the handlers do depends on the regions, but not the other way around
+    changed = true
+    while changed
+        changed = false
+        for i = length(prog.fns):-1:1
+            fn = prog.fns[i]
+            fn.status === :trusted || (changed |= bck_caught!(prog, fn))
         end
     end
     return
@@ -3997,6 +4035,7 @@ function borrowck_finish!(st::BorrowckState, ir::IRCode, sv::OptimizationState)
             continue
         end
         BCK_STATS[4] += 1
+        bck_refused(st.fn, why)
         BCK_DEBUG[] && Core.println("borrowck: a hint in ", bck_fn_name(st.fn), " was removed: ", why)
         ir.stmts[hint][:stmt] = bck_is_release(ir.stmts[hint][:stmt]) ? Int32(0) : nothing
     end
