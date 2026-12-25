@@ -180,7 +180,7 @@ mutable struct BckOp
     dst::Int            # 0 for none
     args::Vector{Int}
     fn                  # ::Union{Nothing,BckFn}
-    a::Int              # offset, the number of the hint, or `CAUGHT_` flags of the function that a model stands for
+    a::Int              # offset, the number of the hint, or not 0 if a handler in the function that a model stands for may keep its arguments
     b::Int              # length
     w::Bool             # is it a write?
 end
@@ -2512,7 +2512,7 @@ function bck_part_of!(st::BckExtract, v::Int, shared::Bool)
     return t
 end
 
-function bck_emit_call!(st::BckExtract, idx::Int, kind::UInt8, fn::BckFn, args::Vector{Any}, dst::Int, caught::UInt8=0x00)
+function bck_emit_call!(st::BckExtract, idx::Int, kind::UInt8, fn::BckFn, args::Vector{Any}, dst::Int, caught::Bool=false)
     vs = bck_arguments!(st, idx, fn, args)
     if vs === nothing
         return bck_bad!(st, :unsupported, "this call is not checked", args)
@@ -3971,9 +3971,7 @@ function borrowck_pass!(ir::IRCode, sv::OptimizationState)
     fn = bck_callee!(prog, mi, :call, nothing, 0)
     fn.status === :checked || return nothing
     bck_extract!(prog, fn, bck_copy_ir(ir), compute_ir_rettype(ir))
-    bck_solve!(prog)
-    bck_check!(prog, fn)
-    v = bck_first_error(prog, fn)
+    v = bck_first_error!(prog, fn)
     if v !== nothing
         return BorrowckState(prog, fn, bck_reject(ir, prog, fn, v[1], v[2]), true)
     end
@@ -4043,20 +4041,108 @@ function borrowck_finish!(st::BorrowckState, ir::IRCode, sv::OptimizationState)
     return bck_resolve_finalizers!(st.prog, ir, sv)
 end
 
-# The first violation that makes this method an error, with the function it is in: its own code, or closures in it
-function bck_first_error(prog::BckProgram, fn::BckFn)
-    for v in fn.violations
-        v.rule === :unsupported || return (fn, v)
-    end
-    for f in prog.fns
-        (f === fn || f.status !== :checked || f.annotated || f.ir === nothing) && continue
-        f.caller === fn || continue
+# Check a method and all that it runs without a signature. Returns the first violation that makes the method an error, with the
+# function it is in: its own code, or a closure, or the model of a function of Base that it calls, no matter how it gets there. A
+# violation in the code of Base itself is no error, but nothing that gets there has a hint, as for everything that is not proven.
+function bck_first_error!(prog::BckProgram, fn::BckFn)
+    bck_solve!(prog)
+    parts = BckFn[fn]
+    first_ = nothing
+    i = 1
+    while i <= length(parts)
+        f = parts[i]
+        i += 1
         bck_check!(prog, f)
-        for v in f.violations
-            v.rule === :unsupported || return (f, v)
+        if first_ === nothing && (f === fn || f.status === :model || f.status === :checked && (f.caller === fn || bck_is_generated((f.mi::MethodInstance).def::Method)))
+            for v in f.violations
+                v.rule === :unsupported || (first_ = (f, v); break)
+            end
+        end
+        for b in f.blocks, op in b.ops
+            (op.kind === OP_CALL || op.kind === OP_SPAWN || op.kind === OP_FIN) || continue
+            g = op.fn::BckFn
+            g.status === :trusted || g.annotated || g.ir === nothing || contains_is(parts, g) || push!(parts, g)
         end
     end
-    return nothing
+    first_ === nothing && bck_spread!(prog)
+    return first_
+end
+
+# The checks found violations, so the functions that have them are not proven, and neither are those that call them
+function bck_spread!(prog::BckProgram)
+    changed = true
+    while changed
+        changed = false
+        for i = length(prog.fns):-1:1
+            fn = prog.fns[i]
+            fn.status === :trusted || (changed |= bck_signature!(fn))
+        end
+    end
+    return
+end
+
+# The violation for which the compiler would replace the code of `mi` by an error. This does the same as `borrowck_pass!`, with the code
+# that the compiler has at that point. `borrowck_program` infers more precisely, and may not see code that the compiler takes as reachable.
+function bck_compiled_error(mi::MethodInstance, world::UInt)
+    ir, rt = typeinf_ircode(NativeInterpreter(world), mi, "CC: COMPACT_1")
+    prog = BckProgram(BorrowInterpreter(world))
+    fn = bck_callee!(prog, mi, :call, nothing, 0)
+    ir === nothing && return (fn, BckViolation(:unsupported, "the compiler cannot infer this method", 0, 0))
+    bck_extract!(prog, fn, ir, rt)
+    return bck_first_error!(prog, fn)
+end
+
+# Add those errors that `prog` does not have, for every method with a signature that the program may run
+function bck_add_compiled_errors!(prog::BckProgram, world::UInt)
+    seen = IdSet{Any}() # those that need no other look
+    todo = MethodInstance[]
+    for f in prog.fns
+        f.annotated && f.status === :checked || continue
+        mi = f.mi::MethodInstance
+        any(v -> v.rule !== :unsupported, f.violations) ? push!(seen, mi) : push!(todo, mi)
+    end
+    # For some calls, code is used that was compiled for more types than those of the call, as if the arguments had `@nospecialize`. This
+    # only follows the calls in such code. What it does is what the code for the types of the call does, which was checked. A function of
+    # Base that calls one with a signature has to know it, and then the types at run time decide.
+    wide = BckProgram(BorrowInterpreter(world))
+    add!(fn::BckFn) = begin
+        mi = fn.mi
+        (fn.status === :trusted || mi === nothing || bck_is_base(mi.def::Method)) && return
+        w = bck_compiled_instance(mi)
+        w === mi || bck_callee!(wide, w, :call, nothing, 0)
+        nothing
+    end
+    foreach(add!, prog.fns)
+    i = 1
+    while i <= length(wide.fns)
+        f = wide.fns[i]
+        if i > 500
+            bck_violation!(prog.fns[1], :unsupported, 0, "the functions that code is compiled for are too many, or have no end")
+            break
+        end
+        f.done || bck_extract!(wide, f)
+        f.annotated && f.status === :checked && push!(todo, f.mi::MethodInstance)
+        add!(f)
+        i += 1
+    end
+    for mi in todo
+        mi in seen && continue
+        push!(seen, mi)
+        r = bck_compiled_error(mi, world)
+        r === nothing && continue
+        f, v = r
+        empty!(f.violations); empty!(f.lints); empty!(f.hints)
+        push!(f.violations, v)
+        push!(prog.fns, f)
+    end
+    return
+end
+# The instance whose code a call of `mi` runs, unless it is inlined
+function bck_compiled_instance(mi::MethodInstance)
+    m = mi.def::Method
+    t = get_compileable_sig(m, mi.specTypes, mi.sparam_vals)
+    (t === nothing || t === mi.specTypes) && return mi
+    return specialize_method(m, t, typeintersect_env(t, m.sig)[2])
 end
 
 function bck_line(fn::BckFn, idx::Int)
@@ -4167,6 +4253,7 @@ function borrowck_program(mi::MethodInstance, world::UInt)
     for f in prog.fns
         f.status === :trusted || f.ir === nothing || bck_check!(prog, f)
     end
+    bck_spread!(prog)
     JLOptions().check_bounds == 2 &&
         bck_violation!(fn, :bounds, 0, "Julia was started with `--check-bounds=no`")
     for (P, f, idx) in prog.views
@@ -4182,5 +4269,6 @@ function borrowck_program(mi::MethodInstance, world::UInt)
         f.status === :trusted || f.ir === nothing || bck_lint!(prog, f, marker)
         bck_place_hints!(prog, f)
     end
+    bck_add_compiled_errors!(prog, world)
     return prog, fn
 end
