@@ -1,20 +1,23 @@
 # Borrow checker
 
+!!! warning "Experimental"
+    The borrow checker is experimental, and its interface and rules may change. The guarantee below is a goal, and is **not
+    reached yet**. Code that the checker accepts, with or without the verified checker, may still release memory that is in use,
+    race, or be unsafe in another way, because of bugs in the checker. Reviews so far have each found such errors. Do not use it
+    where correctness matters. See also [Known gaps](@ref borrowck-known-gaps).
+
 The borrow checker is a static analysis on top of the garbage collector. In checked code it also hints to the
 collector where an object is dead, so that it can be cleared before the next collection. It does not change how
-unannotated code is compiled or run. Its purpose is this guarantee:
+unannotated code is compiled or run. Its goal is this guarantee:
 
 > A fully borrow-annotated program with no borrow violations can be proven memory safe at compile time.
 
-This document defines each word of that sentence. It is the contract between the compiler pass
+This document defines each word of that sentence, and describes how the checker is meant to work. Where it says that something is
+safe, valid or cannot happen, this is the intention, and the implementation may differ. It is the contract between the compiler pass
 (`Compiler/src/ssair/borrowck.jl`), the library (`base/borrowck.jl`) and the proof (`proof/borrowck`). The operations,
 the rules in their exact form and the file format are in `Compiler/src/ssair/borrowck_format.md`. If the parts
 disagree, the most restrictive one applies until the text is corrected. Examples with the expected verdicts are in
 `test/borrowck`.
-
-!!! warning
-    The implementation does not keep this promise yet. There are programs that are reported as `proven`, or accepted
-    by the compiler, and still read an array that was released, or race. See [Known gaps](@ref borrowck-known-gaps).
 
 ## Memory safe
 
@@ -125,7 +128,7 @@ not for memory safety, and are not part of the certificate.
 * A checked `@borrowck` or `@own` method that has a violation throws a `BorrowCheckError` when called. Violations in its closures
   and in inferred functions that it calls count as its own. It does not matter how the closure is called: `map(f, xs)` is checked through
   the model of `map`, and a violation that only shows in the model, because it calls `f` twice, is one of the method. A violation in
-  a function of a library that is not a model does not make the method throw. But the function then counts as unknown, which prevents a proof, and hints
+  a function of a library that is not a model does not make the method throw. But the function then counts as unknown, which `check_program` reports, and which prevents hints
   for all that it gets. `unsupported` alone does not have the effect either.
 * The compiler does this, so methods that it does not optimize
   are not rejected, and get no hints: those run with `--compile=min` or `--compile=no`, or in a module with these options or
@@ -148,7 +151,7 @@ elements, so that `n` elements are known to be valid if `n` is a literal.
 
 Trusted functions, and Base itself, take for granted that a value has what its constructor makes sure of: that the last
 element of a `StepRange` is one of its elements, that the fields of an `IOBuffer` belong together. The types do not say so. So
-the checker accepts only what is known to keep this. Everything else is `unsupported`: it prevents the proof, and the method
+the checker accepts only what is known to keep this. Everything else is `unsupported`: `check_program` rejects the program, and the method
 gets no hints, but it can be called. The messages start with a fixed phrase, so that refusals can be counted:
 
 | phrase | refused | accepted |
@@ -185,9 +188,16 @@ annotated if every reachable method is one of:
 * **trusted**: marked `@own trusted=:reason`, or in the audited table in `base/borrowck.jl`. Its signature is an
   axiom, and every report lists each one that is used.
 
-`check_program(f, types)` runs without executing `f` and returns a report: `proven`, or `not proven` with the
-violations. It is only `proven` if the verified checker accepted the certificate. Without that checker the report says
-`not verified`. The caller of the entry point has the obligations of its signature. The result holds for the world age
+`check_program(f, types)` runs without executing `f` and returns a report with a `status`:
+
+| status | text | meaning |
+|:--|:--|:--|
+| `:no_violations` | no violations found | the compiler's own checker found no violations, and the verified checker accepted the certificate |
+| `:not_verified` | not verified | the compiler's own checker found no violations. The verified checker was not used, or did not accept the certificate |
+| `:rejected` | violations found | there are violations, which the report lists |
+| `:rejected` | cannot be checked | likewise, but all of them are `unsupported` |
+
+None of these is a guarantee: that no violations are found does not prove that the program is memory safe. The caller of the entry point has the obligations of its signature. The result holds for the world age
 in which it was checked, and not with `--check-bounds=no`.
 
 ### Trusted functions
@@ -233,7 +243,7 @@ function can call has to be known. What is not known is refused:
   operation, so the method needs a signature, like all others (`bck_converts`). Its result must have the type of its argument.
 
 `stdout` and `stderr` are global variables of the type `IO`. That they are streams of Julia itself which have a lock (a terminal, a file, a
-pipe) is an assumption of the guarantee, like the arguments of the entry point: checked code cannot change them. What `print` and `println`
+pipe) is an assumption of the intended guarantee, like the arguments of the entry point: checked code cannot change them. What `print` and `println`
 call is followed for each of these kinds of streams (`bck_streams`). If other code sets `stdout` to an `IOBuffer`, or to a stream
 of its own, then the verdict does not hold for a program that prints. No array is released early because of it.
 
@@ -293,7 +303,7 @@ same object. This rule, the one for containers under iteration, that for objects
 relies on](@ref borrowck-values), and the one for views of vectors that shrink (`bounds`) are applied by the exporter, which writes `unsupported` for a violation. The theorem about the
 checker does not cover them.
 
-**Not proven**, because there is no operation: dynamic dispatch, `invokelatest`, `eval`, generated functions,
+**Cannot be checked**, because there is no operation: dynamic dispatch, `invokelatest`, `eval`, generated functions,
 `@cfunction`, `llvmcall`, `cglobal`, any `ccall` that is not in the table, `@inbounds` or `boundscheck` off at a call
 or access, `@assume_effects` outside of Base, pointer arithmetic, pointers that come from integers, memory or foreign
 code when they are dereferenced or given to a function, `unsafe_wrap`, `unsafe_pointer_to_objref`, `WeakRef`,
@@ -329,9 +339,9 @@ methods can be called from there:
   same sense, created what they return (*new* results). It contains no parameter, not even a `:move` one: an
   unannotated caller may still use what it passed. For the same reason it contains nothing from `recv` or `join`.
   `drop!` of such a region is checked, but does nothing at run time.
-* **Nothing unknown has seen it.** No statement of the kind "not proven" has a variable of the region as operand.
+* **Nothing unknown has seen it.** No statement that cannot be checked has a variable of the region as operand.
 
-Then a hint is valid in any checked method, whether or not the whole program is proven. It is inserted only on paths
+Then a hint is meant to be valid in any checked method, whether or not the whole program is accepted. It is inserted only on paths
 that return, at the last use, at the start of a block, or at the end of a predecessor if the object is dead already on
 another way into the block. On exceptional paths it is left to the collector, and so is everything that a caught exception may refer to. See
 "Caught exceptions" below.
@@ -401,9 +411,9 @@ What is released there:
   must be in a region that was created here, so a method that grows its argument cannot free the old buffer, but its caller
   can, after the call.
 
-These hints go **beyond what the proof covers**. If the region dies as well, then the hint is a `release` in the typed
+These hints go **beyond what the certificate, and so the theorem, covers**. If the region dies as well, then the hint is a `release` in the typed
 certificate. All others are not in it, and are justified only by the argument above and by the check of the
-optimized code. The certificate without them is still accepted, so `proven` means the same as before, but for a program that
+optimized code. The certificate without them is still accepted, so the theorem applies to it, but it describes a program that
 does not free these buffers early. The abstract machine has no operation for replacing the buffer of an array.
 
 If the `release` operations make the certificate wrong, as when a loop has released one value of the region already, then
@@ -569,7 +579,7 @@ the conditions for replacing the registration above. Its behaviour for unannotat
 Both use the same operations, rules and format.
 
 * The **typed** certificate describes the whole program before inlining, including `drop!` and all hints. It decides
-  whether the program is proven.
+  whether the program is accepted.
 * The **optimized** certificate describes one compiled method that has hints, after all Julia-level passes. It decides
   only whether its hints stay.
 
@@ -585,7 +595,7 @@ They are connected as follows:
 3. Each `release` must have an `ID` that the typed certificate has for the same method, or for one that was inlined
    into it. Hints may be missing or duplicated.
 4. The compiler's own validator checks each hint in the optimized code by itself, and **removes those that it cannot
-   justify**. The others stay. See below. The program is still proven: the typed certificate without some of its `release` operations is
+   justify**. The others stay. See below. The program is still accepted: the typed certificate without some of its `release` operations is
    accepted as well.
 
 The optimized certificate is not written to a file at present, so this second check is not repeated by the verified checker.
@@ -672,7 +682,10 @@ abstract program, for any schedule of the tasks and any behaviour of the collect
 memory-safety error.* The errors are those of the format document. Type confusion is ruled out by the translation
 instead: there is no operation for an access with another type.
 
-The guarantee assumes, and does not prove, that
+So the theorem is about certificates. It says nothing about the part of the compiler that writes them (the exporter), which is not
+verified, and in which errors have been found. An accepted certificate does not prove that the Julia program is memory safe.
+
+The intended guarantee assumes, and nothing here proves, that
 
 * the translation from Julia code to the certificate is faithful, including the kinds of types;
 * inference with its effects, the optimizer, codegen, LLVM, the collector and the C runtime are correct;
@@ -683,14 +696,14 @@ The guarantee assumes, and does not prove, that
 * no C function calls back into Julia code that was not checked, for example a timer that other code gave to libuv, which runs when a task waits;
 * the operating system and the hardware behave.
 
-Each report repeats this, with the trusted functions it used.
+Each report of a program without violations repeats this in short, with the trusted functions it used.
 
 ## [Known gaps](@id borrowck-known-gaps)
 
-Unless it says otherwise, each of these was confirmed with a program that is accepted, most of them with the verdict `proven`. The theorem is about
-certificates, so it does not cover them: here the certificate, or something it takes for granted, is wrong.
+This list is not complete. The theorem is about certificates, so it does not cover a case in which the certificate, or something that
+it takes for granted, is wrong. There may be more programs that are accepted and unsafe.
 
-Not confirmed with a program, but not excluded either:
+These were not confirmed with a program, but are not excluded either:
 
 * **The scheduler.** A task that waits may switch to the task of the scheduler (`wait_forever`). If that one fails, it prints its own error
   to `stderr`. This is the only method whose calls are not looked at. It gets nothing of the program.
@@ -711,7 +724,7 @@ Regions are coarse. These programs are safe but not accepted, or not without a c
 * Parallel loops that share an array.
 
 In this order, these may be added later. Each needs a rule, a proof and an entry here, and none is needed for the
-guarantee: parallel calls that borrow (`par`); accesses that a dominating comparison shows to be in bounds; a proof
+intended guarantee: parallel calls that borrow (`par`); accesses that a dominating comparison shows to be in bounds; a proof
 for hints of single objects and after growth; containers that own their elements; hints for buffers of references, which
 needs the optimized certificate to treat `m.length` as an address.
 
@@ -722,12 +735,12 @@ needs the optimized certificate to treat `m.length` as an address.
 | line | meaning |
 |:--|:--|
 | `# entry: main()` | the entry point |
-| `# verdict: proven` or `rejected` | expected result; `rejected` means not proven, with at least the violation given by the next two lines |
+| `# verdict: no_violations` or `rejected` | expected result; `rejected` is with at least the violation given by the next two lines |
 | `# rule: NAME`, `# at: TEXT` | the rule, and a part of the line that is reported |
 | `# hint: FUNCTION VARIABLE` | there is a hint for the region of this variable in this function. The region of `# no-hint:` has none |
 | `# why:` | the reason |
 
-`test/borrowck/programs/*.jl` are larger programs that are proven, each with mutants that must be rejected. `demo.jl` there runs
+`test/borrowck/programs/*.jl` are larger programs in which no violations are found, each with mutants that must be rejected. `demo.jl` there runs
 the mutants without checks to show what goes wrong, and `bench.jl` measures the hints. See `common.jl` for the format.
 
 `test/borrowck/certificates/*.bck` are certificates with `# verdict: accept` or `reject`. Each rejected one reaches an
