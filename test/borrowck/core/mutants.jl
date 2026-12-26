@@ -28,7 +28,7 @@ struct Mutant
 end
 
 children(n) = something(JS.children(n), ())
-leaves_function(n) = JS.kind(n) in JS.KSet"return continue break" 
+leaves_function(n) = JS.kind(n) in JS.KSet"return continue break"
 function mutants!(out, file, text, n, path)
     k = JS.kind(n)
     if k == JS.K"&&" || k == JS.K"||"
