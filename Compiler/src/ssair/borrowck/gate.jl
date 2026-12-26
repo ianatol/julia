@@ -1,39 +1,633 @@
-# The kernel: decides which statements are allowed. (Package P2 replaces this file. Until then, everything is refused.)
+# The kernel: decides which statements are allowed. `authorize!` is the only function that says yes, by making tickets. Each function here
+# ends with a refusal, and says yes only for an entry of tables.jl, a row or a maker of the table, or a body that is read by the same function.
+
+using Base: binding_kind, fieldindex, has_free_typevars, is_defined_const_binding, isType, lookup_binding_partition,
+    partition_restriction, type_parameter, JLOptions, NUM_EFFECTS_OVERRIDES, PARTITION_KIND_BACKDATED_CONST
+using ..Compiler: compute_trycatch, findall, is_return_type, walk_binding_partition, NUM_IR_FLAGS
 
 mutable struct Kernel
     const world::UInt
     const table::RowTable
     const interp::KernelInterpreter
+    const reading::IdDict{Method,Any}               # what `how_to_read` found
+    const closures::IdDict{Tuple{Int,MethodInstance},Any}   # what `closed` found, by row. All of this is for one world
     ledger::Union{Nothing,Ledger}   # `nothing` until `check` starts, or if a single statement is tested
 end
-Kernel(world::UInt, table::RowTable=RowTable()) = Kernel(world, table, KernelInterpreter(world), nothing)
+Kernel(world::UInt, table::RowTable=RowTable()) =
+    Kernel(world, table, KernelInterpreter(world), IdDict{Method,Any}(), IdDict{Tuple{Int,MethodInstance},Any}(), nothing)
+
+# `concrete_eval_eligible` alone does not stop inference from running a function: after constant propagation it asks this one
+Compiler._concrete_eval_eligible(::KernelInterpreter, @nospecialize(f), ::Compiler.Effects, ::Union{Nothing,Compiler.InferenceProof},
+    ::Compiler.ArgInfo, ::Compiler.AbsIntState) = :none
+
+# For texts. Types and values are not printed, as this may call methods of the user
+name_of(t::DataType) = str(t.name.name)
+name_of(m::Method) = str(m.name, " at ", m.file, ":", m.line)
+
+evidence!(K::Kernel, @nospecialize(e)) = (K.ledger === nothing || push!(K.ledger.evidence, e); nothing)
+
+##########
+# Bodies #
+##########
+
+# The flags of a statement in the source that are promises (`Base.@assume_...`)
+const PROMISE_FLAGS = ((one(UInt32) << NUM_EFFECTS_OVERRIDES) - one(UInt32)) << NUM_IR_FLAGS
 
 # `nothing`, or why the body of this method cannot be read
-readable(m::Method) = refusal(0, :internal, "the kernel is not written yet")
+function readable(m::Method)
+    Base.isdefined(m, :generator) && return refusal(0, :not_readable, NOT_READABLE_GENERATED)
+    Base.isdefined(m, :source) && m.source isa Union{String,CodeInfo} || return refusal(0, :not_readable, NOT_READABLE_NO_SOURCE)
+    Base.isdefined(m, :ccallable) && return refusal(0, :not_readable, NOT_READABLE_CCALLABLE)
+    m.purity == 0 || return refusal(0, :not_readable, NOT_READABLE_PROMISE)
+    for flag in _uncompressed_ir(m).ssaflags
+        flag & PROMISE_FLAGS == 0 || return refusal(0, :not_readable, NOT_READABLE_CALL_PROMISE)
+    end
+    return nothing
+end
+
+# :trusted, `nothing` if the body is read, or a refusal
+function how_to_read(K::Kernel, m::Method)
+    return get!(K.reading, m) do
+        meta = own_meta(m)
+        meta !== nothing && meta.trusted !== nothing ? :trusted : readable(m)
+    end
+end
 
 function kernel_ir(K::Kernel, key::FnKey)
     ir = infer_ir(K.interp, key)
     return ir === nothing ? refusal(0, :inference) : ir
 end
 
-authorize!(K::Kernel, fn::KFn, idx::Int) = refusal(idx, :internal, "the kernel is not written yet")
+# Add a body to the program, if it is not there. Returns `nothing` or a refusal
+function add_body!(K::Kernel, key::FnKey)
+    L = K.ledger
+    L !== nothing && haskey(L.fns, key) && return nothing
+    if L !== nothing
+        length(L.order) < MAX_BODIES || return refusal(0, :too_large, TOO_LARGE_PROGRAM)
+        n = 0
+        for fn in L.order
+            n += fn.key.mi.def === key.mi.def
+        end
+        n < MAX_BODIES_OF_METHOD || return refusal(0, :too_large, TOO_LARGE_METHOD)
+    end
+    ir = kernel_ir(K, key)
+    ir isa Refusal && return ir
+    L === nothing || (add_fn!(L, key, ir).maker = maker_id(K, key.mi))
+    return nothing
+end
+
+function maker_id(K::Kernel, mi::MethodInstance)
+    for maker in K.table.makers
+        maker.method === mi.def && mi.specTypes <: maker.types && return maker.id
+    end
+    return 0
+end
+
+############
+# Operands #
+############
+
+# The value of a global that is constant in this world, or `nothing`
+function constant_global(K::Kernel, ref::GlobalRef)
+    b = convert(Core.Binding, ref)
+    worlds, leaf = walk_binding_partition(b, lookup_binding_partition(K.world, b), K.world, false)
+    k = binding_kind(leaf.partition)
+    is_defined_const_binding(k) && k !== PARTITION_KIND_BACKDATED_CONST || return nothing
+    leaf.depwarn && return nothing          # the access prints
+    return BindingUse(ref, partition_restriction(leaf.partition), worlds)
+end
+
+# A constant that refers to objects that can change is allowed here. `lower!` makes a violation of each use
+constant_ok(@nospecialize(x)) = kind(Core.Typeof(x)) === K_TRACKED || literal_ok(x)
+
+# `nothing`, or why this operand is refused: a phrase. Modules are only allowed as the first argument of `getglobal`
+function operand(K::Kernel, @nospecialize(x), module_ok::Bool=false)
+    x isa Union{SSAValue,Argument} && return nothing
+    phrase = :operand
+    if x isa GlobalRef
+        use = constant_global(K, x)
+        use === nothing && return :global
+        evidence!(K, use)
+        x, phrase = use.value, :global
+    elseif x isa QuoteNode
+        x = x.value
+    elseif x isa Union{Expr,SlotNumber,PhiNode,PiNode,PhiCNode,UpsilonNode,GotoNode,GotoIfNot,ReturnNode,EnterNode,LineNumberNode}
+        return :operand
+    end
+    module_ok && x isa Module && return nothing
+    return constant_ok(x) ? nothing : phrase
+end
+
+function operands(K::Kernel, xs::Vector{Any})
+    for i = 1:length(xs)
+        isassigned(xs, i) || continue       # in phi nodes: not defined on this way
+        phrase = operand(K, xs[i])
+        phrase === nothing || return phrase
+    end
+    return nothing
+end
+
+# Is this the type `Const(T)` or `Type{T}`? Returns `T`, or `nothing`
+function constant_type(@nospecialize(t))
+    t isa Const && return t.val isa Type ? t.val : nothing
+    return isType(t) && !has_free_typevars(t) ? type_parameter(t) : nothing
+end
+
+constant_symbol(@nospecialize(t)) = t isa Const && t.val isa Symbol
+
+##############
+# Statements #
+##############
+
+# The tickets of one statement, or a refusal
+function authorize!(K::Kernel, fn::KFn, idx::Int)
+    ir = fn.ir::IRCode
+    stmt = ir.stmts[idx][:stmt]
+    stmt === nothing && return Ticket[Ticket(idx, T_FORM)]
+    ir.stmts[idx][:flag] & IR_FLAG_INBOUNDS == 0 || return refusal(idx, :bounds)
+    isexpr(stmt, :call) && return authorize_call!(K, fn, idx, stmt)
+    (isexpr(stmt, :new) || isexpr(stmt, :splatnew)) && return authorize_new(K, fn, idx, stmt)
+    phrase = form(K, ir, idx, stmt)
+    phrase === nothing || return refusal(idx, phrase, stmt isa Expr ? str(stmt.head) : str(typeof(stmt)))
+    return Ticket[Ticket(idx, T_FORM)]
+end
+
+is_bool(@nospecialize(x), ir::IRCode) = widenconst(argextype(x, ir)) === Bool
+
+# Statements that are not calls and make no object. `nothing` or a phrase
+function form(K::Kernel, ir::IRCode, idx::Int, @nospecialize(stmt))
+    stmt isa Union{GotoNode,SSAValue,Argument} && return nothing
+    if stmt isa GotoIfNot
+        phrase = operand(K, stmt.cond)
+        phrase === nothing || return phrase
+        return is_bool(stmt.cond, ir) ? nothing : :form
+    end
+    stmt isa ReturnNode && return Core.isdefined(stmt, :val) ? operand(K, stmt.val) : nothing
+    stmt isa Union{PhiNode,PhiCNode} && return operands(K, stmt.values)
+    stmt isa PiNode && return operand(K, stmt.val)
+    stmt isa UpsilonNode && return Core.isdefined(stmt, :val) ? operand(K, stmt.val) : nothing
+    stmt isa EnterNode && return Core.isdefined(stmt, :scope) ? :form : nothing
+    stmt isa GlobalRef && return operand(K, stmt)
+    stmt isa Expr || return :form
+    head, args = stmt.head, stmt.args
+    head === :static_parameter && return nothing
+    (head === :leave || head === :pop_exception) && return only_tokens(ir, args) ? nothing : :form
+    head === :throw_undef_if_not && return length(args) == 2 && operand(K, args[2]) === nothing && is_bool(args[2], ir) ? nothing : :form
+    head === :the_exception && return only_inspected(ir, idx) ? nothing : :form
+    # Counts as true: no `@inbounds` is accepted anywhere above it
+    head === :boundscheck && return isempty(args) || length(args) == 1 && args[1] === true ? nothing : :form
+    head === :meta && return has_promise(args) ? :form : nothing
+    head === :code_coverage_effect && return nothing
+    head === :loopinfo && return !isempty(args) && args[1] === Base.Symbol("julia.simdloop") &&
+        (length(args) == 1 || length(args) == 2 && args[2] === nothing) ? nothing : :form
+    return :form
+end
+
+# `:leave` and `:pop_exception` refer to the start of a handler
+function only_tokens(ir::IRCode, args::Vector{Any})
+    for x in args
+        x === nothing && continue
+        x isa SSAValue && ir.stmts[x.id][:stmt] isa EnterNode || return false
+    end
+    return true
+end
+
+function has_promise(args::Vector{Any})
+    for x in args
+        (x === :purity || isexpr(x, :purity)) && return true
+    end
+    return false
+end
+
+# Is the value of this statement only the first argument of `isa` and `typeof`?
+function only_inspected(ir::IRCode, idx::Int)
+    value = SSAValue(idx)
+    for i = 1:length(ir.stmts)
+        stmt = ir.stmts[i][:stmt]
+        for use in Compiler.userefs(stmt)
+            use[] === value || continue
+            isexpr(stmt, :call) || return false
+            f = singleton_type(argextype(stmt.args[1], ir))
+            (f === isa || f === typeof) && stmt.args[2] === value || return false
+            f === isa && length(stmt.args) == 3 && stmt.args[3] === value && return false
+        end
+    end
+    return true
+end
+
+##########
+# Fields #
+##########
+
+is_index(@nospecialize(t)) = (t = widenconst(t); t === Int || t === Symbol)
+
+# The number of a field that is named by a constant, or 0
+function constant_field(t::DataType, @nospecialize(name))
+    name isa Const || return 0
+    x = name.val
+    x isa Symbol && return Int(fieldindex(t, x, false))
+    return x isa Int && 1 <= x <= fieldcount(t) ? x : 0
+end
+
+function field_ok(@nospecialize(t), @nospecialize(name), write::Bool)
+    t isa DataType && isconcretetype(t) || return false
+    is_index(name) || return false
+    t <: Union{Tuple,NamedTuple} && return !write
+    i = constant_field(t, name)
+    if !ismutabletype(t)
+        write && return false
+        has_pointer(t) && return false
+        return !is_julia_type(t) || !(t <: Union{Type,Base.SubArray,Base.SubString})
+    end
+    i == 0 && return false
+    if is_julia_type(t)
+        for (T, field) in MUTABLE_FIELDS
+            t <: T && fieldname(t, i) === field && return true
+        end
+        return false
+    end
+    return !has_pointer(t) && !isfieldatomic(t, i)
+end
+
+function all_fields_ok(@nospecialize(t), @nospecialize(name), write::Bool)
+    for u in uniontypes(widenconst(t))
+        field_ok(u, name, write) || return false
+    end
+    return true
+end
+
+# The third argument of `getfield`
+function is_checked(ir::IRCode, o::Operand)
+    o.type isa Const && return o.type.val === true
+    return o.elt == 0 && o.x isa SSAValue && isexpr(ir.stmts[o.x.id][:stmt], :boundscheck)
+end
+
+###############
+# New objects #
+###############
+
+function authorize_new(K::Kernel, fn::KFn, idx::Int, stmt::Expr)
+    ir = fn.ir::IRCode
+    phrase = operands(K, stmt.args)
+    phrase === nothing || return refusal(idx, phrase)
+    t = isempty(stmt.args) ? nothing : constant_type(argextype(stmt.args[1], ir))
+    t isa DataType && isconcretetype(t) && !isprimitivetype(t) || return refusal(idx, :new, "the type is not known, or has no fields")
+    given = length(stmt.args) - 1
+    if stmt.head === :splatnew
+        given == 1 || return refusal(idx, :new, name_of(t))
+        T = widenconst(argextype(stmt.args[2], ir))
+        T isa DataType && T <: Tuple && isconcretetype(T) || return refusal(idx, :new, "the fields are not known")
+        given = fieldcount(T)
+    end
+    # The compiler does not test if one of the first fields is missing, as no constructor can leave it out
+    datatype_min_ninitialized(t) <= given <= fieldcount(t) || return refusal(idx, :new, str(name_of(t), " with ", given, " fields"))
+    for i = (given + 1):fieldcount(t)
+        allocatedinline(fieldtype(t, i)) && return refusal(idx, :new, str("field ", i, " of ", name_of(t), " is missing"))
+    end
+    t <: Tuple && return Ticket[Ticket(idx, T_FORM)]
+    fieldcount(t) == 0 && issingletontype(t) && return Ticket[Ticket(idx, T_FORM)]
+    !is_julia_type(t) && !is_opaque(t) && !has_pointer(t) && return Ticket[Ticket(idx, T_FORM)]
+    for maker in K.table.makers
+        maker.id == fn.maker && maker.makes === t.name && return Ticket[Ticket(idx, 0, T_MAKER, maker.id, nothing)]
+    end
+    return refusal(idx, :new, name_of(t))
+end
+
+#########
+# Calls #
+#########
+
+function authorize_call!(K::Kernel, fn::KFn, idx::Int, stmt::Expr)
+    ir = fn.ir::IRCode
+    isempty(stmt.args) && return refusal(idx, :form)
+    is_getglobal = singleton_type(argextype(stmt.args[1], ir)) === getglobal
+    for i = 1:length(stmt.args)
+        phrase = operand(K, stmt.args[i], i == 2 && is_getglobal)
+        phrase === nothing || return refusal(idx, phrase, str("operand ", i))
+    end
+    ops = call_operands(ir, stmt)
+    ops === nothing && return refusal(idx, :builtin, "the arguments of `f(x...)` are not known")
+    f = singleton_type(ops[1].type)
+    if f isa IntrinsicFunction
+        intrinsic_ok(f, ops) || return refusal(idx, :intrinsic, str(f))
+        return Ticket[Ticket(idx, T_INTRINSIC)]
+    elseif f isa Builtin
+        phrase = builtin(K, ir, idx, f, ops)
+        phrase === nothing || return refusal(idx, phrase, str(f))
+        return Ticket[Ticket(idx, T_BUILTIN)]
+    end
+    types = Any[dispatch_type(o.type) for o in ops]
+    for (g, m) in EXACT_FORMS
+        f === g || continue
+        match = length(ops) == 3 ? only_match(K, types) : nothing
+        match !== nothing && match.method === m || return refusal(idx, :no_method, str("the compiler does not call another method of ", f))
+        return Ticket[Ticket(idx, T_FORM)]
+    end
+    (contains(COMPILER_KNOWS, f) || is_return_type(f)) && return refusal(idx, :form, str("a call of ", f))
+    cases = split_cases(types)
+    cases === nothing && return refusal(idx, :cases)
+    tickets = Ticket[]
+    for n = 1:length(cases)
+        r = authorize_case!(K, fn, idx, n, cases[n], ops)
+        r isa Refusal && return r
+        push!(tickets, r)
+    end
+    return tickets
+end
+
+# `nothing` or a phrase
+function builtin(K::Kernel, ir::IRCode, idx::Int, @nospecialize(f), ops::Vector{Operand})
+    nargs = length(ops) - 1
+    for rule in BUILTINS
+        rule.f === f || continue
+        rule.min <= nargs <= rule.max || return :builtin
+        c = rule.condition
+        c === B_ANY && return nothing
+        t = ops[2].type
+        c === B_BOOL && return widenconst(t) === Bool ? nothing : :builtin
+        if c === B_GETFIELD
+            nargs == 2 || is_checked(ir, ops[4]) || return :field
+            return all_fields_ok(t, ops[3].type, false) ? nothing : :field
+        end
+        c === B_SETFIELD && return all_fields_ok(t, ops[3].type, true) ? nothing : :field
+        if c === B_ISDEFINED
+            t = widenconst(t)
+            return isconcretetype(t) && t !== Module && ops[3].type isa Const && is_index(ops[3].type) ? nothing : :builtin
+        end
+        c === B_TYPE && return constant_type(ir.stmts[idx][:type]) === nothing ? :builtin : nothing
+        c === B_SIZEOF && return constant_type(t) !== nothing || kind(t) === K_PLAIN ? nothing : :builtin
+        if c === B_GLOBAL
+            t isa Const && t.val isa Module && constant_symbol(ops[3].type) || return :global
+            return operand(K, GlobalRef(t.val, ops[3].type.val))
+        end
+        c === B_BARRIER && return constant_symbol(t) ? nothing : :builtin
+        return :builtin
+    end
+    return :builtin
+end
+
+function intrinsic_ok(f::IntrinsicFunction, ops::Vector{Operand})
+    nargs = length(ops) - 1
+    nargs >= 1 || return false
+    for rule in INTRINSICS
+        rule.f === f || continue
+        nargs == rule.nargs || return false
+        t = widenconst(ops[2].type)
+        isconcretetype(t) || return false
+        c = rule.condition
+        t <: (c === I_FLOAT ? PlainFloat : c === I_LOGIC ? Union{PlainInt,Bool} : PlainInt) || return false
+        if c === I_SHIFT
+            u = widenconst(ops[3].type)
+            return isconcretetype(u) && u <: PlainInt
+        end
+        for i = 3:length(ops)
+            widenconst(ops[i].type) === t || return false
+        end
+        c === I_DIV || return true
+        d = ops[3].type
+        return d isa Const && d.val != 0 && d.val != -1
+    end
+    nargs == 2 || return false
+    to, from = constant_type(ops[2].type), widenconst(ops[3].type)
+    to !== nothing && isconcretetype(to) && isconcretetype(from) || return false
+    for rule in CONVERSIONS
+        rule.f === f && to <: rule.to && from <: rule.from || continue
+        a, b = Core.sizeof(to), Core.sizeof(from)
+        rule.size === S_ANY && return true
+        rule.size === S_SMALLER && return a < b
+        rule.size === S_EQUAL && return a == b
+        rule.size === S_LARGER && return a > b
+        return false
+    end
+    return false
+end
+
+# The only method for these types, or `nothing`
+function only_match(K::Kernel, types::Vector{Any})
+    sig = Tuple{types...}
+    r = findall(sig, method_table(K.interp); limit=1)
+    r !== nothing && length(r.matches) == 1 && !r.ambig || return nothing
+    match = r.matches[1]::MethodMatch
+    match.fully_covers || return nothing
+    evidence!(K, Lookup(sig, match.method, r.valid_worlds))
+    return match
+end
+
+function all_concrete(types::Vector{Any})
+    for t in types
+        t !== Union{} && (isdispatchelem(t) || isType(t) && !has_free_typevars(t)) || return false
+    end
+    return true
+end
+
+# One case of a call: a ticket, or a refusal
+function authorize_case!(K::Kernel, fn::KFn, idx::Int, n::Int, types::Vector{Any}, ops::Vector{Operand})
+    sig = Tuple{types...}
+    all_concrete(types) || return refusal(idx, :not_concrete, "", sig)
+    match = only_match(K, types)
+    match === nothing && return refusal(idx, :no_method, "", sig)
+    m, mi = match.method, specialize_method(match)
+    has_row = false
+    for row in K.table.rows
+        row.method === m || continue
+        has_row = true
+        mi.specTypes <: row.types && return authorize_row(K, fn, idx, n, types, row, mi)
+    end
+    has_row && return refusal(idx, :types, "", mi.specTypes)
+    how = how_to_read(K, m)
+    how === :trusted && return Ticket(idx, n, T_TRUSTED, 0, FnKey(mi))
+    if how isa Refusal
+        for need in K.table.needs
+            need.method === m && return refusal(idx, :needs, need.text, mi.specTypes)
+        end
+        return Refusal(Int32(idx), how.phrase, how.text, mi.specTypes)
+    end
+    key = FnKey(mi, constants(ops, m))
+    r = add_body!(K, key)
+    r isa Refusal && return Refusal(Int32(idx), r.phrase, r.text, mi.specTypes)
+    return Ticket(idx, n, T_BODY, 0, key)
+end
+
+# The arguments that are constant symbols, without those that go into the vararg argument
+function constants(ops::Vector{Operand}, m::Method)
+    consts = Any[]
+    for i = 1:length(ops)
+        t = ops[i].type
+        constant_symbol(t) && (i < Int(m.nargs) || !m.isva) && push!(consts, (i, t.val))
+    end
+    return (consts...,)
+end
+
+function authorize_row(K::Kernel, fn::KFn, idx::Int, n::Int, types::Vector{Any}, row::Row, mi::MethodInstance)
+    for i = 1:length(types)
+        row_mode(row, i) !== MODE_VALUE || kind(types[i]) !== K_TRACKED ||
+            return refusal(idx, :types, str("argument ", i, " is not a plain value"), mi.specTypes)
+    end
+    for (premise, i) in row.premises
+        premise_ok(fn, idx, types, premise, i) || return refusal(idx, :premise, "", mi.specTypes)
+    end
+    why = closed(K, row, mi)
+    why === nothing || return refusal(idx, :closure, why, mi.specTypes)
+    return Ticket(idx, n, T_ROW, row.id, FnKey(mi))
+end
+
+function premise_ok(fn::KFn, idx::Int, types::Vector{Any}, premise::UInt8, i::Int)
+    if premise === P_ANY_BITS
+        t = types[i]
+        isType(t) && (t = type_parameter(t))
+        return t isa DataType && t <: Array && any_bits(t.parameters[1])
+    elseif premise === P_IN_HANDLER
+        info = compute_trycatch(fn.ir::IRCode)
+        return info !== nothing && info.handler_at[idx][2] != 0
+    end
+    return false
+end
+
+################
+# Audited code #
+################
+
+# Does the code of this instance of an audited method only reach what the audit has read? `nothing`, or why not
+function closed(K::Kernel, row::Row, mi::MethodInstance)
+    return get!(() -> walk_closed(K, row, mi), K.closures, (row.id, mi))
+end
+
+function walk_closed(K::Kernel, row::Row, mi::MethodInstance)
+    todo = Tuple{Row,MethodInstance}[(row, mi)]
+    done = 0
+    while done < length(todo)
+        done += 1
+        done <= MAX_BODIES || return "too much code"
+        row, mi = todo[done]
+        ir = infer_ir(K.interp, FnKey(mi))
+        ir === nothing && return str("no code for ", name_of(mi.def))
+        for idx = 1:length(ir.stmts)
+            why = follow!(K, todo, row, mi, ir, ir.stmts[idx][:stmt])
+            why === nothing || return str(why, ", in ", name_of(mi.def))
+        end
+    end
+    return nothing
+end
+
+function follow!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, mi::MethodInstance, ir::IRCode, @nospecialize(stmt))
+    stmt isa Expr || return nothing
+    if stmt.head === :foreigncall
+        for (name, runs_julia) in row.foreign
+            !runs_julia && is_foreign_name(stmt.args[1], name) && return nothing
+        end
+        return "a C function"
+    end
+    stmt.head === :new_opaque_closure && return is_listed(row, mi, :opaque_closure)
+    if stmt.head !== :call
+        for head in QUIET_HEADS
+            stmt.head === head && return nothing
+        end
+        return str("a statement `", stmt.head, "`")
+    end
+    ops = call_operands(ir, stmt)
+    ops === nothing && return is_listed(row, mi, :_apply_iterate)
+    f = singleton_type(ops[1].type)
+    if f isa IntrinsicFunction
+        contains(QUIET_INTRINSICS, f) && return nothing
+        for rule in INTRINSICS
+            rule.f === f && return nothing
+        end
+        for rule in CONVERSIONS
+            rule.f === f && return nothing
+        end
+        return str("a call of ", f)
+    elseif f isa Builtin
+        contains(QUIET_BUILTINS, f) && return nothing
+        for (name, what) in LISTED_BUILTINS
+            Base.isdefined(Core, name) && getglobal(Core, name) === f && return is_listed(row, mi, what)
+        end
+        return str("a call of ", f)
+    end
+    cases = split_cases(Any[dispatch_type(o.type) for o in ops])
+    cases === nothing && return is_listed(row, mi, :dynamic)
+    for types in cases
+        match = all_concrete(types) ? only_match(K, types) : nothing
+        if match === nothing
+            why = is_listed(row, mi, :dynamic)
+            why === nothing || return why
+            continue
+        end
+        why = follow_method!(K, todo, row, match.method, specialize_method(match))
+        why === nothing || return why
+    end
+    return nothing
+end
+
+function follow_method!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, m::Method, mi::MethodInstance)
+    has_method(row.below, m) || return str("the method ", name_of(m))
+    next = row
+    for r in K.table.rows
+        r.method === m && mi.specTypes <: r.types || continue
+        # A row of its own is audited for itself, so its code is compared with its own record
+        isempty(r.premises) || has_method(row.needs, m) || return str("a condition of ", name_of(m))
+        next = r
+    end
+    for (r, i) in todo
+        r.id == next.id && i === mi && return nothing
+    end
+    push!(todo, (next, mi))
+    return nothing
+end
+
+function has_method(ms::Vector{Method}, m::Method)
+    for x in ms
+        x === m && return true
+    end
+    return false
+end
+
+function is_listed(row::Row, mi::MethodInstance, what::Symbol)
+    for (m, w) in row.listed
+        m === mi.def && w === what && return nothing
+    end
+    return str("a call that cannot be followed (", what, ")")
+end
+
+# The first argument of `:foreigncall` is `(:name,)` or `(:name, library)`. A record has this text, or only the name if there is no library
+function is_foreign_name(@nospecialize(x), name::String)
+    isexpr(x, :tuple) || return false
+    for y in x.args
+        y isa Union{QuoteNode,String,Symbol,GlobalRef} || return false
+    end
+    str(x) == name && return true
+    return length(x.args) == 1 && x.args[1] isa QuoteNode && str(x.args[1].value) == name
+end
+
+###############
+# The program #
+###############
 
 function check(world::UInt, mi::MethodInstance, table::RowTable=ROW_TABLE[])
     K = Kernel(world, table)
     key = FnKey(mi)
     L = K.ledger = Ledger(world, key, table)
-    ir = kernel_ir(K, key)
-    fn = add_fn!(L, key, ir isa IRCode ? ir : nothing)
-    if ir isa Refusal
-        push!(fn.refusals, ir)
+    JLOptions().check_bounds == 2 && push!(L.refusals, refusal(0, :setup, "`--check-bounds=no`"))
+    r = mi.def isa Method ? readable(mi.def) : refusal(0, :not_readable, NOT_READABLE_NO_SOURCE)
+    r === nothing && (r = add_body!(K, key))
+    if r isa Refusal
+        push!(add_fn!(L, key, nothing).refusals, r)
         return L
     end
-    for idx = 1:length(ir.stmts)
-        r = authorize!(K, fn, idx)
-        if r isa Refusal
-            push!(fn.refusals, r)
-        else
-            append!(fn.tickets, r)
+    done = 0
+    while done < length(L.order)
+        done += 1
+        fn = L.order[done]
+        for idx = 1:length((fn.ir::IRCode).stmts)
+            r = authorize!(K, fn, idx)
+            if r isa Refusal
+                push!(fn.refusals, r)
+                if r.phrase === :too_large
+                    push!(L.refusals, r)
+                    return L
+                end
+            else
+                append!(fn.tickets, r)
+            end
         end
     end
     return L
