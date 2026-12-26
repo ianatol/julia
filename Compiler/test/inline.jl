@@ -894,6 +894,20 @@ let
     @test invoke(Any[10]) === false
 end
 
+# callsite inlining of all union-split cases, even if the first one is inferred as `Any` (#51270)
+@noinline callsite_inline_any(x) = Base.inferencebarrier(x)
+let src = code_typed1((Union{Int,Float64,String},)) do x
+        @inline callsite_inline_any(x)
+    end
+    @test count(isinvoke(:callsite_inline_any), src.code) == 0
+    @test count(iscall((src, Core.compilerbarrier)), src.code) == 3
+end
+let src = code_typed1((Union{Int,Float64,String},)) do x
+        callsite_inline_any(x)
+    end
+    @test count(isinvoke(:callsite_inline_any), src.code) == 3
+end
+
 # test union-split, non-dispatchtuple callsite inlining
 
 @constprop :none @noinline abstract_unionsplit(@nospecialize x::Any) = Base.inferencebarrier(:Any)

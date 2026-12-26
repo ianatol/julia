@@ -173,7 +173,10 @@ function abstract_call_gf_by_type(interp::AbstractInterpreter, @nospecialize(fun
             (; match, edges, needs_mi_edges, call_results, edge_idx) = applicable[state.inferidx]
             local method = match.method
             local sig = match.spec_types
-            if bail_out_call(interp, InferenceLoopState(state.rettype, state.all_effects), sv)
+            # N.B.: A callsite `@inline` applies to all of the matches, but the inliner can only
+            # inline those that have been inferred here
+            if (bail_out_call(interp, InferenceLoopState(state.rettype, state.all_effects), sv) &&
+                !is_stmt_inline(get_curr_ssaflag(sv)))
                 add_remark!(interp, sv, "Call inference reached maximally imprecise information: bailing on doing more abstract inference.")
                 break
             end
