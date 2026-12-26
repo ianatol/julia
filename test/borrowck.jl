@@ -7,17 +7,15 @@ using Test, Random
 using Base: Locked, Owned, checked_pointer, with_lock, ProgramReport
 
 const BC = Base.Compiler
-# If the verified checker was built, then it has to agree
-const VERIFIER = get(ENV, "JULIA_BORROWCK_VERIFY", "")
 
-rules(@nospecialize(f), @nospecialize(tt=())) = unique(v.rule for v in check_program(f, tt; verifier="").violations)
+rules(@nospecialize(f), @nospecialize(tt=())) = unique(v.rule for v in check_program(f, tt).violations)
 function accepted(@nospecialize(f), @nospecialize(tt=()))
-    r = check_program(f, tt; verifier=VERIFIER)
-    ok = isempty(r.violations) && r.status === (isempty(VERIFIER) ? :not_verified : :no_violations)
+    r = check_program(f, tt)
+    ok = isempty(r.violations) && r.status === :no_violations
     ok || show(stderr, MIME("text/plain"), r)
     return ok
 end
-hints(@nospecialize(f), @nospecialize(tt=())) = Set((h.func, h.variable) for h in check_program(f, tt; verifier="").hints)
+hints(@nospecialize(f), @nospecialize(tt=())) = Set((h.func, h.variable) for h in check_program(f, tt).hints)
 getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.rule : rethrow() end
 
 @testset "example $file" for file in filter(endswith(".jl"), readdir(joinpath(@__DIR__, "borrowck")))
@@ -31,10 +29,10 @@ getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.
     Core.eval(mod, :(using Base: Locked, Owned, checked_pointer, with_lock, @own, @borrowck, move, drop!, borrow, borrow_mut))
     Base.include(mod, path)
     entry = Base.invokelatest(getglobal, mod, :main)
-    r = Base.invokelatest(check_program, entry, (); verifier=VERIFIER)
+    r = Base.invokelatest(check_program, entry, ())
     if only(header["verdict"]) == "no_violations"
         @test isempty(r.violations)
-        isempty(VERIFIER) || @test r.status === :no_violations
+        @test r.status === :no_violations
         Base.invokelatest(entry)
     else
         rule, at = Symbol(only(header["rule"])), only(header["at"])
@@ -742,7 +740,7 @@ end
     plain(n) = (a = zeros(n); drop!(a); move(a); borrow_mut(borrow(a))[1])
     @test plain(1) == 0.0
     @borrowck f1() = (v = [1]; m = borrow_mut(v); push!(v, 1); push!(m, 2); length(v))
-    r = check_program(f1; verifier="")
+    r = check_program(f1)
     @test isempty(r.violations) && length(r.lints) == 1
 end
 
@@ -750,7 +748,7 @@ end
     @own trusted=:getpid_has_no_arguments mypid() = ccall(:getpid, Cint, ())
     @borrowck f1() = mypid() > 0
     @test accepted(f1)
-    @test any(t -> t[1] == "mypid" && t[3] == "getpid_has_no_arguments", check_program(f1; verifier="").trusted)
+    @test any(t -> t[1] == "mypid" && t[3] == "getpid_has_no_arguments", check_program(f1).trusted)
     @test f1()
     # callers rely on the signature
     @own trusted=:for_a_test v=:move sink(v::Vector{Int}) = nothing
@@ -760,13 +758,11 @@ end
 
 @testset "reports" begin
     @borrowck f1(n::Int) = (v = zeros(n); v[1] + v[2])
-    r = check_program(f1, (Int,); verifier="")
+    r = check_program(f1, (Int,))
     s = sprint(show, MIME("text/plain"), r)
-    @test occursin("not verified", s) && !occursin("proven", s) && occursin("experimental", s) && occursin("not a guarantee", s)
+    @test occursin("no violations found", s) && !occursin("proven", s) && occursin("experimental", s) && occursin("not a guarantee", s)
     @test occursin("getindex", s)
-    @test startswith(r.certificate, "borrowck 2\nstage typed\nentry ")
-    @test endswith(r.certificate, "end\n")
-    @test check_program(f1, (Int,); verifier="/nonexistent").status === :not_verified
+    @test r.status === :no_violations && r.methods > 0
     @borrowck function f2()
         v = [1, 2]
         w = move(v)
@@ -774,21 +770,15 @@ end
             length(v)
     end
     line = (@__LINE__) - 3 # where the statement starts
-    r = check_program(f2; verifier="")
+    r = check_program(f2)
     err = only(r.violations)
     @test (err.rule, err.func, err.line) == (:use_after_move, "f2", line)
     s = sprint(show, MIME("text/plain"), r)
     @test occursin("`v` is used after", s) && occursin("length(w)", s) && occursin("violations found: 1", s) && !occursin("no violations", s)
     @test occursin("use_after_move", sprint(showerror, err))
     @borrowck f3(v::Vector{Any}) = length(string(v[1]))
-    s = sprint(show, MIME("text/plain"), check_program(f3, (Vector{Any},); verifier=""))
+    s = sprint(show, MIME("text/plain"), check_program(f3, (Vector{Any},)))
     @test occursin("cannot be checked", s) && !occursin("violations found", s)
-    if !isempty(VERIFIER)
-        r = check_program(f1, (Int,); verifier=VERIFIER)
-        s = sprint(show, MIME("text/plain"), r)
-        @test r.status === :no_violations
-        @test occursin("no violations found", s) && occursin("experimental", s) && occursin("not a guarantee", s) && !occursin("proven", s)
-    end
     @test (@check_program f1(3)) == 0.0
     ran = Ref(false)
     @test_throws BorrowCheckError @check_program f2()
@@ -846,7 +836,7 @@ const SUMS = Int[]
 @own ret=:fresh vecfin(n::Int) = (@noinline; x = VecFin(fill(1, n), 1); finalizer(sumfin, x); x)
 @own v=:mut ret=:v vecfin(v::Vector{Int}) = (@noinline; x = VecFin(v, 1); finalizer(sumfin, x); x)
 
-accepted_quietly(@nospecialize(f), @nospecialize(tt)) = isempty(check_program(f, tt; verifier="").violations)
+accepted_quietly(@nospecialize(f), @nospecialize(tt)) = isempty(check_program(f, tt).violations)
 struct Leafy; l::Union{Nothing,Leafy}; r::Union{Nothing,Leafy}; end
 @noinline @borrowck step_(v::Vector{Float64}) = (w = similar(v); for i in eachindex(v); w[i] = v[i] + 1; end; w)
 @borrowck leafy(d::Int) = d == 0 ? Leafy(nothing, nothing) : Leafy(leafy(d - 1), leafy(d - 1))
@@ -1631,7 +1621,6 @@ end
     reverse!(w)
     return isempty(w) ? 0 : w[1] + searchsortedfirst(v, 50) + length(unique(v))
 end
-V="/home/user/julia/proof/borrowck/.lake/build/bin/borrowck-verify"
 @borrowck function chan2(n::Int)
     ch = Channel{Vector{Int}}(2)
     t = Threads.@spawn begin
@@ -1808,7 +1797,7 @@ include("borrowck/programs/common.jl")
     @testset "mutant $(m.name)" for m in p.mutants
         mod = load_program(m.source, joinpath("mutant", p.name * ".jl"))
         f = Base.invokelatest(entry_function, mod, p.entry)
-        r = Base.invokelatest(check_program, f, entry_types(p.entry); verifier="")
+        r = Base.invokelatest(check_program, f, entry_types(p.entry))
         lines = split(m.source, '\n')
         found = [(v.rule, get(lines, v.line, "")) for v in r.violations]
         ok = r.status === :rejected && any(((rule, line),) -> rule === m.rule && occursin(m.at, line), found)
@@ -1943,7 +1932,7 @@ struct Scale; w::Vector{Float64}; end
 @borrowck (c::Scale)(i::Int) = c.w[i] * 2
 
 @testset "calls in Base that are not known" begin
-    messages(@nospecialize(f)) = [v.msg for v in check_program(f, (Int,); verifier="").violations]
+    messages(@nospecialize(f)) = [v.msg for v in check_program(f, (Int,)).violations]
     refused(@nospecialize(f), why) = any(startswith(why), messages(f)) && isempty(hints(f, (Int,)))
     total(a) = sum(x -> x isa Float64 ? x : x.x, a)
     # `f` is refused for this reason, and the array that a method of others keeps is not freed
@@ -2027,7 +2016,7 @@ struct Other; v::Vector{Float64}; end
 @own x=:borrow Base.convert(::Type{Other}, x::Other) = length(x.v)
 
 @testset "conversions by functions of Base" begin
-    messages(@nospecialize(f)) = [v.msg for v in check_program(f, (Int,); verifier="").violations]
+    messages(@nospecialize(f)) = [v.msg for v in check_program(f, (Int,)).violations]
     # `put!`, and `push!` or `pushfirst!` with several values, call `convert` even if the type is right: it is checked as a call
     @borrowck p1(n::Int) = (c = Channel{Boxed}(2); put!(c, Boxed(fill(2.0, n))); b = take!(c); sum(b.v))
     @borrowck p2(n::Int) = (a = Boxed[]; push!(a, Boxed(fill(2.0, n)), Boxed(fill(3.0, n))); sum(a[1].v) + sum(a[2].v))
@@ -2081,7 +2070,7 @@ end
 # In a process without `Test`, so that no package has a stream of its own
 @testset "output to `stdout`" begin
     code = raw"""
-        messages(f) = [v.msg for v in invokelatest(check_program, f, (Int,); verifier="").violations]
+        messages(f) = [v.msg for v in invokelatest(check_program, f, (Int,)).violations]
         check(what, ok) = ok || println(stderr, "FAILED: ", what)
         @borrowck f1(n::Int) = (a = fill(2.0, n); s = 0.0; try s = a[n+1]; catch; println("no such index"); end; s + a[1])
         @borrowck f2(n::Int) = (a = fill(2.0, n); print(n, " ", a[1], '\n'); println(); println("x", n); a[n])
@@ -2401,7 +2390,7 @@ end
     @noinline @borrowck k3(o::Holder, k::Int) = (k > 0 && setv_(o, 7, k); 0)
     @borrowck f3(n::Int) = (o = Holder(fill(4, n)); k3(o, 0); o.v[1])
     for (f, k) in ((f1, k1), (f2, k2), (f3, k3))
-        r = check_program(f, (Int,); verifier=VERIFIER)
+        r = check_program(f, (Int,))
         @test r.status === :rejected && any(v -> v.rule === :read_only, r.violations)
         @test getrule(k, Holder([1, 2]), 5) === :read_only
     end
@@ -2411,7 +2400,7 @@ end
         return f === nothing ? 0 : f isa Function ? 1 : 2
     end
     @borrowck f4(n::Int) = k4(sin, Any[0, 0], n)
-    @test check_program(f4, (Int,); verifier="").status === (getrule(f4, 1) === :none ? :not_verified : :rejected)
+    @test check_program(f4, (Int,)).status === (getrule(f4, 1) === :none ? :no_violations : :rejected)
 end
 
 @testset "violations in closures" begin
@@ -2475,7 +2464,7 @@ end
 
 # Is this rejected, for this reason? `reason` is how the message starts. Methods with a violation have no hints either.
 function refused(reason::String, @nospecialize(f), @nospecialize(tt=()))
-    r = check_program(f, tt; verifier="")
+    r = check_program(f, tt)
     ok = r.status === :rejected && isempty(r.hints) &&
         any(v -> v.rule === :unsupported && (startswith(v.msg, reason) || occursin(": " * reason, v.msg)), r.violations)
     ok || show(stderr, MIME("text/plain"), r)
@@ -2565,7 +2554,7 @@ end
     @test all(f -> refused(why, f, (Locked{Vector{Int}},)), (h1, h2, h3, h4))
     @borrowck h5(l::ReentrantLock) = (@atomic l.havelock = 0x00; 0)
     @borrowck h6(l::ReentrantLock) = (setfield!(l, :havelock, 0x00, :sequentially_consistent); 0)
-    @test check_program(h5, (ReentrantLock,); verifier="").status === :rejected && refused(why, h6, (ReentrantLock,))
+    @test check_program(h5, (ReentrantLock,)).status === :rejected && refused(why, h6, (ReentrantLock,))
     @borrowck h7(c::Channel{Vector{Int}}) = (unlock(c.cond_take.lock); 0)
     @borrowck h8(c::Channel{Vector{Int}}) = (c.sz_max = 1; 0)
     @test refused(why, h7, (Channel{Vector{Int}},)) && refused(why, h8, (Channel{Vector{Int}},))
@@ -2671,8 +2660,8 @@ const LOCKED_BUFFER = Locked(IOBuffer(UInt8[0x61]; read=true, write=true))
     @borrowck f5(v::Vector{UInt8}) = (io = PipeBuffer(v); length(take!(io)))
     @borrowck f6(v::Vector{UInt8}) = (io = Base.GenericIOBuffer{Memory{UInt8}}(v.ref.mem, true, true, true, true, 5, false); 0)
     for f in (f1, f2, f3, f4, f5, f6)
-        @test check_program(f, (Vector{UInt8},); verifier="").status === :rejected
-        @test isempty(check_program(f, (Vector{UInt8},); verifier="").hints)
+        @test check_program(f, (Vector{UInt8},)).status === :rejected
+        @test isempty(check_program(f, (Vector{UInt8},)).hints)
     end
     # or that may be
     why = "a buffer from outside of the program"
@@ -2980,7 +2969,7 @@ end
     @borrowck f7() = sum(getglobal(ModuleGlobals, :big))
     @borrowck f8(c::Bool) = getfield(c ? ModuleGlobals : (big = 1,), :big) isa Int
     for f in (f1, f2, f3, f4, f5, f7)
-        r = check_program(f, (); verifier="")
+        r = check_program(f, ())
         @test unique(v.rule for v in r.violations) == [:shared_state] && all(h -> f === f2 && h.variable == "w", r.hints)
     end
     @test rules(f6, (Int,)) == [:shared_state] && rules(f8, (Bool,)) == [:unsupported]
@@ -3084,7 +3073,7 @@ mutable struct OwnBox; v::Vector{Float64}; end
     @borrowck f14(n::Int) = (b = Ref(n); GC.@preserve b begin; p = convert(Ptr{OwnBits}, pointer_from_objref(b)); x = unsafe_load(p, 1); end; 0.0)
     @borrowck f15(n::Int) = (b = OwnBox(fill(1.0, n)); Base._borrowck_guard(b))
     for (i, f) in enumerate((f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15))
-        r = check_program(f, (Int,); verifier="")
+        r = check_program(f, (Int,))
         ok = r.status === :rejected && any(v -> any(s -> occursin(s, v.msg), ("has no signature", "method of others", "`OWN_POOL`", "dynamic dispatch")), r.violations)
         ok || (println(stderr, "f", i); show(stderr, MIME("text/plain"), r))
         @test ok
@@ -3223,7 +3212,7 @@ end
     @borrowck f10(n::Int) = sum(Base.__safe_getindex.(Ref((1, 2, 3)), [n]))
     @borrowck f11(n::Int) = Base.__safe_getindex(((1, 2, 3), n)...)
     for (i, f) in enumerate((f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11))
-        r = check_program(f, (Int,); verifier="")
+        r = check_program(f, (Int,))
         ok = r.status === :rejected && isempty(r.hints)
         ok || (println(stderr, "f", i); show(stderr, MIME("text/plain"), r))
         @test ok
@@ -3260,7 +3249,7 @@ end
         @own a=:borrow p(a::Vector{Int}) = (x = [1, 2, 3]; r(x) + length(a))
         @borrowck h(n::Int) = (y = [1, 2, n]; p(y))
         k(n::Int) = h(n)
-        println(g(false), " ", [check_program(f, t; verifier="").status for (f, t) in ((g, (Bool,)), (p, (Vector{Int},)), (h, (Int,)), (k, (Int,)))])
+        println(g(false), " ", [check_program(f, t).status for (f, t) in ((g, (Bool,)), (p, (Vector{Int},)), (h, (Int,)), (k, (Int,)))])
         # an accepted one with a hint
         @borrowck big(n::Int) = (v = fill(1.0, n); s = sum(v); w = fill(2.0, n); s + sum(w))
         b1(n) = @inline(big(n)) + 1
@@ -3330,7 +3319,7 @@ end
 end
 
 @testset "division without a check" begin
-    unchecked(f, tt) = any(v -> v.rule === :unsupported && occursin("does not check the divisor", v.msg), check_program(f, tt; verifier="").violations)
+    unchecked(f, tt) = any(v -> v.rule === :unsupported && occursin("does not check the divisor", v.msg), check_program(f, tt).violations)
     for (i, op) in enumerate((:sdiv_int, :udiv_int, :srem_int, :urem_int))
         name(k) = Symbol(:unchecked_division, k, i)
         op = GlobalRef(Core.Intrinsics, op)
@@ -3358,7 +3347,7 @@ mutable struct AtomicName; @atomic s::String; @atomic n::Int; end
         load = @eval @borrowck $(Symbol(:load_atomic, i))(a::AtomicName) = length(getfield(a, :s, $q))
         store = @eval @borrowck $(Symbol(:store_atomic, i))(a::AtomicName, n::Int) = (setfield!(a, :s, repeat("x", n), $q); nothing)
         @test order in (:acquire, :sequentially_consistent) ? accepted(load, (AtomicName,)) : refused(why, load, (AtomicName,))
-        @test (order in (:release, :sequentially_consistent)) != any(v -> startswith(v.msg, why), check_program(store, (AtomicName, Int); verifier="").violations)
+        @test (order in (:release, :sequentially_consistent)) != any(v -> startswith(v.msg, why), check_program(store, (AtomicName, Int)).violations)
     end
     @borrowck f1(a::AtomicName, o::Symbol) = length(getfield(a, :s, o))
     @test refused(why, f1, (AtomicName, Symbol))
@@ -3385,7 +3374,7 @@ end
 
 @testset "`get!` with a function as the first argument" begin
     @borrowck f1(id::IdDict{Any,Any}, n::Int) = (d = Dict{Int,Int}(1 => n); get!(id, d, 1); nothing)
-    @test check_program(f1, (IdDict{Any,Any}, Int); verifier="").status === :rejected
+    @test check_program(f1, (IdDict{Any,Any}, Int)).status === :rejected
     @borrowck g1(n::Int) = (d = Dict{Int,Vector{Int}}(); push!(get!(Vector{Int}, d, 2), n); get!(() -> [n], d, 3)[1] + length(d))
     @test accepted(g1, (Int,)) && g1(5) == 7
 end

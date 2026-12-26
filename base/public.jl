@@ -126,7 +126,6 @@ public
     ProgramReport,
     checked_pointer,
     with_lock,
-    write_certificate,
 
 # Macros
     @assume_effects,

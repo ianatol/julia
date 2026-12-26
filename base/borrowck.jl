@@ -378,7 +378,7 @@ end
 ####################
 
 # The compiler inserts calls of these where it has concluded that an object is dead. `id` is the number of the hint in the
-# certificate. The extra operand of the foreign call is a root of a constant, which has no effect; it keeps the number.
+# method. The extra operand of the foreign call is a root of a constant, which has no effect; it keeps the number.
 # `_release_hint` is for arrays that were allocated by the method or a callee, and `_release_large_hint` for those in fields.
 # Memory of at most 2000 bytes is in one cell of a pool with its header. That is freed for more than 500 bytes, below which it does not pay off.
 for f in (:_release_hint, :_release_large_hint)
@@ -924,14 +924,12 @@ The result of [`check_program`](@ref).
 !!! warning
     This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
 
-- `status`: `:no_violations` if no violations were found and the verified checker accepted the certificate, `:not_verified` if
-  no violations were found, but only by the compiler's own checker, or `:rejected` if there are violations, or code that cannot
-  be checked. None of these is a guarantee.
+- `status`: `:no_violations` if no violations were found, or `:rejected` if there are violations, or code that cannot
+  be checked. Neither is a guarantee: nothing about the checker is proven.
 - `violations`: a vector of [`BorrowCheckError`](@ref).
 - `lints`: likewise, for what has nothing to do with memory safety.
 - `trusted`: the functions whose signatures were taken for granted, as tuples of name, argument types and reason.
 - `hints`: where objects are cleared before the next collection, as named tuples `(; func, variable, line, finalizer)`.
-- `certificate`: the text that the verified checker reads.
 """
 struct ProgramReport
     entry::String
@@ -941,8 +939,6 @@ struct ProgramReport
     trusted::Vector{Tuple{String,Any,String}}
     hints::Vector{@NamedTuple{func::String, variable::String, line::Int, finalizer::Bool}}
     methods::Int
-    certificate::String
-    verifier::String
 end
 
 function show(io::IO, r::ProgramReport)
@@ -953,11 +949,6 @@ function show(io::IO, ::MIME"text/plain", r::ProgramReport)
     print(io, r.entry, ": ")
     if r.status === :no_violations
         printstyled(io, "no violations found"; color=:green, bold=true)
-        print(io, " (the verified checker accepted the certificate)")
-    elseif r.status === :not_verified
-        printstyled(io, "not verified"; color=:yellow, bold=true)
-        print(io, ": no violations found by the unverified checker")
-        isempty(r.verifier) || print(io, "\n  the verified checker says: ", r.verifier)
     elseif all(v -> v.rule === :unsupported, r.violations)
         printstyled(io, "cannot be checked"; color=:red, bold=true)
         print(io, ", ", length(r.violations), length(r.violations) == 1 ? " reason" : " reasons")
@@ -985,8 +976,8 @@ function show(io::IO, ::MIME"text/plain", r::ProgramReport)
         end
     end
     if r.status !== :rejected
-        print(io, "\n  This relies on the compiler, the collector and the runtime, on the translation to the certificate, on the",
-                  "\n  caller of the entry point, and on these signatures:")
+        print(io, "\n  This relies on the checker, the compiler, the collector and the runtime, on the caller of the entry point,",
+                  "\n  and on these signatures:")
         for (name, sig, reason) in r.trusted
             print(io, "\n    ", name, _borrowck_sig(sig), ": ", reason)
         end
@@ -996,7 +987,7 @@ end
 _borrowck_sig(@nospecialize sig) = (p = (unwrap_unionall(sig)::DataType).parameters; string("(", join(p[2:end], ", "), ")"))
 
 """
-    check_program(f, types=(); verifier, world) -> ProgramReport
+    check_program(f, types=(); world) -> ProgramReport
 
 Look for violations of the rules of the borrow checker in the program that starts with a call of `f` with arguments of the
 given `types`. That none are found is not a guarantee that the program is memory safe.
@@ -1006,10 +997,6 @@ Nothing is executed. All code that can be reached from there is checked: methods
 !!! warning
     The borrow checker is experimental and may change. Code that it accepts may still release memory too early or be unsafe,
     because of bugs in the checker. Do not use it where correctness matters.
-
-`verifier` is the path of the verified checker, which is built in `proof/borrowck`. The default is the environment variable
-`JULIA_BORROWCK_VERIFY`. The `status` of the result is only `:no_violations` if it accepts the certificate
-of the program.
 
 # Examples
 ```jldoctest
@@ -1021,8 +1008,8 @@ julia> @borrowck function total(n::Int)
            return sum(v)
        end;
 
-julia> check_program(total, (Int,); verifier="").status
-:not_verified
+julia> check_program(total, (Int,)).status
+:no_violations
 
 julia> @borrowck function twice()
            v = [1, 2]
@@ -1034,13 +1021,12 @@ julia> check_program(twice).violations[1].rule
 :use_after_move
 ```
 """
-function check_program(@nospecialize(f), @nospecialize(types = Tuple{}); verifier::AbstractString = get(ENV, "JULIA_BORROWCK_VERIFY", ""),
-                       world::UInt = get_world_counter())
+function check_program(@nospecialize(f), @nospecialize(types = Tuple{}); world::UInt = get_world_counter())
     tt = signature_type(f, types)
     match, _ = Compiler._findsup(tt, nothing, world)
     match === nothing && throw(ArgumentError("check_program: no unique method matches $tt"))
     mi = specialize_method(match)
-    prog, entry = invoke_in_world(Compiler.bck_world(), Compiler.borrowck_program, mi, world)::Tuple{Compiler.BckProgram,Compiler.BckFn}
+    prog, _ = invoke_in_world(Compiler.bck_world(), Compiler.borrowck_program, mi, world)::Tuple{Compiler.BckProgram,Compiler.BckFn}
     violations = BorrowCheckError[]
     lints = BorrowCheckError[]
     hints = @NamedTuple{func::String, variable::String, line::Int, finalizer::Bool}[]
@@ -1063,35 +1049,12 @@ function check_program(@nospecialize(f), @nospecialize(types = Tuple{}); verifie
             push!(hints, (; func = string(fn.mi.def.name), variable = String(name), line = Compiler.bck_line(fn, h.after), finalizer = h.fin))
         end
     end
-    certificate = sprint(Compiler.bck_write, prog, entry)
-    status = :rejected
-    says = ""
-    if isempty(violations)
-        status = :not_verified
-        if !isempty(verifier)
-            accepted, says = _borrowck_verify(String(verifier), certificate)
-            accepted && (status = :no_violations)
-        end
-    end
     trusted = unique(Tuple{String,Any,String}[(string(f), sig, reason isa String ? reason : string("does what `Base.", reason, "` does"))
                                               for (f, sig, reason) in prog.trusted])
     keys_ = [(t[1], string(t[2])::String) for t in trusted]
     trusted = trusted[sortperm(keys_)]
     name = string(match.method.name, _borrowck_sig(tt))
-    return ProgramReport(name, status, violations, lints, trusted, hints, n, certificate, says)
-end
-
-function _borrowck_verify(verifier::String, certificate::String)
-    isfile(verifier) || return false, "$verifier does not exist"
-    return mktemp() do path, io
-        write(io, certificate)
-        close(io)
-        out = IOBuffer()
-        p = run(pipeline(ignorestatus(`$verifier $path`); stdout=out, stderr=out))
-        answer = String(strip(String(take!(out))))
-        # not only the exit code, so that another program is not taken for the checker
-        return success(p) && startswith(answer, string(path, ": PROVEN: ")), answer
-    end
+    return ProgramReport(name, isempty(violations) ? :no_violations : :rejected, violations, lints, trusted, hints, n)
 end
 
 # Report a violation where the user can do something about it: the call of code from Base, not that code
@@ -1120,16 +1083,6 @@ function _borrowck_locate(fn, v)
     end
     return _borrowck_error(v.rule, msg, fn.mi, Compiler.bck_line(fn, idx))
 end
-
-"""
-    write_certificate(path, report::ProgramReport)
-
-Write the certificate of a program to a file, for the verified checker in `proof/borrowck`.
-
-!!! warning
-    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
-"""
-write_certificate(path::AbstractString, r::ProgramReport) = write(path, r.certificate)
 
 """
     @check_program f(args...)

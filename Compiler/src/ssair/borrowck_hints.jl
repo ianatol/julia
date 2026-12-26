@@ -1036,11 +1036,53 @@ function bck_has_object(@nospecialize(t), path::Vector{Int})
     return ismutabletype(unwrap_unionall(t))
 end
 
+# Variables that are used later. `bck_liveness!` sets `live` of each block
+function bck_op_uses!(live::BitSet, op::BckOp)
+    op.dst > 0 && delete!(live, op.dst)
+    for a in op.args
+        a > 0 && push!(live, a)
+    end
+    return live
+end
+
+function bck_liveness!(fn::BckFn)
+    for b in fn.blocks
+        empty!(b.live)
+    end
+    changed = true
+    while changed
+        changed = false
+        for i = length(fn.blocks):-1:1
+            b = fn.blocks[i]
+            L = bck_live_out(fn, b)
+            for j = length(b.ops):-1:1
+                bck_op_uses!(L, b.ops[j])
+                b.handler == 0 || union!(L, fn.blocks[b.handler].live)
+            end
+            if length(L) != length(b.live)
+                b.live = L
+                changed = true
+            end
+        end
+    end
+    return
+end
+
+function bck_live_out(fn::BckFn, b::BckBlock)
+    L = BitSet()
+    for s in b.succs
+        union!(L, fn.blocks[s].live)
+    end
+    b.term == 0x01 && b.retv > 0 && push!(L, b.retv)
+    b.handler == 0 || union!(L, fn.blocks[b.handler].live)
+    return L
+end
+
 """
     bck_place_hints!(prog, fn)
 
 Find where objects die that were created in `fn`, and put hints there. Only paths that return are considered. Where a whole
-region dies, there is also a `release` in the certificate.
+region dies, there is also a `release` in the abstract program.
 """
 function bck_place_hints!(prog::BckProgram, fn::BckFn)
     (fn.annotated && fn.status === :checked && fn.role === :call && isempty(fn.violations)) || return
@@ -1053,7 +1095,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
         union!(bad, caught)
         why = Base.any(h -> h[3], bck_caught(prog, fn).handlers) ? BCK_WHY_CAUGHT : BCK_WHY_CALLEE
         for q in caught
-            fn.pgroup[q] == 0 && bck_refused(fn, bck_str(why, ": nothing in the region of variable ", q, " is certified, or finalized early"))
+            fn.pgroup[q] == 0 && bck_refused(fn, bck_str(why, ": nothing in the region of variable ", q, " is a `release` of the abstract program, or finalized early"))
         end
     end
     # objects with finalizers in each region: a variable, and where the object is in its value
@@ -1108,7 +1150,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
         end
         return false
     end
-    # The basic blocks that end in each block of the certificate, to find the predecessors of a block
+    # The basic blocks that end in each block of the abstract program, to find the predecessors of a block
     endof = zeros_int(length(ir.cfg.blocks))
     for i = 2:nb
         bb = fn.blocks[i].bb
@@ -1122,15 +1164,15 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
         d == b && return after == 0 ? isa(ir.stmts[s][:stmt], PhiNode) : s <= after
         return dominates(domtree, d, b)
     end
-    # The certificate: block => position => region => variables
+    # The operations to insert: block => position => region => variables
     inserts = Base.Dict{Tuple{Int,Int,Int},Vector{Int}}()
     placed = Tuple{Tuple{Int,Int,Int},BckHint}[]
-    function put!(key::Tuple{Int,Int,Int}, v::Int, certified::Bool, after::Int, before::Int, bb::Int, kind::UInt8, path::Vector{Int})
-        if certified
+    function put!(key::Tuple{Int,Int,Int}, v::Int, isop::Bool, after::Int, before::Int, bb::Int, kind::UInt8, path::Vector{Int})
+        if isop
             l = get!(Vector{Int}, inserts, key)
             contains_is(l, v) || push!(l, v)
         end
-        push!(placed, (certified ? key : (0, 0, 0), BckHint(0, v, after, before, bb, kind === HINT_FINALIZE, kind, path)))
+        push!(placed, (isop ? key : (0, 0, 0), BckHint(0, v, after, before, bb, kind === HINT_FINALIZE, kind, path)))
         return
     end
     # objects with finalizers: where the region dies
@@ -1152,7 +1194,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
     end
     # Of those that may be the same object, the one that was needed until here is released, or else the one that got its value
     # last: a phi node, and not one of the values that go into it.
-    function putbuffers!(i::Int, j::Int, vs::Vector{BckCandidate}, R::BckReach, L::BitSet, near::BitSet, after::Int, before::Int, bb::Int, certify::Bool)
+    function putbuffers!(i::Int, j::Int, vs::Vector{BckCandidate}, R::BckReach, L::BitSet, near::BitSet, after::Int, before::Int, bb::Int, asop::Bool)
         done = BckCandidate[]
         for first_ in (true, false), c in Base.sort(vs; by = c -> fn.ssa[c.var], rev = true)
             v = c.var
@@ -1160,7 +1202,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
             any(d -> d.class == c.class && bck_related(R, d.var, v), done) && continue
             push!(done, c)
             r = bck_region(fn, v)
-            ok = certify && fn.pgroup[r] == 0 && !(r in bad) && !islive(L, r)
+            ok = asop && fn.pgroup[r] == 0 && !(r in bad) && !islive(L, r)
             isempty(c.paths) && put!((i, j, r), v, ok, after, before, bb, HINT_BUFFER, Int[])
             for p in c.paths
                 put!((i, j, r), v, ok, after, before, bb, HINT_FIELD, p)
@@ -1361,9 +1403,9 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
     for (key, h) in placed
         push!(fn.hints, BckHint(haskey(ids, key) ? ids[key] : (id += 1), h.var, h.after, h.before, h.bb, h.fin, h.kind, h.path))
     end
-    # The ordinary rules decide whether the certificate is right. If not, then it gets no hints for buffers: another value of
+    # The ordinary rules decide whether the program with these operations is right. If not, then it gets none for buffers: another value of
     # a loop may have been released already. Those hints are only checked in the optimized code, like all others that are not in
-    # the certificate. If it is still wrong, then finalizers are not run early either.
+    # the abstract program. If it is still wrong, then finalizers are not run early either.
     for buffers in (false, true)
         bck_check!(prog, fn)
         isempty(fn.violations) && return

@@ -2,7 +2,7 @@
 
 !!! warning "Experimental"
     The borrow checker is experimental, and its interface and rules may change. The guarantee below is a goal, and is **not
-    reached yet**. Code that the checker accepts, with or without the verified checker, may still release memory that is in use,
+    reached yet**. Nothing about the checker is proven formally. Code that it accepts may still release memory that is in use,
     race, or be unsafe in another way, because of bugs in the checker. Reviews so far have each found such errors. Do not use it
     where correctness matters. See also [Known gaps](@ref borrowck-known-gaps).
 
@@ -14,8 +14,8 @@ unannotated code is compiled or run. Its goal is this guarantee:
 
 This document defines each word of that sentence, and describes how the checker is meant to work. Where it says that something is
 safe, valid or cannot happen, this is the intention, and the implementation may differ. It is the contract between the compiler pass
-(`Compiler/src/ssair/borrowck.jl`), the library (`base/borrowck.jl`) and the proof (`proof/borrowck`). The operations,
-the rules in their exact form and the file format are in `Compiler/src/ssair/borrowck_format.md`. If the parts
+(`Compiler/src/ssair/borrowck.jl`) and the library (`base/borrowck.jl`). The operations
+and the rules in their exact form are [below](@ref borrowck-operations). If the parts
 disagree, the most restrictive one applies until the text is corrected. Examples with the expected verdicts are in
 `test/borrowck`.
 
@@ -86,7 +86,7 @@ value stays in its region. Each region belongs to one task, and to one function 
 
 A second reference to a value in the same task is not a violation as such: one may iterate over an array and write to
 it. The exclusive borrows of `borrow_mut` are also checked, as a lint: they matter for the meaning of a program but
-not for memory safety, and are not part of the certificate.
+not for memory safety.
 
 ### Violations
 
@@ -204,12 +204,12 @@ annotated if every reachable method is one of:
 
 | status | text | meaning |
 |:--|:--|:--|
-| `:no_violations` | no violations found | the compiler's own checker found no violations, and the verified checker accepted the certificate |
-| `:not_verified` | not verified | the compiler's own checker found no violations. The verified checker was not used, or did not accept the certificate |
+| `:no_violations` | no violations found | the checker found no violations |
 | `:rejected` | violations found | there are violations, which the report lists |
 | `:rejected` | cannot be checked | likewise, but all of them are `unsupported` |
 
-None of these is a guarantee: that no violations are found does not prove that the program is memory safe. The caller of the entry point has the obligations of its signature. The result holds for the world age
+None of these is a guarantee: that no violations are found does not prove that the program is memory safe, and the checker itself is not
+proven to be right. The caller of the entry point has the obligations of its signature. The result holds for the world age
 in which it was checked, and not with `--check-bounds=no`.
 
 ### [Internal functions of Base](@id borrowck-promises)
@@ -262,7 +262,7 @@ by others, and this is not a violation, but it costs hints: see "Caught exceptio
 An entry of the table applies to argument types that it lists, and only if the function calls no code outside of Base
 for them. `sort!(::Vector{Float64})` can be an entry, and `sort!` for elements with a user-defined `isless` cannot. An
 entry for a function that takes functions names a **model**: a checked method that does the same with plain loops, and
-is put into the certificate in its place, so that the calls are checked. The model must call the function whenever the real
+is put into the abstract program in its place, so that the calls are checked. The model must call the function whenever the real
 one does, and more often if in doubt: `any` and `all` go on after `missing`, while `count` throws. `map`, `ntuple`, `foreach`, `sum(f, v)`, `filter`,
 comprehensions and `with_lock` need one.
 
@@ -289,7 +289,7 @@ function can call has to be known. What is not known is refused:
 * **Or it is a function in the arguments**, or a type or another object that is called there, when the entry has a model. These calls are
   checked.
 * **Or it is a `convert` that is checked as a call.** `put!(c, x)`, and `push!` and `pushfirst!` with more than one value, begin with
-  `convert(T, x)` for each value, even if it has the type `T`. If that is a method of others, then the certificate has a call of it before the
+  `convert(T, x)` for each value, even if it has the type `T`. If that is a method of others, then the abstract program has a call of it before the
   operation, so the method needs a signature, like all others (`bck_converts`). Its result must have the type of its argument.
 
 `stdout` and `stderr` are global variables of the type `IO`. That they are streams of Julia itself which have a lock (a terminal, a file, a
@@ -310,7 +310,9 @@ are known not to be too long; `sum`, `maximum`, `sort!`
 for plain numbers; `Dict` with plain or `String` keys; string functions; `print` for numbers and strings; `Channel`,
 `Atomic`, and the task functions.
 
-## From Julia to the certificate
+## From Julia to the abstract program
+
+The checker describes a program with a few abstract operations, and applies the rules to these.
 
 The checker reads the inferred code **before inlining**: the `IRCode` after the pass `CC: COMPACT_1`. There, calls
 still have the names that signatures are attached to, variables are in SSA form, and unreachable code that inference
@@ -337,7 +339,7 @@ dropped (`bck_infer`).
 | `put!(c, x)`, `Locked(x)` | `send` |
 | `take!(c)`, iteration over a `Channel` | `recv` |
 | `with_lock(f, l)` | its model: `recv`, `call`, `send`, with a handler that does `send` and `throw` |
-| `Core.finalizer(f, x)` with a Julia function | `fin`; the function is put into the file a second time, with a `fin` region |
+| `Core.finalizer(f, x)` with a Julia function | `fin`; the function is checked a second time, with a `fin` region |
 | `move(x)` | `call` of a function `move ret=x` |
 | `drop!(x)`, hints | `release` |
 | `gc_preserve_begin a b`, `gc_preserve_end` | one `pres`, `unpres` for each argument |
@@ -356,8 +358,7 @@ parts makes one value, and links them.
 
 The state for `iterate` of `Dict`, `Set`, their `keys` and `values`, and `eachsplit` is not checked by these methods. It must come from
 `iterate` of the same object, by a method of Base, as it does in a `for` loop. This rule, the one for containers under iteration, that for objects with pointers, those for [values that Base
-relies on](@ref borrowck-values), and the one for views of vectors that shrink (`bounds`) are applied by the exporter, which writes `unsupported` for a violation. The theorem about the
-checker does not cover them.
+relies on](@ref borrowck-values), and the one for views of vectors that shrink (`bounds`) are applied while the operations are extracted.
 
 **Cannot be checked**, because there is no operation: dynamic dispatch, `invokelatest`, `eval`, generated functions,
 `@cfunction`, `llvmcall`, `cglobal`, any `ccall` that is not in the table, `@inbounds` or `boundscheck` off at a call
@@ -373,6 +374,139 @@ them together, that is a `signature` violation at the statement that does it. Th
 inferred function starts with one region for each argument, and merges and strengthens them until its body is
 accepted; recursion is a fixpoint.
 
+## [Operations and rules](@id borrowck-operations)
+
+Every variable that can hold a reference belongs to a **region** of its function. A region is a set of objects.
+References only lead from an object to objects of the same region, or to *shared* objects, which are region `0`: those that
+are deeply immutable or synchronized. So whoever has a region to itself has everything that can be reached from it.
+
+At each point of a function there is a set `U` of variables that are *usable*. Giving a region away, releasing it, or
+changing what a pointer relies on removes variables from `U`. Using a variable that is not in `U` is a violation.
+Regions do not depend on the program point, and `U` is computed forward.
+
+Each block of a function has a set `in` of variables that are usable at its start, and may have a `handler`, a block that continues after an exception
+in it. A function is `checked`, `library` (of Base), `model` or `trusted`, and has a mode for each region of its parameters: `borrow`, `mut`, `move`, or `fin` for the object of a finalizer.
+A region that has no parameter is **local**. The region of a plain or shared parameter is `0`. A region is **owned** if it is local or `move`, and **writable** if it is
+owned or `mut`. The result is in a region of its own (`ret new`), shared (`ret 0`), in the region of a parameter (`ret R`), or holds no reference (`ret none`).
+A raw pointer is a variable with the *token* `K` of the preserve region that protects it, or 0 if the caller does, and the number `N` of valid bytes.
+There is no phi: critical edges are split, and a `copy` is at the end of the predecessors, through temporaries where assignments are parallel.
+
+### What the operations mean
+
+An object has fields, a list of finalizers, and the flags *shared*, *released* and *collected*. A shared object may also
+hold a queue of values. A task handle holds a result. A task is a stack of frames, and any task may make the next step.
+"The objects in `V`" are those that `V` refers to directly. If the region of `D` is `0`, then `D` gets
+only the shared ones among the possible values; the static type of `D` guarantees that there are no others.
+
+| operation | meaning |
+|:--|:--|
+| `alloc D V...` | a new object that refers to anything in `V...`. Shared, if `D` is in region 0 |
+| `copy D V...` | the value of one of `V...`, or an immutable value that consists of them |
+| `load D V` | anything in `V`, or in fields of the objects in `V`. Reads these objects |
+| `store V X` | overwrite any field of an object in `V` with anything in `X`. Writes the object. If `V` is in region 0, it is an atomic store into a synchronized object |
+| `read V`, `write V` | read or write plain data in the objects in `V` |
+| `global D` | `D` is a certain shared object: a constant global, or a literal |
+| `call D F V...` | call, `D` is the result or `_` |
+| `spawn D F V...` | start a task that calls `F`; `D` is its handle |
+| `join D V` | wait for the task in `V`; `D` is its result. Throws if the task failed |
+| `send V X` | put `X` into the queue of the shared object in `V` |
+| `recv D V` | wait for a value in the queue of the shared object in `V`, and take it out |
+| `pres K V` | begin to preserve the objects in `V` |
+| `ptr D K` | a pointer into an object that `K` preserves, or one that it refers to directly. Throws if it has fewer than `N` bytes |
+| `pacc P OFF LEN r\|w` | access `LEN` bytes at `OFF` from `P` |
+| `unpres K` | end the preserve region |
+| `fin V F` | register `F` as finalizer of the object in `V` |
+| `release V...` | release any of the objects reachable from `V...` along objects that are not shared, and start their finalizers. This is `drop!`, or a hint |
+
+`read`, `load` and `pacc … r` of shared objects are atomic or concern constant data. Plain writes never reach shared
+objects: a `store` in a region other than 0, a `write` or a `release` skips them. A pointer cannot skip anything, so its
+region tells: a pointer variable is in region 0 if and only if the static type of the object that it points into is shared.
+Then its token and the preserved variable are in region 0 too.
+
+`ptr D K` does not point into an object that only a field of a *shared* object refers to, as that field may be
+overwritten. That object has to be preserved itself.
+
+**Collector.** Reachability starts from: variables that are live, i.e. that may be read before they are assigned, in every
+frame of every task; the objects of open preserve regions; the arguments of the entry point; and handles of running
+tasks. It follows fields, queues and results. Pointers do not count. Between any two steps, the collector may start the
+finalizers of an object that is not reachable, and may mark an object as *collected* if it is not reachable, not even from an
+object that still has finalizers.
+
+**Finalizers** of one object are removed from it and then run one after the other in a new task, with the object as
+argument. That covers those run by the collector and those run by `release`, which are possible schedules of it.
+Finalizers have to be **quiet**: neither such a function nor anything that it calls has a `recv`, `send`, `spawn`, `join`, or
+a `store` in region 0. Otherwise a finalizer could take an object out of a queue while the finalizer of this object runs,
+since the collector may find both to be garbage. This is computed from the calls.
+
+**Exceptions.** Any operation may throw instead of having its effect; a `call` may also throw after any part of it. Frames
+are popped up to the first one that is in a block with a `handler`, which continues there with no preserve region open.
+If there is none, then the task has failed. An exception carries nothing, as no operation can read it.
+
+**Trusted functions** behave like some execution of the most general body for their signature: a loop of any `load`, `copy`,
+`alloc`, `read` in the regions of the parameters, in region 0 and in a local one, `global` for any global, `store` and `write` in
+the writable ones, `release` of the owned ones,
+`pacc` in the declared `N` bytes, ending with a `ret` that fits, or `throw`. Pointers are not used after a `store` or
+`release` in their region. It is quiet: a function that blocks, sends something to another task, or stores a reference
+in a synchronized object cannot be trusted. The operations exist for that.
+
+**Errors.** Execution goes wrong if
+
+* an operation accesses an object that is collected, or one that is released, unless it is a finalizer's own argument;
+* two tasks are about to access the same object that is not shared, and at least one of them to write it;
+* `pacc` leaves the valid bytes;
+* `pacc … w` writes a shared object.
+
+`release` of an object that is released already counts as an access, so it does not happen either, although the runtime would
+ignore it.
+
+### The rules
+
+`ρ(V)` is the region of `V`. All operands must be in `U`. Tokens are only operands of `ptr` and `unpres`, and pointers only of
+`copy`, `pacc` and `call`. *Kill r* removes every variable in region `r` from `U`, *kill pointers of r* only the pointers in
+it. The result `D` is added to `U` at the end. *Fits(V, D)* means `ρ(V) = ρ(D)` or `ρ(V) = 0`.
+Tokens and pointers are never in a `fin` region.
+
+| operation | condition | effect on `U` |
+|:--|:--|:--|
+| `alloc D V...` | Fits(V, D); `ρ(D)` is not `fin` | |
+| `copy D V...` | Fits(V, D) or `ρ(D) = 0`. For pointers: at least one `V`, same region, same `K`, and `N` of `D` not larger | |
+| `load D V` | Fits(V, D) or `ρ(D) = 0`. If `ρ(V)` is `fin`, only `ρ(D) = 0` | |
+| `store V X` | `ρ(V)` writable, Fits(X, V); or `ρ(V) = ρ(X) = 0` | kill pointers of `ρ(V)`, unless it is `0` |
+| `read V` | | |
+| `write V` | `ρ(V)` writable or `fin` | |
+| `global D` | `ρ(D) = 0` | |
+| `call D F V...` | see below | see below |
+| `spawn D F V...` | like `call`; all regions of parameters of `F` are `move`, or `0`; no parameter is a pointer; `ρ(D)` is not `0` or `fin` | like `call` |
+| `join D V` | `ρ(V)` is not `0` or `fin`, and `ρ(D)` is `ρ(V)` or `0` | |
+| `send V X` | `ρ(V) = 0`; `ρ(X)` is owned or `0` | kill `ρ(X)`, unless it is `0` |
+| `recv D V` | `ρ(V) = 0`; `ρ(D)` is not `fin` | |
+| `pres K V` | `ρ(K) = ρ(V)`, not `fin` | remove the pointers of `K` |
+| `ptr D K` | `D` has the token `K`, `ρ(D) = ρ(K)` | |
+| `pacc P OFF LEN m` | `OFF + LEN ≤ N`; for `w`, `ρ(P)` is writable | |
+| `unpres K` | `K` need not be in `U` | remove `K` and its pointers |
+| `fin V F` | `ρ(V)` writable; `F` is quiet and has one parameter, in a `fin` region, and `ret none` | |
+| `release V...` | each `ρ(V)` is owned | kill each `ρ(V)` |
+| `goto B...` | `in` of each `B` is a subset of `U` | |
+| `ret V` | `ret new`: `ρ(V)` owned. `ret R`: `ρ(V) = R`. In all three cases, `ρ(V) = 0` is possible. `ret none`: no `V`. `ρ(V)` is not `fin` | |
+
+**Calls.** Let `g` be the region of a parameter in `F`, and `r` that of the argument in the caller.
+
+0. There is one argument for each parameter. `_` goes with any parameter except a pointer, and only `_` with a parameter `_`.
+1. `g = 0` requires `r = 0`. If `r = 0`, then nothing else is required, except that a pointer in region 0 goes only to a
+   parameter in region 0 or in a `borrow` region.
+2. Otherwise all parameters in `g` get arguments from one region, called `σ(g)`. If `F` returns in `g`, then `ρ(D) = σ(g)` or
+   `ρ(D) = 0`. If all arguments for `g` were shared, then `ρ(D)` is any region but `fin`.
+3. `σ(g)` is owned if `g` is `move`, writable if `g` is `mut`, and never `fin`. A function with a `fin` region is not called.
+4. If `σ(g) = σ(g')` for `g ≠ g'`, then both are `borrow`.
+5. A pointer parameter gets a pointer that has at least as many valid bytes; any other parameter gets no pointer.
+6. Effect: kill `σ(g)` for each `move`, and pointers of `σ(g)` for each `mut`. With `ret new` or `ret 0`, `ρ(D)` is any region but `fin`. With `ret none`,
+   `D` is `_`.
+
+**Handlers.** In a block with `handler H`, each operation and `throw` needs `in(H) ⊆ U ∖ killed`, with `U` before it and what
+it removes. `in(H)` contains no token, and no pointer with `K ≠ 0`.
+
+**Functions.** `in` of the first block is the set of parameters. A `trusted` function has no `fin` region. Parameters of the entry point are not pointers.
+
 ## Hints to the collector
 
 Where a region dies, the compiler inserts a call that says so. The collector stays in charge of all memory, and may
@@ -387,7 +521,7 @@ Nothing is inserted for other objects. The public `finalize(array)` keeps its me
 
 ### Where hints are allowed
 
-The hint is a `release` in the typed certificate, placed where no variable of the region is used afterwards. So the
+The hint is a `release` in the abstract program, placed where no variable of the region is used afterwards. So the
 ordinary rules decide whether it is valid. Two further conditions concern code that is *not* checked, since checked
 methods can be called from there:
 
@@ -467,13 +601,11 @@ What is released there:
   must be in a region that was created here, so a method that grows its argument cannot free the old buffer, but its caller
   can, after the call.
 
-These hints go **beyond what the certificate, and so the theorem, covers**. If the region dies as well, then the hint is a `release` in the typed
-certificate. All others are not in it, and are justified only by the argument above and by the check of the
-optimized code. The certificate without them is still accepted, so the theorem applies to it, but it describes a program that
-does not free these buffers early. The abstract machine has no operation for replacing the buffer of an array.
+If the region dies as well, then the hint is also a `release` in the abstract program, and the rules apply to it. All others are not in it,
+as it has no operation for replacing the buffer of an array. They are justified only by the argument above and by the check of the optimized code.
 
-If the `release` operations make the certificate wrong, as when a loop has released one value of the region already, then
-those for buffers are left out of it.
+If the `release` operations break a rule, as when a loop has released one value of the region already, then
+those for buffers are left out.
 
 These buffers get no hint, although they may be dead:
 
@@ -548,8 +680,8 @@ A stale root, or a dead object, may still refer to the cell. When a collection s
 an object without references of each cell on a free list, so marking finds something valid there, and either way the cell stays or is
 swept as usual. A cell that was used again is an ordinary object, which may live longer because of the stale root. It may also be a
 buffer of the runtime by then, like the exception stack of a task. Such a buffer has no type and is normally marked by its owner,
-which does nothing if it is marked already, so marking it through a stale root has to keep its page as well. The abstract machine
-of the proof releases regions, and has no objects that share an address with an older one. So this extends the trusted code.
+which does nothing if it is marked already, so marking it through a stale root has to keep its page as well. The rules
+are about regions, and know no objects that share an address with an older one, so they do not cover this.
 
 Below 500 bytes a free costs about as much as it saves.
 
@@ -612,7 +744,7 @@ Functions of LinearAlgebra, such as `*` and `mul!` for matrices, have no signatu
   arguments and results of a function that registers such a finalizer. This does not apply if the type of the object has no field
   that can lead to an array, like a handle with a number or a pointer. A trusted function must not register a finalizer that uses
   its arguments.
-* **Effects.** The certificate of the finalizer never contains `recv`, `send`, `join` or `spawn`, so it does not wait for a
+* **Effects.** The finalizer never contains `recv`, `send`, `join` or `spawn`, so it does not wait for a
   lock that its caller holds. The effect `notaskstate` is not required.
 * **Exceptions.** The runtime catches and prints them. The direct call is used only if the finalizer is `nothrow`.
 * **Replacing the registration** needs, after inlining: exactly one registration of the object in this method, which
@@ -630,31 +762,18 @@ registration dominates the place where it puts the finalizer, nor does it look a
 that was never registered, or run it in each iteration while the object is still in use. In checked methods it applies
 the conditions for replacing the registration above. Its behaviour for unannotated code is unchanged.
 
-## The two certificates
+## Checking the optimized code
 
-Both use the same operations, rules and format.
+The rules decide about the program before inlining, including `drop!` and all hints. What the passes do with the hints is checked again,
+for each compiled method that has some. This decides only whether they stay:
 
-* The **typed** certificate describes the whole program before inlining, including `drop!` and all hints. It decides
-  whether the program is accepted.
-* The **optimized** certificate describes one compiled method that has hints, after all Julia-level passes. It decides
-  only whether its hints stay.
-
-They are connected as follows:
-
-1. Hints are inserted into the `IRCode` at `CC: COMPACT_1`, as calls that no pass may move, merge or see through. Each
-   has a number, which is the `ID` of the `release` in both certificates.
-2. The optimized code is extracted again. Whatever is not understood there (raw pointers, `memmove`, unchecked
-   accesses of inlined library code) becomes a call of a trusted function that has all operands and the result in one
-   `mut` region. A value of plain type also counts as a variable if it was computed from an address: from `Ptr`,
-   `MemoryRef`, `bitcast` or `pointer_from_objref`, except for the data that is loaded through it. So a region dies
-   only when the last address into it does.
-3. Each `release` must have an `ID` that the typed certificate has for the same method, or for one that was inlined
-   into it. Hints may be missing or duplicated.
-4. The compiler's own validator checks each hint in the optimized code by itself, and **removes those that it cannot
-   justify**. The others stay. See below. The program is still accepted: the typed certificate without some of its `release` operations is
-   accepted as well.
-
-The optimized certificate is not written to a file at present, so this second check is not repeated by the verified checker.
+1. Hints are inserted into the `IRCode` at `CC: COMPACT_1`, as calls that no pass may move, merge or see through. Each has a number.
+2. After all Julia-level passes, the compiler checks each hint in the optimized code by itself, and **removes those that it cannot
+   justify**. What is not understood there (raw pointers, `memmove`, unchecked accesses of inlined library code) links all its operands
+   and the result. A value of plain type also counts as a variable if it was computed from an address: from `Ptr`,
+   `MemoryRef`, `bitcast` or `pointer_from_objref`, except for the data that is loaded through it. So an object is only dead
+   when the last address into it is.
+3. The program is still accepted without a hint. Hints may be missing or duplicated.
 
 ### The validator
 
@@ -666,7 +785,7 @@ hint is removed if a cleared value is used on some path after it. What makes thi
 * **Positions.** A variable forgets its value where it gets another one, and phi nodes are evaluated for each edge. So
   in a loop, the object of one iteration is not that of the next. A `PhiCNode` has two variables:
   the slot that its upsilon nodes write to, and its value, which is what the slot has when the handler is entered. If the handler is also
-  a loop, one upsilon node may read the value after another has written to the slot. The typed certificate has both variables as well.
+  a loop, one upsilon node may read the value after another has written to the slot.
 * **Throwing calls** do not return, so they link nothing in the code after them. They still count as a use.
 * **Exceptions.** From a statement in a `try` block, the handler gets the relation and the cleared values from before and
   after it. The exception may refer to all operands of the statement, and stays on the exception stack until the handler ends,
@@ -699,7 +818,7 @@ If a method is too large for this, then it loses its hints.
 ### Reasons for refusals
 
 With `Base.Compiler.BCK_REASONS[] = Any[]`, the reason for each refusal is added to this vector, as `signature => reason`. The reasons start
-with fixed phrases, the constants `BCK_WHY_...`, so that they can be counted. They show where it would pay off to prove more.
+with fixed phrases, the constants `BCK_WHY_...`, so that they can be counted. They show where it would pay off to extend the checker.
 
 That the optimizer preserves the meaning of the program is assumed, not proven. The second check catches errors in how
 passes treat the hints. It cannot catch errors in codegen or LLVM.
@@ -727,26 +846,22 @@ So the borrow checker gives it summaries, and it decides whether a registration 
 * If it finds that the object does not escape, and the conditions above hold, then the registration is replaced.
   Otherwise the hint stays a call of the runtime. Both are correct, so a wrong answer does not affect safety.
 
-Escape analysis is not verified, and never turns a violation into an accepted program. In debug mode, each region that
+Escape analysis never turns a violation into an accepted program. In debug mode, each region that
 dies in a method is compared with its result, and a case in which it claims *less* escape than the checker derives is
 reported.
 
-## Proof and trusted base
+## What is taken for granted
 
-The checker in `proof/borrowck` is proven sound in Lean: *if it accepts a certificate, then no execution of the
-abstract program, for any schedule of the tasks and any behaviour of the collector that is allowed, reaches a
-memory-safety error.* The errors are those of the format document. Type confusion is ruled out by the translation
-instead: there is no operation for an access with another type.
+**Nothing about the checker is proven formally**, neither that its rules are enough nor that the code applies them correctly. Each review
+so far has found errors. So that no violations are found does not prove that a Julia program is memory safe.
 
-So the theorem is about certificates. It says nothing about the part of the compiler that writes them (the exporter), which is not
-verified, and in which errors have been found. An accepted certificate does not prove that the Julia program is memory safe.
+The intended guarantee assumes that
 
-The intended guarantee assumes, and nothing here proves, that
-
-* the translation from Julia code to the certificate is faithful, including the kinds of types;
+* the rules are right, and the checker applies them as they are described here;
+* the operations describe the Julia code faithfully, including the kinds of types;
 * inference with its effects, the optimizer, codegen, LLVM, the collector and the C runtime are correct;
 * trusted functions keep their signatures, and do the same as their models;
-* hints for buffers that are not in the certificate are right, by the arguments above;
+* hints for buffers that are not in the abstract program are right, by the arguments above;
 * the caller of the entry point keeps its signature;
 * `stdout` and `stderr` are streams of Julia itself that have a lock;
 * no C function calls back into Julia code that was not checked, for example a timer that other code gave to libuv, which runs when a task waits;
@@ -756,8 +871,7 @@ Each report of a program without violations repeats this in short, with the trus
 
 ## [Known gaps](@id borrowck-known-gaps)
 
-This list is not complete. The theorem is about certificates, so it does not cover a case in which the certificate, or something that
-it takes for granted, is wrong. There may be more programs that are accepted and unsafe.
+This list is not complete. There may be more programs that are accepted and unsafe.
 
 These were not confirmed with a program, but are not excluded either:
 
@@ -779,10 +893,9 @@ Regions are coarse. These programs are safe but not accepted, or not without a c
 * One variable for values of two regions, one of which is given away later.
 * Parallel loops that share an array.
 
-In this order, these may be added later. Each needs a rule, a proof and an entry here, and none is needed for the
-intended guarantee: parallel calls that borrow (`par`); accesses that a dominating comparison shows to be in bounds; a proof
-for hints of single objects and after growth; containers that own their elements; hints for buffers of references, which
-needs the optimized certificate to treat `m.length` as an address.
+In this order, these may be added later. Each needs a rule and an entry here, and none is needed for the
+intended guarantee: parallel calls that borrow (`par`); accesses that a dominating comparison shows to be in bounds;
+containers that own their elements; hints for buffers of references.
 
 ## Examples
 
@@ -798,6 +911,3 @@ needs the optimized certificate to treat `m.length` as an address.
 
 `test/borrowck/programs/*.jl` are larger programs in which no violations are found, each with mutants that must be rejected. `demo.jl` there runs
 the mutants without checks to show what goes wrong, and `bench.jl` measures the hints. See `common.jl` for the format.
-
-`test/borrowck/certificates/*.bck` are certificates with `# verdict: accept` or `reject`. Each rejected one reaches an
-error if the one rule that rejects it is left out.

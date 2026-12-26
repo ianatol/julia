@@ -1,7 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-# The borrow checker. The rules are in doc/src/devdocs/borrowck.md, and the abstract program that this file extracts
-# from inferred code is defined in borrowck_format.md. The user-facing side is base/borrowck.jl.
+# The borrow checker. The rules, and the abstract program that this file extracts from inferred code, are in
+# doc/src/devdocs/borrowck.md. The user-facing side is base/borrowck.jl.
 #
 # Nothing in here runs unless a method has a signature (`Expr(:meta, :own, ...)`), or `check_program` is called.
 #
@@ -9,9 +9,8 @@
 #   2. extraction of the operations       bck_extract!
 #   3. regions and signatures (fixpoint)  bck_unify!, bck_signature!
 #   4. usable variables and the rules     bck_flow!, bck_check!
-#   5. the certificate                    bck_write
-#   6. hints to the collector             borrowck_hints.jl
-#   7. the compiler's entry point         borrowck_pass!
+#   5. hints to the collector             borrowck_hints.jl
+#   6. the compiler's entry point         borrowck_pass!
 
 # Filled by base/borrowck.jl
 struct BckTrusted
@@ -157,7 +156,7 @@ const OP_PACC    = 0x0e
 const OP_UNPRES  = 0x0f
 const OP_FIN     = 0x10
 const OP_RELEASE = 0x11
-const OP_GLOBAL  = 0x12 # dst = the shared constant with the number `a`
+const OP_GLOBAL  = 0x12 # dst = a shared constant
 const OP_TOUCH   = 0x13 # not an operation: keeps `args` alive up to here, for the placement of hints
 const OP_TAINT   = 0x14 # not an operation: something that is not understood has seen `args`
 
@@ -280,13 +279,12 @@ struct BckProgram{I<:AbstractInterpreter}
     fns::Vector{BckFn}
     bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries, or (`BCK_REFUSED` => see there), or (BckFn => BckCaught)
     metas::IdDict{Method,Any}
-    constants::Vector{Any}      # shared values that are literals or global constants
-    trusted::Vector{Any}        # what the proof relies on: (function or its name, signature type, reason or model)
+    trusted::Vector{Any}        # what is taken for granted: (function or its name, signature type, reason or model)
     views::Vector{Tuple{Any,BckFn,Int}}     # use of a view of a `Vector`, whose type is given
     shrinks::Vector{Tuple{Any,Any}}         # calls that may shrink a `Vector`: (its type, function)
 end
 BckProgram(interp::AbstractInterpreter) =
-    BckProgram{typeof(interp)}(interp, BckFn[], IdDict{Any,Any}(), IdDict{Method,Any}(), Any[], Any[], Tuple{Any,BckFn,Int}[], Tuple{Any,Any}[])
+    BckProgram{typeof(interp)}(interp, BckFn[], IdDict{Any,Any}(), IdDict{Method,Any}(), Any[], Tuple{Any,BckFn,Int}[], Tuple{Any,Any}[])
 
 bck_str(@nospecialize(xs...)) = Base.string(xs...)::String
 
@@ -622,7 +620,7 @@ function bck_is_default(prog::BckProgram, m::Method)
     return false
 end
 
-# For the certificate and messages. It is only made on demand, because printing types takes longer than all of the analysis.
+# For messages. It is only made on demand, because printing types takes longer than all of the analysis.
 function bck_fn_name(fn::BckFn)
     s = bck_str(fn.sig)
     fn.role === :call || (s = bck_str(fn.role, "_", s))
@@ -1475,14 +1473,8 @@ function bck_constvar(st::BckExtract, @nospecialize val)
     fn = st.fn
     v = get(fn.constants, val, 0)
     v == 0 || return v
-    # The same value is the same object in all functions
-    n = 0
-    for i = 1:length(st.prog.constants)
-        st.prog.constants[i] === val && (n = i)
-    end
-    n == 0 && (push!(st.prog.constants, val); n = length(st.prog.constants))
     v = fn.constants[val] = bck_newvar!(fn, true, 0)
-    push!(fn.blocks[1].ops, BckOp(OP_GLOBAL, 0, v, NO_ARGS, nothing, n, 0, false))
+    push!(fn.blocks[1].ops, BckOp(OP_GLOBAL, 0, v, NO_ARGS, nothing, 0, 0, false))
     return v
 end
 
@@ -4501,157 +4493,6 @@ function bck_lint!(prog::BckProgram, fn::BckFn, @nospecialize(marker))
     return
 end
 
-########################
-# 5. The certificate   #
-########################
-
-function bck_op_uses!(live::BitSet, op::BckOp)
-    op.dst > 0 && delete!(live, op.dst)
-    for a in op.args
-        a > 0 && push!(live, a)
-    end
-    return live
-end
-
-function bck_liveness!(fn::BckFn)
-    for b in fn.blocks
-        empty!(b.live)
-    end
-    changed = true
-    while changed
-        changed = false
-        for i = length(fn.blocks):-1:1
-            b = fn.blocks[i]
-            L = bck_live_out(fn, b)
-            for j = length(b.ops):-1:1
-                bck_op_uses!(L, b.ops[j])
-                b.handler == 0 || union!(L, fn.blocks[b.handler].live)
-            end
-            if length(L) != length(b.live)
-                b.live = L
-                changed = true
-            end
-        end
-    end
-    return
-end
-
-function bck_live_out(fn::BckFn, b::BckBlock)
-    L = BitSet()
-    for s in b.succs
-        union!(L, fn.blocks[s].live)
-    end
-    b.term == 0x01 && b.retv > 0 && push!(L, b.retv)
-    b.handler == 0 || union!(L, fn.blocks[b.handler].live)
-    return L
-end
-
-function bck_write(io, prog::BckProgram, entry::BckFn; stage::String="typed", fns::Vector{BckFn}=prog.fns)
-    p(@nospecialize(xs...)) = Base.println(io, xs...)
-    p("borrowck 2")
-    p("stage ", stage)
-    p("entry ", bck_fn_name(entry))
-    for fn in fns
-        fn.role === :fin && !(fn.status === :trusted) && isempty(fn.blocks) && continue
-        bck_write_fn(io, prog, fn)
-    end
-    p("end")
-    return nothing
-end
-
-function bck_write_fn(io, prog::BckProgram, fn::BckFn)
-    p(@nospecialize(xs...)) = Base.println(io, xs...)
-    list(xs) = Base.join(xs, " ")
-    region(v::Int) = bck_region(fn, v)
-    p("fn ", bck_fn_name(fn), " ", fn.status, fn.status === :trusted ? bck_str(" ", Base.join(Base.split(fn.reason), "_")) : "")
-    modename(m::UInt8) = m === M_BORROW ? "borrow" : m === M_MUT ? "mut" : m === M_MOVE ? "move" : "fin"
-    for i = 1:length(fn.params)
-        fn.group[i] == i && p("region ", region(fn.params[i]), " ", modename(fn.mode[i]))
-    end
-    # only variables that occur
-    used = BitSet()
-    for v in fn.params
-        v == 0 || push!(used, v)
-    end
-    if fn.status !== :trusted
-        bck_liveness!(fn)
-        for b in fn.blocks
-            for op in b.ops
-                op.dst > 0 && push!(used, op.dst)
-                for a in op.args
-                    a > 0 && push!(used, a)
-                end
-            end
-            b.retv > 0 && push!(used, b.retv)
-        end
-    end
-    for v in used
-        p("var ", v, " ", region(v), fn.token[v] ? " token" : fn.ptrk[v] == -1 ? "" : bck_str(" ptr ", fn.ptrk[v], " ", fn.ptrn[v]))
-    end
-    arg(v::Int) = v == 0 ? "_" : bck_str(v)
-    params = fn.params
-    if fn.role === :fin && length(params) == 2 && params[1] == 0
-        params = params[2:2] # a finalizer has one parameter in the format: leave out the function itself
-    end
-    p(list(Any["params", (arg(v) for v in params)...]))
-    p("ret ", fn.ret == RET_NONE ? "none" : fn.ret == RET_NEW ? "new" : fn.ret == RET_SHARED ? "0" : bck_str(region(fn.params[fn.ret])))
-    if fn.status === :trusted
-        p("end")
-        return
-    end
-    for v in fn.violations
-        p("unsupported ", v.rule, " ", Base.replace(v.msg, '\n' => ' '))
-    end
-    for (i, b) in enumerate(fn.blocks)
-        p("block ", i, b.handler == 0 ? "" : bck_str(" handler ", b.handler))
-        U = i == 1 ? b.usable : intersect(b.usable, b.live)
-        p(list(Any["in", U...]))
-        for op in b.ops
-            bck_write_op(p, list, arg, fn, op)
-        end
-        if b.term == 0x01
-            p(b.retv > 0 ? bck_str("ret ", b.retv) : "ret")
-        elseif b.term == 0x02
-            p("throw")
-        else
-            p(list(Any["goto", b.succs...]))
-        end
-    end
-    p("end")
-    return
-end
-
-function bck_write_op(p, list, arg, fn::BckFn, op::BckOp)
-    k = op.kind
-    a = op.args
-    if k === OP_ALLOC;       p(list(Any["alloc", op.dst, a...]))
-    elseif k === OP_COPY;    p(list(Any["copy", op.dst, a...]))
-    elseif k === OP_GLOBAL;  p("global ", op.dst, " c", op.a)
-    elseif k === OP_LOAD;    p("load ", op.dst, " ", a[1])
-    elseif k === OP_STORE;   p("store ", a[1], " ", a[2])
-    elseif k === OP_READ;    p("read ", a[1])
-    elseif k === OP_WRITE;   p("write ", a[1])
-    elseif k === OP_JOIN;    p("join ", op.dst, " ", a[1])
-    elseif k === OP_SEND;    p("send ", a[1], " ", a[2])
-    elseif k === OP_RECV;    p("recv ", op.dst, " ", a[1])
-    elseif k === OP_PRES;    p("pres ", op.dst, " ", a[1])
-    elseif k === OP_PTR;     p("ptr ", op.dst, " ", a[1])
-    elseif k === OP_PACC;    p("pacc ", a[1], " ", op.a, " ", op.b, op.w ? " w" : " r")
-    elseif k === OP_UNPRES;  p("unpres ", a[1])
-    elseif k === OP_FIN;     p("fin ", a[1], " ", bck_fn_name(op.fn::BckFn))
-    elseif k === OP_RELEASE; p(list(Any["release", op.a, a...]))
-    elseif k === OP_SPAWN || k === OP_CALL
-        callee = op.fn::BckFn
-        d = op.dst
-        none = k === OP_CALL && callee.ret == RET_NONE
-        vs = Any[callee.params[i] == 0 ? "_" : arg(a[i]) for i = 1:length(a)]
-        p(list(Any[k === OP_CALL ? "call" : "spawn", none || d == 0 ? "_" : d, bck_fn_name(callee), vs...]))
-        # this case of a union split returns plain data
-        none && d > 0 && p("alloc ", d)
-    end
-    return
-end
-
 ###################
 # The interpreter #
 ###################
@@ -4702,7 +4543,7 @@ code_cache(interp::BorrowInterpreter) = BckCodeCache(interp.codes, InternalCodeC
 code_cache(interp::BorrowInterpreter, wr::WorldRange) = BckCodeCache(interp.codes, InternalCodeCache(nothing, wr))
 
 ##########################################
-# 6. Hints: see borrowck_hints.jl        #
+# 5. Hints: see borrowck_hints.jl        #
 ##########################################
 
 ### replacing the registration of a finalizer
@@ -4829,7 +4670,7 @@ end
 const BCK_STATS = zeros_int(4) # candidates for a direct call; those that do not escape; methods with hints; hints that were removed
 
 ############################
-# 7. Entry points          #
+# 6. Entry points          #
 ############################
 
 bck_has_meta(ir::IRCode) = begin
