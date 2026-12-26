@@ -35,7 +35,7 @@ const FIXED_WORLD = Ref{UInt}(0)
 
 function answer_old(@nospecialize(f), types::Tuple)
     r = try
-        Base.check_program(f, Tuple{types...}; verifier="")
+        Base.check_program(f, Tuple{types...})
     catch e
         e isa InterruptException && rethrow()
         return Answer(false, Symbol[], Method[], Method[], "", first(sprint(showerror, e, catch_backtrace()), 1000))
