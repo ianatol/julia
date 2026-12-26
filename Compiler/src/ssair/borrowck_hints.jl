@@ -1512,9 +1512,12 @@ function bck_insert_hints!(prog::BckProgram, fn::BckFn, ir::IRCode, sv::Optimiza
             m, mt = bck_insert_memory!(ir, h, x, t, true)
             args = Any[h.id, m, x]
             types = Any[Int, mt, t]
+        elseif !h.fin && bck_is_array(t) && isconcretetype(t) && t.parameters[2] in (1, 2)
+            push!(args, Int(Base.datatype_layoutsize(fieldtype(fieldtype(t, :ref), :mem))))
+            push!(types, Int)
         end
         r = findall(Tuple{typeof(f),types...}, method_table(interp); limit=1)
-        (r === nothing || length(r) != 1 || !bck_is_base(r[1].method)) && continue
+        (r === nothing || length(r) != 1 || !bck_is_base(r[1].method) || bck_is_rebound(prog, r[1].method)) && continue
         stmt = Expr(:invoke, specialize_method(r[1]), GlobalRef(Base, name), args...)
         n = bck_insert!(ir, h, stmt, Nothing)
         ir[n][:flag] = IR_FLAG_NOTHROW
