@@ -94,6 +94,13 @@ function edit(text::String, changes::Pair{String,String}...)
     return text
 end
 
+# another result for the only operation of a body, or another kind
+function change_dst!(BC, L, dst, kind=nothing)
+    ops = L.cfns[1].blocks[1].ops
+    op = only(ops)
+    ops[1] = BC.Op(kind === nothing ? op.kind : kind, op.idx, dst, op.args; n=op.n, fn=op.fn)
+end
+
 const SOLUTIONS = SolutionCase[
     SolutionCase("two arguments", "", TWO),
     SolutionCase("a loop with a handler", "", LOOP),
@@ -215,7 +222,29 @@ const SOLUTIONS = SolutionCase[
     SolutionCase("a handler sees what is new in the block", "R10", edit(LOOP, "block 4\nin 1" => "block 4\nin 1 2")),
     SolutionCase("a handler sees what a call takes", "R10", edit(LOOP, "read 2\ngoto 2 3" => "call _ take 1\nalloc 1\ngoto 2 3") *
         "fn take trusted because\n    region 1 move\n    var 1 1\n    params 1\n    ret none\n    end\n"),
-    SolutionCase("a handler of a block without operations", "R10", edit(LOOP, "write 1\nalloc 2\nread 2\n" => "", "block 4\nin 1" => "block 4\nin 1 2"))]
+    SolutionCase("a handler of a block without operations", "R10", edit(LOOP, "write 1\nalloc 2\nread 2\n" => "", "block 4\nin 1" => "block 4\nin 1 2")),
+
+    # found by mutants.jl
+    SolutionCase("a group without a region", "S3", TWO, (BC, L) -> L.cfns[1].group[2] = 1),
+    SolutionCase("an edge with a result", "S5", LOOP, (BC, L) -> L.cfns[1].blocks[1].retv = 1),
+    SolutionCase("an unknown end that looks like an exception", "S5", LOOP, (BC, L) -> (b = L.cfns[1].blocks[3]; b.term = 0x07)),
+    SolutionCase("an exception with an edge", "S5", LOOP, (BC, L) -> (b = L.cfns[1].blocks[3]; b.term = BC.TERM_THROW; push!(b.succs, 2))),
+    SolutionCase("an exception with a result", "S5", LOOP, (BC, L) -> (b = L.cfns[1].blocks[3]; b.term = BC.TERM_THROW; b.retv = 1)),
+    SolutionCase("a usable variable that does not exist, again", "S6", LOOP, (BC, L) -> push!(L.cfns[1].blocks[3].usable, 7)),
+    SolutionCase("a call with a result that does not exist", "S7", call_of(one("borrow"), "call 1 callee 1\n"), (BC, L) -> change_dst!(BC, L, 7)),
+    SolutionCase("a call with an argument that does not exist", "S7", call_of(one("borrow"), "call _ callee 1\n"), (BC, L) -> L.cfns[1].blocks[1].ops[1].args[1] = 7),
+    SolutionCase("a copy to nothing", "S7", call_of(one("borrow"), "copy 1 1\n"), (BC, L) -> change_dst!(BC, L, 0)),
+    SolutionCase("a load to nothing", "S7", call_of(one("borrow"), "load 1 1\n"), (BC, L) -> change_dst!(BC, L, 0)),
+    SolutionCase("a read with a result, again", "S7", call_of(one("borrow"), "read 1\n"), (BC, L) -> change_dst!(BC, L, 1)),
+    SolutionCase("a write with a result", "S7", call_of(one("borrow"), "write 2\n"), (BC, L) -> change_dst!(BC, L, 2)),
+    SolutionCase("a store with a result", "S7", edit(TWO, "write 1\n" => "store 1 1\n"), (BC, L) -> (ops = L.cfns[1].blocks[1].ops; op = ops[2]; ops[2] = BC.Op(op.kind, op.idx, 1, op.args))),
+    SolutionCase("a release with a result", "S7", call_of(one("borrow"), "release 0 3\n"), (BC, L) -> change_dst!(BC, L, 3)),
+    SolutionCase("an unknown operation, again", "S7", call_of(one("borrow"), "release 0 3\n"), (BC, L) -> change_dst!(BC, L, 0, 0x0b)),
+    SolutionCase("an operation that is no call calls something", "S7", call_of(one("borrow"), "read 1\n"), (BC, L) -> (ops = L.cfns[1].blocks[1].ops; op = ops[1]; ops[1] = BC.Op(op.kind, op.idx, 0, op.args; fn=2))),
+    SolutionCase("others are usable after a release", "", call_of(one("borrow"), "release 0 3\nread 1\nwrite 2\n")),
+    SolutionCase("a release that the handler does not notice", "", edit(LOOP, "read 2\ngoto 2 3" => "release 0 2\ngoto 2 3")),
+    SolutionCase("two arguments in two regions", "", call_of(two("mut", "move"), "call _ callee 2 3\n")),
+    SolutionCase("two borrowed arguments in one region", "", call_of(two("borrow", "borrow"), "call _ callee 1 1\n"))]
 
 # What `verify_links` has to find in the hand-written ledgers after a change: `change(BC, L)` returns `false` if `L` does not have what it changes
 first_op(L, kind) = (for c in L.cfns, b in c.blocks, (j, op) in enumerate(b.ops); op.kind === kind && return b, j; end; nothing)

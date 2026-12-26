@@ -1,8 +1,9 @@
 # The accounting audit (account.jl). Every ledger here is made by this file or by hand (corpus/ledgers.jl), so it needs neither the gate nor the solver:
 #
-#     julia test/borrowck/core/account.jl [--quick] [--every]
+#     julia test/borrowck/core/account.jl [--quick] [--every] [--parts | --no-parts]
 #
-# 1. right ledgers pass, 2. after any change of one ticket or of one operation that must exist, they do not, 3. each rule A1 to A9 finds what it is for.
+# 1. right ledgers pass, 2. after any change of one ticket or of one operation that must exist, they do not, 3. each rule A1 to A9 finds what it is for,
+# 4. the functions of account.jl do what they should by themselves (account_parts.jl, `--parts` runs only these).
 using Test
 @isdefined(BorrowCoreTest) || include("core.jl")
 using .BorrowCoreTest
@@ -433,7 +434,9 @@ const OWN_PROGRAMS = Any[
 # Tests    #
 ############
 
-@testset "account: hand-written ledgers" begin
+const ONLY_PARTS = "--parts" in ARGS
+
+ONLY_PARTS || @testset "account: hand-written ledgers" begin
     BC = BorrowCoreTest.CORE[]
     @testset "$(e.name)" for e in TICKET_LEDGERS
         L = solved_ledger(e)
@@ -444,7 +447,7 @@ const OWN_PROGRAMS = Any[
 end
 
 instance(@nospecialize(f), ts) = C.specialize_method(C._findsup(exact_call(Base.signature_type(f, ts)), nothing, Base.get_world_counter())[1])
-@testset "account: operations" begin
+ONLY_PARTS || @testset "account: operations" begin
     BC = BorrowCoreTest.CORE[]
     kinds = Set{UInt8}()
     @testset "$f" for (f, ts) in OWN_PROGRAMS
@@ -467,7 +470,7 @@ end
 
 const EVERY = "--every" in ARGS     # change every ticket of every program, not only those of small ones
 if !("--quick" in ARGS)
-@testset "account: programs" begin
+ONLY_PARTS || @testset "account: programs" begin
     BC = BorrowCoreTest.CORE[]
     made = Any[]
     @testset "$name" for (name, get) in vcat(Any[(c.id, () -> load_case(c)) for c in vcat(PROGS, example_cases(joinpath(@__DIR__, ".."))) if c.stage == 1 && !(c.id in ("shared_state", "bounds"))],
@@ -561,7 +564,7 @@ const BAD = Any[
     ("A8", BP.ivdep, Tuple{Int}), ("A12", BP.wide, Tuple{Int}), ("A12", BP.grows, Tuple{Type{Int},Int})]
 
 # What a gate with holes would pass on is found, by the rule that is for it
-@testset "account: wrong claims" begin
+ONLY_PARTS || @testset "account: wrong claims" begin
     @testset "$code $f" for (code, f, ts) in BAD
         L = make_ledger(f, ts; lax=true)
         @test L isa BorrowCoreTest.CORE[].Ledger
@@ -571,7 +574,7 @@ const BAD = Any[
 end
 
 # Single statements, as inference would leave them behind or as nobody would ever make them
-@testset "account: statements" begin
+ONLY_PARTS || @testset "account: statements" begin
     BC = BorrowCoreTest.CORE[]
     L = make_ledger(AP.sym, Tuple{AP.Obj})
     A, S, G = Core.Argument, Core.SSAValue, GlobalRef
@@ -683,7 +686,7 @@ range(n::Int) = 1:n
 end
 const MM = MoreMethods
 
-@testset "account: ledgers and tables" begin
+ONLY_PARTS || @testset "account: ledgers and tables" begin
     BC = BorrowCoreTest.CORE[]
     codes(L, args...) = acodes(audit(L, args...))
     L = make_ledger(MM.arg, Tuple{VI,Int})
@@ -788,7 +791,7 @@ const MM = MoreMethods
 end
 
 # The audit has its own kinds. They have to agree with those that decide which values have a variable
-@testset "account: kinds" begin
+ONLY_PARTS || @testset "account: kinds" begin
     BC = BorrowCoreTest.CORE[]
     ts = Any[Any, Int, Ptr{Int}, String, Symbol, Module, Type, Type{Int}, DataType, Union{Int,String}, Union{Int,VI}, Vector, VI, Memory{Int}, Core.SimpleVector, Method, Task,
              Tuple{}, Tuple{Int}, Tuple{Any}, Tuple{Vararg{Int}}, Pair{Int,VI}, Pair{Int,String}, Base.RefValue{Int}, Core.Box, Threads.Atomic{Int}, BP.S, BP.Obj, BP.Holder,
@@ -799,3 +802,5 @@ end
     @test Any[t for t in ts if BC.account_tracked(t) != (BC.kind(t) === BC.K_TRACKED)] == []
     @test length(ts) > 500
 end
+
+"--no-parts" in ARGS || include("account_parts.jl")

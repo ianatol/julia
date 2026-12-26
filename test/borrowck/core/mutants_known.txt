@@ -91,3 +91,59 @@ tables.jl CONVERSIONS: ConversionRule(Core.Intrinsics.bitcast, Char, UInt32, S_E
     Implied: `Char` and `UInt32` have the same size.
 tables.jl CONVERSIONS: ConversionRule(Core.Intrinsics.bitcast, UInt32, Char, S_EQUAL): S_EQUAL -> S_ANY
     Implied, as the last one.
+verify.jl verify: rethrow() -> true
+    Only for Ctrl-C: the answer would then be a refusal (C0), so nothing is accepted because of this change.
+verify.jl verify_regions: [root[w] == -2] -> false
+    The next line does the same: a circle then gets the root -2, which is not a region (S2) either.
+verify.jl verify_regions: [root[w] != -1] -> false
+    It only saves time: the way to the root is followed once more.
+verify.jl verify_shape: [k === OP_RELEASE] -> true
+    Implied: a kind that is not known is also refused by the last line of `verify_block!`.
+verify.jl verify_block!: [k !== OP_READ] -> false
+    Implied: `verify_shape` refuses each kind that is not known before the rules R are looked at.
+verify.jl verify_block!: [!isempty(gone)] -> true
+    It only saves time: nothing is taken away then, and the handler was compared before.
+verify.jl verify_block!: op.dst == 0 -> false
+    It would add 0 to the usable variables. An operand 0 is never looked up, and S6 allows no 0 in `usable`.
+verify.jl verify_block!: b.term === TERM_RET -> true
+    Implied: by S5 only a return has a `retv`.
+verify.jl verify_links: nb <= length(L.cfns) -> true
+    The loops then go behind the end of `cfns`, and `verify` refuses that with C0.
+verify.jl verify_types: T isa DataType && T.name === Tuple.name -> true
+    For a type with variables, `parameters` raises an error, which `verify` refuses with C0. Other types are not possible in a `MethodInstance` of a method.
+verify.jl verify_types: T isa DataType -> true
+    As the last one.
+verify.jl verify_types: T.name === Tuple.name -> true
+    As the last one.
+verify.jl verify_types: t isa Type -> true
+    Implied: `verify_same` tests it again.
+verify.jl verify_same: a[i] isa Type -> true
+    Implied: the callers give only types as `a`.
+verify.jl verify_same: b[i] isa Type -> true
+    Implied: something that is equal to a type is a type.
+verify.jl verify_trusted!: m isa Method -> true
+    A module has no signature and is the method of no row, so the lines below refuse it, or `verify` does with C0.
+verify.jl verify_trusted!: ts !== nothing -> true
+    `verify_same` then raises an error, which `verify` refuses with C0.
+verify.jl verify_trusted!: (c.params[i] != 0) == tracked[i] -> true
+    Implied: by S3 a parameter has a group if and only if it has a variable, and `verify_expects` compares the groups with those that `tracked` gives.
+verify.jl verify_row_signature: mode[i] === MODE_VALUE -> false
+    Implied: a row has the mode `MODE_VALUE` exactly where it has the group 0, see `mkrow`.
+verify.jl verify_row_signature: g <= 0 -> false
+    Implied, as the last one.
+verify.jl verify_own_signature: has[s] -> true
+    Implied: a class with more than one slot has only slots with a region, as `into` is not followed otherwise.
+verify.jl verify_body!: m isa Method -> true
+    `own_meta` raises an error for a module, which `verify` refuses with C0. The kernel only reads bodies of methods.
+verify.jl verify_body!: length(c.params) >= na -> true
+    The loop below then goes behind the end of `params`, and `verify` refuses that with C0.
+verify.jl verify_body!: c.params[o] == 0 -> true
+    Implied for a part with a variable: the loop below allows no variable for the argument then. A part without one says nothing.
+verify.jl verify_body!: length(c.params) == na -> true
+    Implied: the signature has `na` groups, so `verify_expects` refuses each other length.
+verify.jl verify_operands!: operands === nothing -> false
+    The loop below then raises an error, which `verify` refuses with C0.
+verify.jl verify_operands!: cases !== nothing -> true
+    `length(nothing)` raises an error, which `verify` refuses with C0.
+verify.jl verify_operands!: p <= na -> false
+    It would only refuse more: nothing that is refused now would be accepted.

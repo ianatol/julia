@@ -20,6 +20,15 @@ const VERIFY_IS_STUB = any(r -> endswith(r.text, "it is not written yet"), invok
         # there are no bodies, so this is never a yes
         @test !isempty(invokelatest(BC.verify, L))
     end
+    # a refusal knows its statement, if there is one
+    for (at, idx) in ((5, 5), (0, 0), (-1, 0), (typemax(Int32) + 1, 0))
+        L = solution(SolutionCase("", "R3", call_of(one("borrow"), "write 1\n"), (BC, L) -> (ops = L.cfns[1].blocks[1].ops; ops[1] = BC.Op(ops[1].kind, at, 0, ops[1].args))))
+        @test only(invokelatest(BC.verify_rules, L)).idx == idx
+    end
+    # what `verify` stumbles over is refused
+    L = solution(first(SOLUTIONS))
+    resize!(L.cfns, 2)
+    @test codes(invokelatest(BC.verify, L)) == ["C0"]
     # solutions in text form, from the tests of the old checker, that have an equivalent
     dir = joinpath(@__DIR__, "corpus", "solutions")
     old = [f => parse_solution(read(joinpath(dir, f), String)) for f in readdir(dir)]

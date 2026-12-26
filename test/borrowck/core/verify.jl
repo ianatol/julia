@@ -80,7 +80,7 @@ const SIGNATURES = Any[
 const WRONG_SIGNATURES = Any[
     ([:c], [:mut], [:self, :a, :b], "exactly one argument"), ([:a], [:mut], [:self, :a, :a], "exactly one argument"), ([:a, :a], [:mut, :mut], [:self, :a, :b], "twice"),
     ([:ret, :ret], [:a, :a], [:self, :a, :b], "twice"), ([:a], [:shared], [:self, :a, :b], "unknown mode"), ([:a], [Symbol("into c")], [:self, :a, :b], "unknown mode"),
-    ([:ret], [:c], [:self, :a, :b], "unknown origin"), ([:ret], [:mut], [:self, :a, :b], "unknown origin"), ([:a], Symbol[], [:self, :a, :b], "cannot be read"),
+    ([:ret], [:c], [:self, :a, :b], "unknown origin"), ([:ret], [:mut], [:self, :a, :b], "unknown origin"), ([:a], [Symbol("onto b")], [:self, :a, :b], "unknown mode"), ([:a], Symbol[], [:self, :a, :b], "cannot be read"),
     (Symbol[], Symbol[], [:self, :a], "number of arguments")]
 
 # A ledger for one body, in which the calls of methods get the tickets that `kinds` says, in order: the id of a row, or `:trusted`. The solution is text
@@ -138,7 +138,7 @@ const LOST_ENTRY = around("mut", "none", "var 2 2\n", "call 2 t _ _ @6.1\n ret @
 
 @testset "signatures" begin
     BC = BorrowCoreTest.CORE[]
-    modes = Dict('_' => BC.MODE_VALUE, 'b' => BC.MODE_B, 'm' => BC.MODE_M, 'v' => BC.MODE_V)
+    modes = modes_of = Dict('_' => BC.MODE_VALUE, 'b' => BC.MODE_B, 'm' => BC.MODE_M, 'v' => BC.MODE_V)
     sig_of(meta, m, tracked) = invokelatest(BC.verify_own_signature, meta, m, tracked, meta.trusted !== nothing)
     @testset "$(s[1])" for s in SIGNATURES
         m = instance_of(s[1]).def
@@ -153,6 +153,32 @@ const LOST_ENTRY = around("mut", "none", "var 2 2\n", "call 2 t _ _ @6.1\n ret @
     @testset "$names $ms" for (names, ms, slots, why) in WRONG_SIGNATURES
         r = sig_of(BC.OwnMeta(names, ms, nothing, slots), m, [false, true, true])
         @test r isa String && occursin(why, r)
+    end
+    own(names, modes, slots, m, tracked, trusted) = invokelatest(BC.verify_own_signature, BC.OwnMeta(names, modes, nothing, slots), m, tracked, trusted)
+    @test own(Symbol[], Symbol[], Symbol[], m, Bool[], false) == "the signature cannot be read"
+    # only the last slot of a trusted method with varargs can stand for several operands
+    va = instance_of(Tuple{typeof(VP.t_varargs),VP.Box}).def
+    for (method, trusted, ok) in ((va, true, true), (va, false, false), (m, true, false), (m, false, false))
+        r = own(Symbol[], Symbol[], [:self, :a, :b], method, [false, true, true, true], trusted)
+        @test ok ? r.group == [0, 2, 3, 3] : r == "the number of arguments does not fit"
+    end
+    # `into` says nothing between two arguments without a region
+    r = own([:a], [Symbol("into b")], [:self, :a, :b], m, [false, false, false], false)
+    @test r isa BC.VerifySignature && r.group == [0, 0, 0]
+    # rows
+    row(modes, ret, tracked) = invokelatest(BC.verify_row_signature, invokelatest(BC.mkrow, 1, m, m.sig, BC.L_CALL, modes, ret), tracked)
+    @testset "$modes $ret $tracked" for (modes, ret, tracked, want) in Any[
+            ((:mut, :borrow), 1, [false, true, true], ([0, 2, 3], "_mb", 2)),
+            ((:mut, :borrow), 2, [false, true, true], ([0, 2, 3], "_mb", 3)),
+            ((:borrow, :into1), 1, [false, true, true], ([0, 2, 2], "_bb", 2)),
+            ((:mut, :into1), :new, [false, false, true], ([0, 0, 3], "__m", :RET_NEW)),
+            ((:mut, :move), :new, [false, true, true], ([0, 2, 3], "_mv", :RET_NEW)),
+            ((:mut, :move), :static, [false, true, false], ([0, 2, 0], "_m_", :RET_NONE)),
+            ((:mut, :value), 1, [false, true, true], nothing),
+            ((:value, :mut), 2, [true, false, true], nothing)]
+        r = row(modes, ret, tracked)
+        want === nothing ? (@test r == "the row does not allow a reference here") :
+            @test (r.group, r.mode, r.ret) == (want[1], [modes_of[x] for x in want[2]], want[3] isa Symbol ? getglobal(BC, want[3]) : want[3])
     end
 end
 
@@ -173,6 +199,8 @@ const BODY_CASES = Any[
         around("borrow", "none", "", "call _ t _ 1 _ @6.1\nret @8", 10, 11) * TRUSTED_GUARD * "fn t trusted because\nregion 1 borrow\nvar 1 1\nparams _ 1 _\nret new\nend\n" * TRUSTED_UNCHECKED), "C2"),
     ("a static result with a reference", () -> verify_ledger(Tuple{typeof(VP.static2),VP.Box}, Any[20, 21], around("borrow", "none", "", "ret @5", 7, 8) * TRUSTED_GUARD * TRUSTED_UNCHECKED), "C5 C6"),
     ("an origin, but no reference", () -> verify_ledger(Tuple{typeof(VP.noreference),VP.Box}, Any[20, 21], around("borrow", "none", "", "ret @5", 7, 8) * TRUSTED_GUARD * TRUSTED_UNCHECKED), ""),
+    ("a result from an argument without a region that nobody uses", () -> verify_ledger(Tuple{typeof(VP.entry2),VP.Box}, Any[20, :trusted, 21],
+        replace(LOST_ENTRY, "call 2 t" => "call _ t")), ""),
     ("a closure that is given by its parts", () -> parts_ledger(), "")]
 
 # `closed`: the closure has no variable, and `unused` gets what it captures as two parameters
@@ -301,6 +329,126 @@ end
         L = make()
         @test invokelatest(BC.verify, L) == []
         @test invokelatest(change, BC, L)
+        @test rule_codes(invokelatest(BC.verify, L)) == split(code)
+    end
+end
+
+# Programs that went through the kernel up to the solver, for what the ledgers above do not have
+module KernelPrograms
+using Base: @borrowck, @own
+@own trusted="t" a=:mut b=into(a) t_into(a::Vector{Vector{Int}}, b::Vector{Int}) = nothing
+@own trusted="t" a=:mut t_mut(a::Vector{Int}) = nothing
+@own a=:mut not_trusted(a::Vector{Int}) = nothing
+@own trusted="t" xs=:borrow t_varargs(xs...) = nothing
+@own x=:mut v=into(x) group(x::Vector{Vector{Int}}, v::Vector{Int}) = (t_into(x, v); 1)
+@own x=:mut mutates(x::Vector{Int}) = (t_mut(x); 1)
+@borrowck several(x::Vector{Int}) = (t_varargs(x, x); 1)
+@borrowck gives(x::Vector{Int}) = (y = move([1]); y[1])
+@borrowck element(x::Vector{Int}) = x[1]
+@borrowck narrow(x::Int, b::Bool) = (y = b ? x : "a"; y isa Int ? y : 0)
+@own ret=:static static(x::Vector{Int}) = 1
+@noinline one_arg(x) = x[1]
+@noinline two_args(x, i) = x[i]
+@noinline rest(x, xs...) = x[1] + length(xs)
+@borrowck calls(x::Vector{Int}) = one_arg(x) + two_args(x, 1)
+@borrowck varargs(x::Vector{Int}) = rest(x, x, x) + rest(x)
+@borrowck counts(n::Int) = (s = 0; for i in 1:n; s += i; end; s)
+struct Pair2; a::Int; b::Vector{Int}; end
+@borrowck makes(x::Int) = Pair2(x, [x]).a
+@noinline apply(f, x) = f(x)
+@borrowck captures(x::Vector{Int}, z::Vector{Int}, n::Int) = apply(y -> (y + n) + (x[1] + z[1]), 1)
+@noinline maybe(x) = 1
+@borrowck nullable(x::Vector{Int}) = maybe(x)
+end
+const KP = KernelPrograms
+function kernel_ledger(@nospecialize(f), @nospecialize(types))
+    r = run_check(f, Tuple{types...}, stage1_table(); upto=:solve)
+    # that a method has no signature is a matter of the policy, not of the solution
+    r.status === :solved || r.status === :violations && all(v -> v[2].rule === :no_signature, r.violations) || error("$f: $(r.status) $(BorrowCoreTest.phrases(r)) $(r.text)")
+    return r.ledger
+end
+cfn_named(L, name) = only(c for c in L.cfns if contains(c.name, name))
+# Another function in the place of a trusted one, also in the tickets
+function rekey!(BC, L, i, mi; row=L.cfns[i].row, argtypes=L.cfns[i].argtypes)
+    old, key = L.cfns[i].key, BC.FnKey(mi)
+    for fn in L.order, (j, t) in enumerate(fn.tickets)
+        t.callee === old && (fn.tickets[j] = move_ticket!(BC, t; callee=key))
+    end
+    return replace_cfn!(BC, L, i; key, row, argtypes)
+end
+const KERNEL_CASES = Any[(KP.group, (Vector{Vector{Int}}, Vector{Int})), (KP.mutates, (Vector{Int},)), (KP.several, (Vector{Int},)), (KP.gives, (Vector{Int},)),
+    (KP.element, (Vector{Int},)), (KP.narrow, (Int, Bool)), (KP.static, (Vector{Int},)), (KP.calls, (Vector{Int},)), (KP.varargs, (Vector{Int},)), (KP.makes, (Int,)), (KP.counts, (Int,)),
+    (KP.captures, (Vector{Int}, Vector{Int}, Int)), (KP.nullable, (Vector{Int},))]
+const KERNEL_CHANGES = Any[
+    ("another entry point, and nothing else", KP.calls, "C1", (BC, L) -> BC.Ledger(L.world, L.order[2].key, L.table, L.fns, L.order, L.evidence, L.refusals, L.cfns)),
+    ("one region of a trusted method counts as two", KP.group, "C2 R7", (BC, L) -> (c = cfn_named(L, "t_into"); v = c.params[3]; c.vars[v].parent = v; c.group[3] = 3; L)),
+    ("a row for a more general method", KP.element, "C2", function (BC, L)
+        c = cfn_named(L, "getindex")
+        general = which(getindex, (AbstractArray, Vararg{Int}))
+        rekey!(BC, L, c.number, C.specialize_method(general, c.key.mi.specTypes, Core.svec()))
+        L
+    end),
+    ("a row for types that it does not have", KP.element, "C2", function (BC, L)
+        c = cfn_named(L, "getindex")
+        T = Any[c.argtypes[1], Array{Int,3}, Int]
+        rekey!(BC, L, c.number, instance_of(Tuple{T...}); argtypes=T)
+        L
+    end),
+    ("a method with a signature counts as trusted", KP.mutates, "C2", function (BC, L)
+        c = cfn_named(L, "t_mut")
+        T = Any[typeof(KP.not_trusted), Vector{Int}]
+        rekey!(BC, L, c.number, instance_of(Tuple{T...}); argtypes=T)
+        L
+    end),
+    ("a ticket for another row", KP.element, "C3", (BC, L) -> (ts = L.order[1].tickets; i = findfirst(t -> t.id == 3, ts); ts[i] = move_ticket!(BC, ts[i]; id=4); L)),
+    ("an operand less of a trusted method", KP.several, "C6", function (BC, L)
+        c = cfn_named(L, "t_varargs")
+        T = Any[c.argtypes[1:2]...]
+        rekey!(BC, L, c.number, instance_of(Tuple{T...}); argtypes=T)
+        c = L.cfns[c.number]
+        foreach(pop!, (c.params, c.origin, c.group, c.mode))
+        for b in L.cfns[1].blocks, op in b.ops
+            op.kind === BC.OP_CALL && op.fn == c.number && pop!(op.args)
+        end
+        L
+    end),
+    ("a call of a method with an argument more", KP.calls, "C6", function (BC, L)
+        one, two = cfn_named(L, "one_arg"), cfn_named(L, "two_args")
+        ts = L.order[1].tickets
+        i = findfirst(t -> t.callee === one.key, ts)
+        ts[i] = move_ticket!(BC, ts[i]; callee=two.key)
+        for b in L.cfns[1].blocks, (j, op) in enumerate(b.ops)
+            op.kind === BC.OP_CALL && op.fn == one.number && (b.ops[j] = BC.Op(op.kind, op.idx, op.dst, [op.args; 0]; n=op.n, fn=two.number))
+        end
+        L
+    end),
+    ("a part without a reference", KP.captures, "", function (BC, L)
+        c = cfn_named(L, "apply")
+        push!(c.params, 0); push!(c.origin, 2); push!(c.group, 0); push!(c.mode, BC.MODE_VALUE)
+        for b in L.cfns[1].blocks, op in b.ops
+            op.kind === BC.OP_CALL && op.fn == c.number && push!(op.args, 0)
+        end
+        L
+    end),
+    ("a body counts as trusted, and has nothing", KP.nullable, "C1", (BC, L) -> (c = cfn_named(L, "maybe"); empty!(c.blocks); replace_cfn!(BC, L, c.number; status=:trusted); L)),
+    ("a part of something with an abstract type", KP.nullable, "C4", function (BC, L)
+        c = cfn_named(L, "maybe")
+        c.argtypes[2] = L.order[c.number].ir.argtypes[2] = Union{Nothing,Vector{Int}}
+        push!(c.params, c.params[2]); push!(c.origin, 2); push!(c.group, 3); push!(c.mode, c.mode[2])
+        c.params[2] = c.group[2] = 0; c.mode[2] = BC.MODE_VALUE
+        for b in L.cfns[1].blocks, op in b.ops
+            op.kind === BC.OP_CALL && op.fn == c.number && (push!(op.args, op.args[2]); op.args[2] = 0)
+        end
+        L
+    end)]
+@testset "ledgers of the kernel" begin
+    BC = BorrowCoreTest.CORE[]
+    types = IdDict{Any,Any}(KERNEL_CASES)
+    @testset "$f" for (f, ts) in KERNEL_CASES
+        @test rule_codes(invokelatest(BC.verify, kernel_ledger(f, ts))) == []
+    end
+    @testset "$name" for (name, f, code, change) in KERNEL_CHANGES
+        L = invokelatest(change, BC, kernel_ledger(f, types[f]))
         @test rule_codes(invokelatest(BC.verify, L)) == split(code)
     end
 end
