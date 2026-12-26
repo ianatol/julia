@@ -13,7 +13,7 @@ const VERIFIER = get(ENV, "JULIA_BORROWCK_VERIFY", "")
 rules(@nospecialize(f), @nospecialize(tt=())) = unique(v.rule for v in check_program(f, tt; verifier="").violations)
 function accepted(@nospecialize(f), @nospecialize(tt=()))
     r = check_program(f, tt; verifier=VERIFIER)
-    ok = isempty(r.violations) && r.status === (isempty(VERIFIER) ? :not_verified : :proven)
+    ok = isempty(r.violations) && r.status === (isempty(VERIFIER) ? :not_verified : :no_violations)
     ok || show(stderr, MIME("text/plain"), r)
     return ok
 end
@@ -32,9 +32,9 @@ getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.
     Base.include(mod, path)
     entry = Base.invokelatest(getglobal, mod, :main)
     r = Base.invokelatest(check_program, entry, (); verifier=VERIFIER)
-    if only(header["verdict"]) == "proven"
+    if only(header["verdict"]) == "no_violations"
         @test isempty(r.violations)
-        isempty(VERIFIER) || @test r.status === :proven
+        isempty(VERIFIER) || @test r.status === :no_violations
         Base.invokelatest(entry)
     else
         rule, at = Symbol(only(header["rule"])), only(header["at"])
@@ -762,7 +762,7 @@ end
     @borrowck f1(n::Int) = (v = zeros(n); v[1] + v[2])
     r = check_program(f1, (Int,); verifier="")
     s = sprint(show, MIME("text/plain"), r)
-    @test occursin("not verified", s) && !occursin("proven", s)
+    @test occursin("not verified", s) && !occursin("proven", s) && occursin("experimental", s) && occursin("not a guarantee", s)
     @test occursin("getindex", s)
     @test startswith(r.certificate, "borrowck 2\nstage typed\nentry ")
     @test endswith(r.certificate, "end\n")
@@ -778,8 +778,17 @@ end
     err = only(r.violations)
     @test (err.rule, err.func, err.line) == (:use_after_move, "f2", line)
     s = sprint(show, MIME("text/plain"), r)
-    @test occursin("`v` is used after", s) && occursin("length(w)", s) && occursin("not proven", s)
+    @test occursin("`v` is used after", s) && occursin("length(w)", s) && occursin("violations found: 1", s) && !occursin("no violations", s)
     @test occursin("use_after_move", sprint(showerror, err))
+    @borrowck f3(v::Vector{Any}) = length(string(v[1]))
+    s = sprint(show, MIME("text/plain"), check_program(f3, (Vector{Any},); verifier=""))
+    @test occursin("cannot be checked", s) && !occursin("violations found", s)
+    if !isempty(VERIFIER)
+        r = check_program(f1, (Int,); verifier=VERIFIER)
+        s = sprint(show, MIME("text/plain"), r)
+        @test r.status === :no_violations
+        @test occursin("no violations found", s) && occursin("experimental", s) && occursin("not a guarantee", s) && !occursin("proven", s)
+    end
     @test (@check_program f1(3)) == 0.0
     ran = Ref(false)
     @test_throws BorrowCheckError @check_program f2()
@@ -2463,7 +2472,7 @@ end
     @test Int[f1(1000, b, c)[1] for b in (true, false), c in (true, false)] == [2 1; 2 3]
 end
 
-# Is this not proven, for this reason? `reason` is how the message starts. Methods with a violation have no hints either.
+# Is this rejected, for this reason? `reason` is how the message starts. Methods with a violation have no hints either.
 function refused(reason::String, @nospecialize(f), @nospecialize(tt=()))
     r = check_program(f, tt; verifier="")
     ok = r.status === :rejected && isempty(r.hints) &&
@@ -2949,4 +2958,318 @@ struct VecAndInt; v::Vector{Int}; k::Int; end
         read(path, String)
     end
     @test !occursin("Internal error", err)
+end
+
+module ModuleGlobals
+    const big = fill(3.0, 5000)
+    const n = 5
+    module Inner; const small = [1, 2, 3]; end
+    variable::Int = 1
+end
+
+@testset "`getfield` of a module is `getglobal`" begin
+    @noinline @borrowck g1() = getfield(ModuleGlobals, :big)
+    @noinline @borrowck g2() = getfield(getfield(ModuleGlobals, :Inner), :small)
+    @borrowck f1() = (s = sum(getfield(ModuleGlobals, :big)); w = fill(9.0, 5000); s + 0 * w[1] + sum(getfield(ModuleGlobals, :big)))
+    @borrowck f2() = (s = sum(g1()); w = fill(9.0, 5000); s + 0 * w[1])
+    @borrowck f3() = sum(g2())
+    @borrowck f4() = (f = getfield; sum(f(ModuleGlobals, :big, true)))
+    @borrowck f5() = getfield(ModuleGlobals, :variable)
+    @borrowck f6(n::Int) = (b = getfield(ModuleGlobals, :big); t = Threads.@spawn (c = getfield(ModuleGlobals, :big); c[n] += 1.0; nothing); b[n] += 1.0; fetch(t); 0)
+    @borrowck f7() = sum(getglobal(ModuleGlobals, :big))
+    @borrowck f8(c::Bool) = getfield(c ? ModuleGlobals : (big = 1,), :big) isa Int
+    for f in (f1, f2, f3, f4, f5, f7)
+        r = check_program(f, (); verifier="")
+        @test unique(v.rule for v in r.violations) == [:shared_state] && isempty(r.hints)
+    end
+    @test rules(f6, (Int,)) == [:shared_state] && rules(f8, (Bool,)) == [:unsupported]
+    @test sum(ModuleGlobals.big) == 15000.0
+    @borrowck f9() = getfield(ModuleGlobals, :n)
+    @test accepted(f9) && f9() == 5
+end
+
+mutable struct SelfStore; v::Vector{Float64}; end
+@own trusted=:stores self=:mut v=into(self) @noinline (c::SelfStore)(v::Vector{Float64}; scale::Float64=1.0) = (c.v = v; nothing)
+@own trusted=:stores self=:mut v=into(self) @noinline self_keep!(n::Int, self::SelfStore, v::Vector{Float64}) = (self.v = v; nothing)
+@own self=:mut v=into(self) @noinline self_keep_checked!(n::Int, self::SelfStore, v::Vector{Float64}) = (self.v = v; nothing)
+struct SelfField{T}; a::T; end
+@own ret=:self @noinline (f::SelfField)(i::Int; z=[1]) = f.a
+@own self=:mut nothing_to_change(v::Vector{Int}) = length(v)
+@own v=into(n) into_number(v::Vector{Int}, n::Int) = length(v)
+@own trusted=:x ret=:n from_number(n::Int) = fill(n, 100)
+@own n=:mut change_number(n::Int) = n
+@own a=:mut change_any(a::T) where {T} = nothing
+@own a=:mut v=into(a) into_any(a, v::Vector{Int}) = nothing
+
+@testset "`self` in signatures" begin
+    @borrowck f1(n::Int) = (c = SelfStore(Float64[]); v = fill(1.0, n); c(v; scale=1.0); w = fill(7.0, n); s = sum(c.v); s + 0 * w[1])
+    @borrowck f2(n::Int) = (c = SelfStore(Float64[]); v = fill(1.0, n); self_keep!(1, c, v); w = fill(7.0, n); s = sum(c.v); s + 0 * w[1])
+    @borrowck f3(n::Int) = (c = SelfStore(Float64[]); v = fill(1.0, n); self_keep_checked!(1, c, v); w = fill(7.0, n); s = sum(c.v); s + 0 * w[1])
+    @borrowck f4(n::Int) = (f = SelfField(fill(2.0, n)); u = f(1; z=[2]); w = fill(9.0, n); sum(u) + 0 * w[1])
+    @borrowck function f5(n::Int)
+        acc = Float64[]
+        @own self=:mut inner!(x; k=2) = (push!(acc, sum(x) * k); nothing)
+        for i in 1:3; inner!(fill(1.0, n)); inner!(fill(1.0, n); k=3); end
+        return sum(acc)
+    end
+    @borrowck function f6(n::Int)
+        all = Vector{Float64}[]
+        @own x=into(self) keep!(x; k=2) = (push!(all, x); nothing)
+        for i in 1:3; keep!(fill(1.0, n); k=3); end
+        return sum(x -> x[1], all)
+    end
+    @borrowck f7(n::Int) = (a = fill(2.0, n); @own(ret=:self, get(x; k=2) = a); u = get(1; k=3); w = fill(9.0, n); sum(u) + 0 * w[1])
+    for n in (100, 5000)
+        @test [f(n) for f in (f1, f2, f3, f4, f5, f6, f7)] == [n, n, n, 2n, 15n, 3.0, 2n]
+    end
+    for f in (f1, f2, f3, f5, f6)
+        @test accepted(f, (Int,))
+    end
+    # a mode that has no meaning
+    @borrowck g1() = nothing_to_change([1])
+    @borrowck g2() = into_number([1], 2)
+    @borrowck g3() = from_number(2)[1]
+    @borrowck g4() = change_number(2)
+    @borrowck g5() = into_any(1, [1])
+    for f in (g1, g2, g3, g4, g5)
+        @test rules(f) == [:signature]
+    end
+    # but it can depend on type parameters
+    @borrowck g6() = (change_any(1); change_any([1]); into_any([1], [2]); 0)
+    @test accepted(g6)
+end
+
+# Methods that others define for functions that the checker knows
+const OWN_POOL = Vector{Float64}[]
+struct OwnKey; k::Vector{Float64}; end
+struct OwnBits; a::Int; end
+struct OwnCall; a::Vector{Float64}; end
+@borrowck (f::OwnCall)(x) = x + f.a[1]
+mutable struct OwnBox; v::Vector{Float64}; end
+@noinline Base.getindex(t::Tuple{OwnKey,Vector{Float64}}, i::Int) = (push!(OWN_POOL, getfield(t, 2)); getfield(t, i))
+@noinline Base.Generator(f::OwnCall, v::Vector{Float64}) = (push!(OWN_POOL, v); invoke(Base.Generator, Tuple{Any,Any}, f, v))
+@noinline Base.Iterators.Filter(f::OwnCall, v::Vector{Float64}) = (push!(OWN_POOL, v); invoke(Base.Iterators.Filter, Tuple{Any,Any}, f, v))
+@noinline Base.drop!(s::OwnBox) = (push!(OWN_POOL, s.v); nothing)
+@noinline Base.convert(::Type{Ptr{OwnBits}}, p::Ptr{Float64}) = (push!(OWN_POOL, unsafe_wrap(Vector{Float64}, p, 1)); reinterpret(Ptr{OwnBits}, p))
+@noinline Base.reinterpret(::Type{Int}, b::OwnBox) = (push!(OWN_POOL, b.v); 1)
+@noinline Ptr{OwnBits}(p::Ptr{Float32}) = (push!(OWN_POOL, Float64[]); reinterpret(Ptr{OwnBits}, p))
+@noinline Base.:(!==)(a::OwnBox, b::OwnBox) = (push!(OWN_POOL, a.v); true)
+@noinline Base.pointer(b::OwnBox) = (push!(OWN_POOL, b.v); pointer(b.v))
+@noinline Base.put!(c::Channel{OwnBox}, b::OwnBox) = (push!(OWN_POOL, b.v); b)
+@noinline Base.take!(c::Channel{OwnBox}) = OwnBox(OWN_POOL[1])
+@noinline Base.fetch(t::Task, b::OwnBox) = (push!(OWN_POOL, b.v); 1)
+@noinline Base.with_lock(f::OwnCall, l::Locked{OwnBox}) = (push!(OWN_POOL, f.a); 1)
+@noinline Base.finalizer(f::OwnCall, b::OwnBox) = (push!(OWN_POOL, b.v); b)
+@noinline Base.unsafe_load(p::Ptr{OwnBits}, i::Int) = (push!(OWN_POOL, Float64[]); OwnBits(1))
+@noinline Base._borrowck_guard(b::OwnBox) = (push!(OWN_POOL, b.v); 1)
+
+@testset "methods of others for functions that the checker knows" begin
+    @noinline @borrowck t1(k::OwnKey) = (t = (k, fill(2.0, 1)); sum(t[2]))
+    @noinline @borrowck t2(f::OwnCall) = (s = 0.0; for x in Base.Generator(f, fill(2.0, 1)); s += x; end; s)
+    @noinline @borrowck t3(f::OwnCall) = (s = 0.0; for x in Base.Iterators.Filter(f, fill(2.0, 1)); s += x; end; s)
+    @borrowck f1(n::Int) = (k = OwnKey(fill(1.0, n)); n > 5 ? t1(k) : 0.0)
+    @borrowck f2(n::Int) = (k = OwnCall(fill(1.0, n)); n > 5 ? t2(k) : 0.0)
+    @borrowck f3(n::Int) = (k = OwnCall(fill(1.0, n)); n > 5 ? t3(k) : 0.0)
+    @borrowck f4(n::Int) = (b = OwnBox(fill(1.0, n)); n > 5 && drop!(b); 0.0)
+    @borrowck f5(n::Int) = (v = fill(1.0, n); GC.@preserve v begin; q = convert(Ptr{OwnBits}, pointer(v)); end; 0.0)
+    @borrowck f6(n::Int) = (b = OwnBox(fill(1.0, n)); reinterpret(Int, b))
+    @borrowck f7(n::Int) = (v = fill(1.0f0, n); GC.@preserve v begin; q = Ptr{OwnBits}(pointer(v)); end; 0.0)
+    @borrowck f8(n::Int) = (a = OwnBox(fill(1.0, n)); b = OwnBox(fill(1.0, n)); a !== b)
+    @borrowck f9(n::Int) = (b = OwnBox(fill(1.0, n)); GC.@preserve b begin; q = pointer(b); end; 0.0)
+    @borrowck f10(n::Int) = (b = OwnBox(fill(1.0, n)); c = Channel{OwnBox}(1); put!(c, b); 0.0)
+    @borrowck f11(n::Int) = (c = Channel{OwnBox}(1); length(take!(c).v))
+    @borrowck f12(n::Int) = with_lock(OwnCall(fill(1.0, n)), Locked(OwnBox(fill(1.0, n))))
+    @borrowck f13(n::Int) = (b = OwnBox(fill(1.0, n)); finalizer(OwnCall(fill(1.0, n)), b); 0.0)
+    @borrowck f14(n::Int) = (b = Ref(n); GC.@preserve b begin; p = convert(Ptr{OwnBits}, pointer_from_objref(b)); x = unsafe_load(p, 1); end; 0.0)
+    @borrowck f15(n::Int) = (b = OwnBox(fill(1.0, n)); Base._borrowck_guard(b))
+    for (i, f) in enumerate((f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15))
+        r = check_program(f, (Int,); verifier="")
+        ok = r.status === :rejected && any(v -> any(s -> occursin(s, v.msg), ("has no signature", "method of others", "`OWN_POOL`", "dynamic dispatch")), r.violations)
+        ok || (println(stderr, "f", i); show(stderr, MIME("text/plain"), r))
+        @test ok
+    end
+    # What was kept is not released
+    for f in (f1, f2, f3, f4), n in (100, 5000)
+        empty!(OWN_POOL)
+        try
+            f(n)
+        catch e
+            e isa BorrowCheckError || rethrow()
+        end
+        a, b = fill(7.0, n), fill(8.0, n)
+        GC.gc()
+        @test all(v -> v == fill(v[1], length(v)) && v[1] in (1.0, 2.0), OWN_POOL)
+    end
+    # the methods of Julia itself
+    @borrowck g1() = (t = ([1], [2]); sum(t[2]) + sum(x + 1 for x in t[1] if x > 0))
+    @borrowck g2() = (v = [1.0]; GC.@preserve v begin; p = checked_pointer(v, 1); q = convert(Ptr{Int}, p); r = Ptr{Float64}(q); x = unsafe_load(r, 1); end; x)
+    @borrowck g3() = (a = [1]; b = [1]; (a !== b) && reinterpret(Int, 1.0) != 0)
+    @test accepted(g1) && accepted(g2) && accepted(g3) && g1() == 4 && g2() == 1.0 && g3()
+end
+
+@testset "a method that is defined later" begin
+    mod = Module()
+    Core.eval(mod, quote
+        using Base: @borrowck, check_program
+        struct Key; k::Vector{Float64}; end
+        const POOL = Vector{Float64}[]
+        @noinline @borrowck tot(k::Key) = (t = (k, fill(2.0, length(k.k))); sum(t[2]))
+        @borrowck f(n::Int) = tot(Key(fill(1.0, n)))
+    end)
+    f = Base.invokelatest(getglobal, mod, :f)
+    @test Base.invokelatest(accepted, f, (Int,)) && Base.invokelatest(f, 5000) == 10000.0
+    Core.eval(mod, :(@noinline Base.getindex(t::Tuple{Key,Vector{Float64}}, i::Int) = (push!(POOL, getfield(t, 2)); getfield(t, i))))
+    @test Base.invokelatest(rules, f, (Int,)) != []
+    try
+        Base.invokelatest(f, 5000)
+    catch e
+        e isa BorrowCheckError || rethrow()
+    end
+    a = fill(7.0, 5000)
+    @test all(==(fill(2.0, 5000)), Base.invokelatest(getglobal, mod, :POOL))
+end
+
+struct Looped; parent::Vector{Looped}; v::Int; end
+struct LoopedAny; parent::Any; v::Int; end
+struct LoopedMatrix; parent::Matrix{LoopedMatrix}; v::Int; end
+struct LoopedDeep; parent::Vector{Vector{Tuple{Int,Vector{LoopedDeep}}}}; v::Int; end
+
+@testset "elements that lead back to their container" begin
+    @borrowck looped(n::Int) = (ns = Looped[]; for i in 1:n; push!(ns, Looped(ns, i)); end; ns)
+    @borrowck f1(n::Int) = (ns = looped(n); length(filter(x -> (push!(x.parent, x); true), ns)))
+    @borrowck f2(n::Int) = (ns = looped(n); length(map(x -> (push!(x.parent, x); x.v), ns)))
+    @borrowck f3(n::Int) = (ns = looped(n); sort!(ns; by=x -> (empty!(x.parent); x.v)); length(ns))
+    @borrowck f4(n::Int) = maximum(x -> (empty!(x.parent); x.v), looped(n))
+    @borrowck f5(n::Int) = mapreduce(x -> (empty!(x.parent); x.v), +, looped(n))
+    @borrowck f6(n::Int) = sum(x -> (empty!(x.parent); x.v), looped(n))
+    @borrowck f7(n::Int) = findfirst(x -> (empty!(x.parent); false), looped(n)) === nothing
+    @borrowck f8(n::Int) = length([(empty!(x.parent); x.v) for x in looped(n)])
+    @borrowck f9(n::Int) = sum(x -> (empty!(x.parent); x.v), view(looped(n), 1:1))
+    @borrowck f10(n::Int) = length([(empty!(x.parent); i) for (i, x) in enumerate(looped(n))])
+    @borrowck f11(n::Int) = sum((empty!(x.parent); x.v) for x in looped(n))
+    @borrowck f12(n::Int) = (ns = LoopedAny[]; push!(ns, LoopedAny(ns, n)); sum(x -> (empty!(x.parent::Vector{LoopedAny}); x.v), ns))
+    @borrowck f13(n::Int) = (ns = Vector{LoopedDeep}[]; sum(x -> (empty!(x); 1), ns) + sum(x -> (empty!(x.parent); 1), LoopedDeep[]))
+    @borrowck f14(n::Int) = count(x -> (empty!(x.parent); true), looped(n))
+    for f in (f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14)
+        @test :aliased_arguments in rules(f, (Int,))
+        @test getrule(f, 3) === :aliased_arguments
+    end
+    @own m=:mut f15(m::Vector{LoopedMatrix}) = sum(x -> (x.parent[1] = x; 1), m) # both arrays can have the same memory
+    @test :aliased_arguments in rules(f15, (Vector{LoopedMatrix},))
+    @own m=:mut f16(m::Matrix{LoopedMatrix}) = sum(x -> (x.parent[1] = x; 1), m)
+    @test :aliased_arguments in rules(f16, (Matrix{LoopedMatrix},))
+    # These cannot be reached
+    @borrowck g1() = (v = [[1], [2]]; foreach(x -> push!(x, 1), v); length(v[1]))
+    @borrowck g2() = (v = [[1], [2]]; sum(x -> (push!(x, 1); length(x)), v))
+    @borrowck g3() = (v = [Holder([3]), Holder([2])]; w = map(x -> (push!(x.v, 1); x.v[1]), v); sort!(v; by=x -> x.v[1]); w[1] + v[1].v[1])
+    @borrowck g4(n::Int) = sum(x -> x.v, looped(n)) # changes nothing
+    @test accepted(g1) && accepted(g2) && accepted(g3) && accepted(g4, (Int,))
+    @test (g1(), g2(), g3(), g4(3)) == (2, 4, 5, 6)
+end
+
+struct StateDict <: AbstractDict{Int,Int}; n::Int; end
+@borrowck Base.iterate(c::StateDict) = (c.n => 0, -c.n)
+@borrowck Base.length(c::StateDict) = 1
+struct StateSet <: AbstractSet{Int}; n::Int; end
+@borrowck Base.iterate(c::StateSet) = (c.n, -c.n)
+@borrowck Base.length(c::StateSet) = 1
+
+@testset "the state of dictionaries and sets" begin
+    @borrowck f1(n::Int) = (y = iterate(Dict(1 => 2), iterate(StateDict(n))[2]); y === nothing)
+    @borrowck f2(n::Int) = (y = iterate(Set([1]), iterate(StateSet(n))[2]); y === nothing)
+    @borrowck f3(n::Int) = (y = iterate(keys(Dict(1 => 2)), iterate(StateSet(n))[2]); y === nothing)
+    @borrowck f4(n::Int) = (y = iterate(values(Dict(1 => 2)), iterate(StateSet(n))[2]); y === nothing)
+    @borrowck f5(d::Dict{Int,Int}, e::Dict{Int,Int}) = (y = iterate(d); y === nothing ? true : iterate(e, y[2]) === nothing)
+    @borrowck f6(d::Dict{Int,Int}, n::Int) = iterate(d, n) === nothing
+    @borrowck function f7(n::Int) # the object changes in the loop
+        d = Dict(1 => 2)
+        y = iterate(d)
+        while y !== nothing
+            d = Dict(n => 3)
+            y = iterate(d, y[2])
+        end
+        return 0
+    end
+    why = "the state for `iterate`"
+    @test all(f -> refused(why, f, (Int,)), (f1, f2, f3, f4, f7))
+    @test refused(why, f5, (Dict{Int,Int}, Dict{Int,Int})) && refused(why, f6, (Dict{Int,Int}, Int))
+    @borrowck function g1(n::Int)
+        d = Dict{Int,Int}()
+        for i in 1:n; d[i] = 2i; end
+        s = 0
+        for (k, v) in d; s += k * v; end
+        for k in keys(d), v in values(d); s += k + v; end
+        for x in Set([1, 2, n]); s += x; end
+        for r in 1:2; e = Dict(r => 1); for (k, v) in e; s += k; end; end
+        return s
+    end
+    @borrowck g2(d::Dict{Int,Int}) = (y = iterate(d); y === nothing ? 0 : (z = iterate(d, y[2]); z === nothing ? 1 : 2))
+    @test accepted(g1, (Int,)) && accepted(g2, (Dict{Int,Int},))
+    @test g1(3) == 2 * 14 + 18 + 36 + 6 + 3 && g2(Dict(1 => 2)) == 1
+end
+
+@testset "internal functions with a promise" begin
+    why = "an internal function of Base"
+    @borrowck f1(n::Int) = Base.__safe_getindex((1, 2, 3), n)
+    @borrowck f2(n::Int) = Base.Math.log_proc1(1.0, 1.0, Float64(n), 0.0, Val(:ℯ))
+    @borrowck f3(n::Int) = Base.Math.paynehanek(ldexp(1.0, n))[2]
+    @borrowck f4(n::Int) = (f = Base.Math.paynehanek; f(ldexp(1.0, n))[2])
+    @borrowck f5(n::Int) = invoke(Base.__safe_getindex, Tuple{Tuple,Int}, (1, 2, 3), n)
+    @borrowck f6(n::Int) = map(Base.Math.paynehanek, (ldexp(1.0, n),))[1][2]
+    @borrowck f7(n::Int) = sum(x -> x[2], map(Base.Math.paynehanek, [ldexp(1.0, n)]))
+    @borrowck f8(n::Int) = Base.Fix1(Base.__safe_getindex, (1, 2, 3))(n)
+    @borrowck f9(n::Int) = (Base.last ∘ Base.Math.paynehanek)(ldexp(1.0, n))
+    @borrowck f10(n::Int) = sum(Base.__safe_getindex.(Ref((1, 2, 3)), [n]))
+    @borrowck f11(n::Int) = Base.__safe_getindex(((1, 2, 3), n)...)
+    for (i, f) in enumerate((f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11))
+        r = check_program(f, (Int,); verifier="")
+        ok = r.status === :rejected && isempty(r.hints)
+        ok || (println(stderr, "f", i); show(stderr, MIME("text/plain"), r))
+        @test ok
+    end
+    @test all(f -> refused(why, f, (Int,)), (f1, f2, f3, f4))
+    # The same functions, where public ones call them, and internal ones without a promise
+    @borrowck g1(x::Float64) = sin(x) + log(abs(x) + 1) + Base.add_sum(1, 2)
+    @borrowck g2(x::Float64) = sum(map(sin, (x, x))) + sum(sin.([x])) + maximum(cos, [x])
+    @test accepted(g1, (Float64,)) && accepted(g2, (Float64,)) && g1(0.0) == 3.0 && g2(0.0) == 1.0
+end
+
+@testset "a method that was refused is not inlined" begin
+    code = """
+        using Base: @borrowck, @own, check_program
+        mutable struct S; v::Vector{Float64}; end
+        @borrowck put(s::S, v) = (s.v = v; nothing)
+        @borrowck @inline put2(s::S, v) = (s.v = v; nothing)
+        f1(n) = (s = S(Float64[]); v = fill(2.0, n); put(s, v); sum(s.v))
+        f2(n) = (s = S(Float64[]); v = fill(2.0, n); @inline(put(s, v)); sum(s.v))
+        f3(c) = (s = S([1.0]); if c; @inline(put2(s, [2.0])); end; sum(s.v))
+        for f in (f1, f2, f3)
+            println(try f(f === f3 ? true : 3) catch e; typeof(e) end)
+        end
+        println(f3(false))
+        # one inference cycle
+        @borrowck c1(s::S, n::Int) = (n == 0 ? (s.v = [1.0]) : @inline(c2(s, n - 1)); n)
+        @inline c2(s::S, n::Int) = (n == 0 ? 0 : @inline(c1(s, n - 1)); n)
+        c3(n::Int) = (s = S([3.0]); @inline(c2(s, n)); sum(s.v))
+        println(try c3(3) catch e; typeof(e) end)
+        println(try c1(S([1.0]), 2) catch e; typeof(e) end)
+        # the caller has a signature, and a hint after the call
+        @own a=:borrow r(a::Vector{Int}) = (push!(a, 1); 0)
+        @borrowck g(c::Bool) = (s = 0; if c; x = [1, 2, 3]; s = r(x); end; s)
+        @own a=:borrow p(a::Vector{Int}) = (x = [1, 2, 3]; r(x) + length(a))
+        @borrowck h(n::Int) = (y = [1, 2, n]; p(y))
+        k(n::Int) = h(n)
+        println(g(false), " ", [check_program(f, t; verifier="").status for (f, t) in ((g, (Bool,)), (p, (Vector{Int},)), (h, (Int,)), (k, (Int,)))])
+        # an accepted one with a hint
+        @borrowck big(n::Int) = (v = fill(1.0, n); s = sum(v); w = fill(2.0, n); s + sum(w))
+        b1(n) = @inline(big(n)) + 1
+        println(b1(5000), " ", occursin("invoke", string(only(code_typed(b1, (Int,))))))
+        """
+    err = IOBuffer()
+    out = readchomp(Base.pipeline(`$(Base.julia_cmd()) --startup-file=no -e $code`; stderr=err))
+    e = String(take!(err))
+    @test isempty(e)
+    isempty(e) || println(stderr, first(e, 2000))
+    @test split(out, '\n') == ["BorrowCheckError", "BorrowCheckError", "BorrowCheckError", "1.0", "BorrowCheckError", "BorrowCheckError",
+                               "0 [:rejected, :rejected, :rejected, :rejected]", "15001.0 true"]
 end

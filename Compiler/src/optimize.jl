@@ -131,12 +131,27 @@ end
 
 const SRC_FLAG_DECLARED_INLINE = 0x1
 const SRC_FLAG_DECLARED_NOINLINE = 0x2
+const SRC_FLAG_NEVER_INLINE = 0x3 # not even with `@inline` at the call site
 
 is_declared_inline(@nospecialize src::MaybeCompressed) =
     ccall(:jl_ir_flag_inlining, UInt8, (Any,), src) == SRC_FLAG_DECLARED_INLINE
 
 is_declared_noinline(@nospecialize src::MaybeCompressed) =
     ccall(:jl_ir_flag_inlining, UInt8, (Any,), src) == SRC_FLAG_DECLARED_NOINLINE
+
+# Must this source stay a function of its own? That is so for a method with an ownership signature that was refused, since its code does not
+# return as inference said, and for one with hints. A method of the same inference cycle may not have been checked yet.
+function is_never_inlined(@nospecialize src)
+    if isa(src, OptimizationState)
+        (; optresult) = src
+        optresult === nothing || return optresult.inline_flag === SRC_FLAG_NEVER_INLINE
+        src = src.src
+        for stmt in src.code
+            isexpr(stmt, :meta) && length(stmt.args) >= 1 && stmt.args[1] === :own && return true
+        end
+    end
+    return isa(src, MaybeCompressed) && ccall(:jl_ir_flag_inlining, UInt8, (Any,), src) == SRC_FLAG_NEVER_INLINE
+end
 
 #####################
 # OptimizationState #
@@ -151,6 +166,7 @@ function src_inlining_policy(interp::AbstractInterpreter, mi::MethodInstance,
     if isa(mi.def, Method) && hasgenerator(mi)
         may_invoke_generator(mi) || return false
     end
+    is_never_inlined(src) && return false
     return src_inlining_policy(interp, src, info, stmt_flag)
 end
 

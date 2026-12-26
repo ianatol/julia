@@ -1,5 +1,5 @@
 # entry: main()
-# verdict: proven
+# verdict: no_violations
 # hint: smooth out
 # why: `smooth` only reads the borrowed array and owns `out`. The buffer of `out` is dead after `sum`, so a hint goes
 #      there. `main` still uses `v` after the call.

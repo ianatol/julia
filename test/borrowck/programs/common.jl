@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-# Reads the programs in this directory. Each file is a program that is proven, with a header:
+# Reads the programs in this directory. Each file is a program in which no violations are found, with a header:
 #
 #   # entry: main(20)      the call to check and to run
 #   # bench: main(150)     the same with a larger problem, for benchmarks

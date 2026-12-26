@@ -1,5 +1,5 @@
 # entry: main()
-# verdict: proven
+# verdict: no_violations
 # hint: main v
 # no-hint: main a
 # why: Each task gets an array of its own, and hands back a plain number. `v` is dead once both parts are copied. `a` was

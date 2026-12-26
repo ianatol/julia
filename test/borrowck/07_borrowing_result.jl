@@ -1,5 +1,5 @@
 # entry: main()
-# verdict: proven
+# verdict: no_violations
 # hint: main m
 # no-hint: squares out
 # why: The result of `window` borrows from `v`, as declared, and is used only while `m` is alive. `squares` returns an

@@ -186,7 +186,7 @@ new one in each iteration, and `call`, `join`, `recv` and `ret new` merge or han
 
 ## Stages
 
-`stage typed` describes the program before inlining, with the hints. It decides whether a program is proven.
+`stage typed` describes the program before inlining, with the hints. It decides whether a program is accepted.
 `stage optimized` describes one function as it is compiled, and decides only whether its hints stay there. The contract
 says how they are connected. Such a file has this function as entry, and all callees as `trusted` with their signature
 from the typed stage. Its own `borrow` parameters become `mut`, because statements that are not understood are written as a
