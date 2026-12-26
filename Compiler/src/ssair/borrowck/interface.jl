@@ -8,16 +8,32 @@
 
 using Core: Builtin, CodeInstance, IntrinsicFunction, MethodInstance, SimpleVector
 using Core.IR
-using Base: IdSet, isconcretetype, isdispatchelem, isexpr, isfieldatomic, isvarargtype, moduleroot, unwrap_unionall, RefValue
+using Base: IdSet, isconcretetype, isdispatchelem, isdispatchtuple, type_parameter, isexpr, isfieldatomic, isvarargtype, moduleroot, unwrap_unionall, RefValue
 using ..Compiler:
     AbstractInterpreter, BasicBlock, BckCodeCache, CFG, CachedMethodTable, Const, IRCode, IR_FLAG_INBOUNDS,
     IR_FLAGS_REMOVABLE, InferenceCache, InferenceParams, InferenceResult, InferenceState, InternalCodeCache,
     InternalMethodTable, MethodMatch, OptimizationParams, OptimizationState, WorldRange,
+    AbstractEvalBasicStatementResult, AbsIntState, ArgInfo, Conditional, Effects, Future, RTEffects, StatementState, VarTable,
+    abstract_eval_value, frame_parent, gethandler, instanceof_tfunc, widenslotwrapper,
     argextype, compact!, method_table, run_passes_ipo_safe, singleton_type, specialize_method,
     typeinf, typeinf_frame, typeintersect, uniontypes, widenconst, _uncompressed_ir
 
 # Is this a module of Julia itself? The compiler is one with a root of its own. The standard libraries are not
 is_julia_module(mod::Module) = (root = moduleroot(mod); root === Core || root === Base || root === moduleroot(Compiler))
+
+# All methods of Julia, as they were when it was built. A method that somebody adds to a module of Julia later, with `@eval Base`, is one of the user. `freeze_methods!` has to be called once, at
+# the end of the build of Base. Until then every method counts as one of the user, which is more strict. When this file is loaded into a complete Julia, it is called here
+const JULIA_METHODS = IdSet{Method}()
+function freeze_methods!()
+    isempty(JULIA_METHODS) || throw(ArgumentError("the methods of Julia are stored already"))
+    Base.visit(Core.methodtable) do m
+        m isa Method && is_julia_module(m.module) && push!(JULIA_METHODS, m)
+        return true
+    end
+    return nothing
+end
+Base.isdefined(Base, :end_base_include) && freeze_methods!()
+is_julia_method(m::Method) = m in JULIA_METHODS
 
 # Text is only made for reports
 str(@nospecialize(xs...)) = Base.string(xs...)::String
@@ -115,6 +131,7 @@ const NOT_READABLE_GENERATED    = "it is a generated function"
 const NOT_READABLE_CCALLABLE    = "it can be called from C"
 const NOT_READABLE_PROMISE      = "it has a promise about its effects"
 const NOT_READABLE_CALL_PROMISE = "a statement in it has a promise about its effects"
+const NOT_READABLE_SOURCE       = "its source has an object that only the compiler makes, in a place where the compiler does not expect one"
 const NOT_READABLE_TRUSTED      = "it only says that it can be trusted. For a method of Julia, this needs an audit"
 const TOO_LARGE_PROGRAM         = "more than 3000 instances"
 const TOO_LARGE_METHOD          = "more than 200 instances of one method"
@@ -537,9 +554,16 @@ struct KernelInterpreter <: AbstractInterpreter
     codes::IdDict{MethodInstance,CodeInstance}
     inf_params::InferenceParams
     opt_params::OptimizationParams
+    native::Union{Nothing,KernelInterpreter}    # the same, but with the idea that the compiler has of exceptions. This one has `nothing` here
+    handler::RefValue{Bool}                     # did `infer_ir` see a statement in a `try`?
+    why::RefValue{String}                       # if `infer_ir` gave nothing: why inference can be wrong about the code, or "" if it had no result
+    sources::IdDict{Method,Tuple{Bool,Bool}}    # what `look_at_source` found
+    narrowed::Vector{Tuple{Any,Any}}            # what `infer_ir` saw of tests whose result inference takes from an intersection, see `Compiler.abstract_call_builtin` below
 end
-KernelInterpreter(world::UInt) = KernelInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(),
-    IdDict{MethodInstance,CodeInstance}(), InferenceParams(), OptimizationParams())
+function KernelInterpreter(world::UInt, native::Bool=false)
+    return KernelInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), IdDict{MethodInstance,CodeInstance}(), InferenceParams(),
+        OptimizationParams(), native ? nothing : KernelInterpreter(world, true), RefValue(false), RefValue(""), IdDict{Method,Tuple{Bool,Bool}}(), Tuple{Any,Any}[])
+end
 Compiler.InferenceParams(interp::KernelInterpreter) = interp.inf_params
 Compiler.OptimizationParams(interp::KernelInterpreter) = interp.opt_params
 Compiler.get_inference_world(interp::KernelInterpreter) = interp.world
@@ -558,12 +582,309 @@ Compiler._concrete_eval_eligible(::KernelInterpreter, @nospecialize(f), ::Compil
 Compiler.code_cache(interp::KernelInterpreter) = BckCodeCache(interp.codes, InternalCodeCache(nothing, WorldRange(interp.world)))
 Compiler.code_cache(interp::KernelInterpreter, wr::WorldRange) = BckCodeCache(interp.codes, InternalCodeCache(nothing, wr))
 
+# Is this the body that `infer_ir` is about, or one that is only inferred again for the constants of a call in it? All others get an `infer_ir` of their own, if they matter
+function in_body(sv::InferenceState)
+    while true
+        up = frame_parent(sv)
+        up === nothing && return true
+        sv.result.overridden_by_const === nothing && return false
+        up isa InferenceState || return false
+        sv = up
+    end
+end
+
+# Any statement in a `try` can throw anything. The compiler has another idea: it leaves out what it does not model (a stack overflow, an interrupt, no memory), and does not look at
+# a handler, or at a branch in it, if nothing that it knows of leads there. `same_with_exceptions` says if this makes a difference
+function Compiler.abstract_eval_basic_statement(interp::KernelInterpreter, @nospecialize(stmt), sstate::StatementState, sv::InferenceState,
+                                                result::Union{Nothing,Future{RTEffects}})
+    r = invoke(Compiler.abstract_eval_basic_statement, Tuple{AbstractInterpreter,Any,StatementState,InferenceState,Union{Nothing,Future{RTEffects}}},
+        interp, stmt, sstate, sv, result)
+    r isa Future && return r
+    (interp.native === nothing || gethandler(sv) === nothing) && return r
+    in_body(sv) && (interp.handler[] = true)
+    return AbstractEvalBasicStatementResult(r.rt, Any, Effects(), r.changes, r.refinements, r.currsaw_latestworld)
+end
+
+# `isa`, `typeassert`, `===` and `new` give a value a smaller type than it had: inference takes the intersection of two types, which is not always right. So this writes down
+# which types these were, and the gate and the audit look at them. The types of one object, which have no smaller one, are left out
+function narrows!(interp::KernelInterpreter, @nospecialize(from), @nospecialize(to))
+    a, b = widenconst(from), widenconst(to)
+    (a <: b || a === Union{}) && return nothing
+    for t in interp.narrowed
+        t[1] === a && t[2] === b && return nothing
+    end
+    push!(interp.narrowed, (a, b))
+    # the elements of a tuple each have a type of their own
+    if from isa Compiler.PartialStruct && a <: Tuple
+        for i = 1:length(from.fields)
+            isvarargtype(from.fields[i]) || narrows!(interp, from.fields[i], Compiler.getfield_tfunc(Compiler.typeinf_lattice(interp), b, Const(i)))
+        end
+    end
+    return nothing
+end
+function Compiler.abstract_call_builtin(interp::KernelInterpreter, f::Builtin, arginfo::ArgInfo, vtypes::Union{VarTable,Nothing}, sv::AbsIntState)
+    ts = arginfo.argtypes
+    if sv isa InferenceState && length(ts) >= 3 && !isvarargtype(ts[2]) && !isvarargtype(ts[3]) && in_body(sv)
+        if f === isa || f === typeassert
+            narrows!(interp, ts[2], instanceof_tfunc(ts[3], true)[1])
+        elseif f === (===)
+            narrows!(interp, ts[2], ts[3])
+        elseif f === Core.ifelse && ts[2] isa Conditional && length(ts) == 4 && !isvarargtype(ts[4])
+            narrows!(interp, ts[3], ts[2].thentype)
+            narrows!(interp, ts[4], ts[2].elsetype)
+        end
+    end
+    return invoke(Compiler.abstract_call_builtin, Tuple{AbstractInterpreter,Builtin,ArgInfo,Union{VarTable,Nothing},AbsIntState}, interp, f, arginfo, vtypes, sv)
+end
+function Compiler.abstract_eval_new(interp::KernelInterpreter, e::Expr, sstate::StatementState, sv::AbsIntState)
+    if sv isa InferenceState && in_body(sv)
+        t = instanceof_tfunc(abstract_eval_value(interp, e.args[1], sstate, sv), true)[1]
+        u = unwrap_unionall(t)
+        n = u isa DataType && !Base.isabstracttype(u) ? Compiler.datatype_fieldcount(u) : nothing
+        for i = 1:(n === nothing ? 0 : min(n, length(e.args) - 1))
+            narrows!(interp, abstract_eval_value(interp, e.args[i+1], sstate, sv), fieldtype(t, i))
+        end
+    end
+    return invoke(Compiler.abstract_eval_new, Tuple{AbstractInterpreter,Expr,StatementState,AbsIntState}, interp, e, sstate, sv)
+end
+
+##########################################
+# Where inference is not to be believed  #
+##########################################
+
+# The source of a method that lowering makes: a jump, a `return` and the start of a handler are statements, and never the operand of one or an assigned value. A macro can put such an object
+# anywhere as a literal. The compiler then takes it for something else than what it looks like after inference. `Argument(3)` would even be a variable that may have no value yet
+function lowered(src::CodeInfo)
+    n = length(src.code)
+    for i = 1:n
+        stmt = src.code[i]
+        if stmt isa ReturnNode
+            Core.isdefined(stmt, :val) && lowered_operand(src, i, stmt.val) || return false
+        elseif stmt isa GotoIfNot
+            1 <= stmt.dest <= n && lowered_operand(src, i, stmt.cond) || return false
+        elseif stmt isa GotoNode
+            1 <= stmt.label <= n || return false
+        elseif stmt isa EnterNode
+            0 <= stmt.catch_dest <= n && (!Core.isdefined(stmt, :scope) || lowered_operand(src, i, stmt.scope)) || return false
+        elseif stmt isa NewvarNode
+            1 <= stmt.slot.id <= length(src.slotnames) || return false
+        elseif isexpr(stmt, :(=))
+            length(stmt.args) == 2 && (stmt.args[1] isa GlobalRef || stmt.args[1] isa SlotNumber && lowered_operand(src, i, stmt.args[1])) || return false
+            isexpr(stmt.args[2], :(=)) && return false
+            lowered_operand(src, i, stmt.args[2]) || return false
+        else
+            lowered_operand(src, i, stmt) || return false
+        end
+    end
+    return true
+end
+function lowered_operand(src::CodeInfo, i::Int, @nospecialize(x))
+    x isa SSAValue && return 1 <= x.id < i
+    x isa SlotNumber && return 1 <= x.id <= length(src.slotnames)
+    x isa Union{Argument,GotoNode,GotoIfNot,ReturnNode,EnterNode,PhiNode,PhiCNode,PiNode,UpsilonNode,NewvarNode,CodeInfo,IRCode} && return false
+    x isa Expr || return true
+    for y in x.args
+        lowered_operand(src, i, y) || return false
+    end
+    return true
+end
+
+function names_parameter(@nospecialize(x))
+    x isa Expr || return x isa ReturnNode && Core.isdefined(x, :val) && names_parameter(x.val) || x isa GotoIfNot && names_parameter(x.cond)
+    x.head === :static_parameter && return true
+    for y in x.args
+        names_parameter(y) && return true
+    end
+    return false
+end
+
+# Is this source as lowering makes it, and does it use a type parameter?
+function look_at_source(interp::KernelInterpreter, m::Method)
+    return get!(interp.sources, m) do
+        Base.isdefined(m, :source) && m.source isa Union{String,CodeInfo} || return (true, false)
+        src = _uncompressed_ir(m)
+        named = false
+        for stmt in src.code
+            named |= names_parameter(stmt)
+        end
+        return (lowered(src), named)
+    end
+end
+
+# Does inference know for each type parameter whether it is defined, and what it is? For `x::Tuple{Type{T}}` it takes `T` for defined, but `(Int,)` is a `Tuple{DataType}`, which has no `T`
+function parameters_known(mi::MethodInstance)
+    if isdispatchtuple(mi.specTypes)
+        # Here it is known if there is one
+        states = Compiler.sptypes_from_meth_instance(mi)
+        for i = 1:length(mi.sparam_vals)
+            x = mi.sparam_vals[i]
+            (x isa SimpleVector || Base.has_free_typevars(x)) && !states[i].undef && return false
+        end
+    end
+    for t in (unwrap_unionall((mi.def::Method).sig)::DataType).parameters
+        t = isvarargtype(t) && Base.isdefined(t, :T) ? t.T : t
+        # `x::Type{T}` itself is fine: there the type is the argument
+        (Base.isType(t) ? hides_type(type_parameter(t)) : hides_type(t)) && return false
+    end
+    return true
+end
+function hides_type(@nospecialize(t), depth::Int=0)
+    depth <= 20 || return true
+    t isa TypeVar && return hides_type(t.lb, depth + 1) || hides_type(t.ub, depth + 1)
+    t isa UnionAll && return hides_type(t.var, depth + 1) || hides_type(t.body, depth + 1)
+    t isa Union && return hides_type(t.a, depth + 1) || hides_type(t.b, depth + 1)
+    t isa TypeofVararg && return Base.isdefined(t, :T) && hides_type(t.T, depth + 1)
+    t isa DataType || return false
+    Base.isType(t) && t !== Type && Base.has_free_typevars(t) && return true
+    for p in t.parameters
+        hides_type(p, depth + 1) && return true
+    end
+    return false
+end
+
+#################
+# Intersections #
+#################
+
+# `typeintersect(a, b)` can be too small: it takes two type variables for one if they stand in a `Union`. So its results are not believed. Is each value of `a` that is in `b` also in `r`?
+# This only relies on subtyping, and says no if it does not know
+function meets(@nospecialize(a), @nospecialize(b), @nospecialize(r))
+    (a <: r || b <: r) && return true
+    for t in pieces(a), u in pieces(b)
+        t <: r || u <: r || disjoint(t, u) || tuples_meet(t, u, r) || return false
+    end
+    return true
+end
+
+function pieces(@nospecialize(t))
+    u = unwrap_unionall(t)
+    return u isa Union ? Any[Base.rewrap_unionall(x, t) for x in uniontypes(u)] : Any[t]
+end
+
+# The elements of two tuple types for the values that can be in both, each with its own type variables. `nothing` if they are no tuples, or if the number of elements is not known
+function elements(@nospecialize(a), @nospecialize(b))
+    n = max(fixed_length(a), fixed_length(b))
+    n >= 0 || return nothing
+    return elements(a, n), elements(b, n)
+end
+function fixed_length(@nospecialize(t))     # -1 if there is none, -2 if it is no tuple
+    u = unwrap_unionall(t)
+    u isa DataType && u.name === Tuple.name || return typemin(Int)
+    return Base.isvatuple(u) ? -1 : length(u.parameters)
+end
+# `nothing` if there cannot be `n` elements
+function elements(@nospecialize(t), n::Int)
+    u = unwrap_unionall(t)::DataType
+    ps, out = u.parameters, Any[]
+    m = length(ps)
+    va = Base.isvatuple(u)
+    (va ? n >= m - 1 : n == m) || return nothing
+    for i = 1:n
+        p = va && i >= m ? (Base.isdefined(ps[m], :T) ? ps[m].T : Any) : ps[i]
+        push!(out, Base.rewrap_unionall(p, t))
+    end
+    return out
+end
+
+function tuples_meet(@nospecialize(a), @nospecialize(b), @nospecialize(r))
+    min(fixed_length(a), fixed_length(b)) >= -1 || return false
+    both = elements(a, b)
+    both === nothing && return false
+    xs, ys = both
+    (xs === nothing || ys === nothing) && return true
+    a1, b1 = with_types(a, ys), with_types(b, xs)
+    (a1 === a && b1 === b) || return meets(a1, b1, r)
+    zs = Any[]
+    for i = 1:length(xs)
+        z = Union{}
+        for t in pieces(xs[i]), u in pieces(ys[i])
+            disjoint(t, u) || (z = Union{z, u <: t ? u : t})
+        end
+        z === Union{} && return true
+        push!(zs, z)
+    end
+    return Tuple{zs...} <: r
+end
+
+# If the element of a tuple is the type `X`, and it is declared as `Type{T}`, then `T` is `X`. `others` are the elements of the other tuple type
+function with_types(@nospecialize(t), others::Vector{Any})
+    t isa UnionAll || return t
+    ps = (unwrap_unionall(t)::DataType).parameters
+    for i = 1:min(length(ps), length(others))
+        only_type(others[i]) && Base.isTypeEq(ps[i]) && type_parameter(ps[i]) === t.var || continue
+        X = type_parameter(others[i])
+        Base.has_free_typevars(t.var.ub) || Base.has_free_typevars(t.var.lb) || !(t.var.lb <: X <: t.var.ub) || return t{X}
+    end
+    return t
+end
+# A type `Core.TypeEgal{X}`, of which `X` is the only value
+only_type(@nospecialize(t)) = Base.isTypeEgal(t) && !Base.has_free_typevars(t)
+
+# Is there surely no value that is in both types?
+function disjoint(@nospecialize(a), @nospecialize(b))
+    (a === Union{} || b === Union{}) && return true
+    if min(fixed_length(a), fixed_length(b)) >= -1
+        both = elements(a, b)
+        both === nothing && return false
+        xs, ys = both
+        (xs === nothing || ys === nothing) && return true
+        for i = 1:length(xs)
+            none = true
+            for t in pieces(xs[i]), u in pieces(ys[i])
+                none &= disjoint(t, u)
+            end
+            none && return true
+        end
+        return false
+    end
+    only_type(a) && return !(type_parameter(a) isa b)
+    only_type(b) && return !(type_parameter(b) isa a)
+    is_no_type(b) && a <: Type && return true
+    is_no_type(a) && b <: Type && return true
+    one_type(a) && return !(a <: b)
+    one_type(b) && return !(b <: a)
+    x, y = unwrap_unionall(a), unwrap_unionall(b)
+    x isa DataType && y isa DataType || return false
+    # each value has one type with this name, with the same parameters, if it is not a tuple or itself a type
+    x.name === y.name && return a isa DataType && b isa DataType && !(a <: Type) && !(b <: Type) && a != b
+    return !has_supertype(x, y.name) && !has_supertype(y, x.name)
+end
+# Is a type (`Int`, `Vector`, ...) surely no value of this one? All types are values of `Any`, of `Type`, and of one of the kinds of types
+function is_no_type(@nospecialize(t))
+    u = unwrap_unionall(t)
+    return u isa DataType && u !== Any && !(t <: Type) && !Base.iskindtype(u)
+end
+# Do all values of this type have the type itself as their type, and is a subtype of another one the only way to be in it?
+one_type(@nospecialize(t)) = isconcretetype(t) && !(t <: Tuple) && !(t <: Type)
+function has_supertype(t::DataType, name::Core.TypeName)
+    name === Any.name && return true
+    while t !== Any
+        t.name === name && return true
+        t = supertype(t)
+        t isa DataType || return true
+    end
+    return false
+end
+
+#############################
+# The code of the checker   #
+#############################
+
 # The code of `key`: after inference and conversion to SSA form, with every call that the source has and that can be reached.
-# Two interpreters give the same statements with the same numbers. `nothing` if inference gave no result, or threw an error, which it
-# does for some code that lowering never makes.
+# Two interpreters give the same statements with the same numbers. `nothing` if inference gave no result, if it threw an error, which it
+# does for some code that lowering never makes, or if it can be wrong about this code. `interp.why[]` has the reason of the last one.
 function infer_ir(interp::KernelInterpreter, key::FnKey)
+    interp.why[] = ""
     try
-        return infer_ir_or_throw(interp, key)
+        fine, named = look_at_source(interp, key.mi.def::Method)
+        fine || (interp.why[] = NOT_READABLE_SOURCE; return nothing)
+        named && !parameters_known(key.mi) && (interp.why[] = "inference can be wrong about which type parameters are defined"; return nothing)
+        ir = infer_ir_or_throw(interp, key)
+        ir === nothing && return nothing
+        for (a, b) in interp.narrowed
+            meets(a, b, typeintersect(a, b)) || (interp.why[] = "a test gives a value a smaller type, and it is not sure that inference has the right one"; return nothing)
+        end
+        return ir
     catch e
         e isa InterruptException && rethrow()
         return nothing
@@ -571,9 +892,36 @@ function infer_ir(interp::KernelInterpreter, key::FnKey)
 end
 
 function infer_ir_or_throw(interp::KernelInterpreter, key::FnKey)
+    # The compiler also infers the method without the constants, and keeps that result if the one with them does not fit to it
+    general = key.consts === () ? nothing : infer_frame(interp, FnKey(key.mi))
+    general === nothing && key.consts !== () && return nothing
+    interp.handler[] = false
+    empty!(interp.narrowed)
+    frame = infer_frame(interp, key)
+    frame === nothing && return nothing
+    general === nothing || Compiler.:⊑(widenslotwrapper(frame.bestguess), widenslotwrapper(general.bestguess)) || return nothing
+    if interp.handler[]
+        interp.why[] = "what is done after an exception can depend on one that the compiler does not expect"
+        handlers_reached(frame) || return nothing
+        native = infer_frame(interp.native::KernelInterpreter, key)
+        native === nothing && return nothing
+        same_with_exceptions(frame, native) || return nothing
+        interp.why[] = ""
+    end
+    opt = OptimizationState(frame, interp)
+    ir = run_passes_ipo_safe(opt.src, opt, "CC: SLOT2REG")
+    # `compact!` would drop calls that inference calls removable
+    flags = ir.stmts.flag
+    for i = 1:length(flags)
+        flags[i] &= ~IR_FLAGS_REMOVABLE
+    end
+    return compact!(ir)
+end
+
+function infer_frame(interp::KernelInterpreter, key::FnKey)
     mi = key.mi
     if key.consts === ()
-        frame = typeinf_frame(interp, mi, false)
+        return typeinf_frame(interp, mi, false)
     else
         base = InferenceResult(mi)
         argtypes = copy(base.argtypes)
@@ -587,17 +935,69 @@ function infer_ir_or_throw(interp::KernelInterpreter, key::FnKey)
         frame = InferenceState(InferenceResult(mi, argtypes, overridden), :no, interp)
         frame === nothing && return nothing
         typeinf(interp, frame)
-        Compiler.is_inferred(frame) || return nothing
+        return Compiler.is_inferred(frame) ? frame : nothing
     end
-    frame === nothing && return nothing
-    opt = OptimizationState(frame, interp)
-    ir = run_passes_ipo_safe(opt.src, opt, "CC: SLOT2REG")
-    # `compact!` would drop calls that inference calls removable
-    flags = ir.stmts.flag
-    for i = 1:length(flags)
-        flags[i] &= ~IR_FLAGS_REMOVABLE
+end
+
+# Did inference look at the handler of each `try` that it looked at?
+function handlers_reached(frame::InferenceState)
+    code = frame.src.code
+    for i = 1:length(code)
+        stmt = code[i]
+        stmt isa EnterNode && stmt.catch_dest != 0 && !(i in frame.unreachable) && stmt.catch_dest in frame.unreachable && return false
     end
-    return compact!(ir)
+    return true
+end
+
+# The same element of the lattice, or two sets of numbers. A wrong idea of which number something is, as in `e isa T`, has no effect on memory: the other branch was read too, and nothing that is
+# allowed relies on the value of a number that inference has found
+function same_or_number(@nospecialize(a), @nospecialize(b))
+    a === b && return true
+    Compiler.:⊑(a, b) && Compiler.:⊑(b, a) && return true
+    t = widenconst(a)
+    return t === widenconst(b) && isprimitivetype(t) && !(t <: Ptr)
+end
+
+# Does the compiler know the same about a body as `frame`, in which each statement of a `try` can throw anything? If not, its code can go on with a wrong type after an exception that it
+# did not expect. A handler that it leaves out does no harm by itself, as then the next one gets the exception. The exception itself can have another type, if it is only tested
+function same_with_exceptions(frame::InferenceState, native::InferenceState)
+    code = frame.src.code
+    length(native.src.code) == length(code) || return false
+    same_or_number(widenslotwrapper(frame.bestguess), widenslotwrapper(native.bestguess)) || return false
+    values, slots = BitSet(), BitSet()              # those that hold the exception
+    held(@nospecialize x) = x isa SSAValue ? x.id in values : x isa SlotNumber && x.id in slots
+    more = true
+    while more
+        more = false
+        for i = 1:length(code)
+            stmt = code[i]
+            lhs = isexpr(stmt, :(=)) ? stmt.args[1] : nothing
+            lhs === nothing || (stmt = stmt.args[2])
+            held(stmt) || isexpr(stmt, :the_exception) || continue
+            i in values || (more = true)
+            push!(values, i)
+            lhs isa SlotNumber && !(lhs.id in slots) && (more = true; push!(slots, lhs.id))
+        end
+    end
+    for i = 1:length(code)
+        i in native.unreachable && continue
+        i in frame.unreachable && return false
+        i in values && continue
+        same_or_number(frame.src.ssavaluetypes[i], native.src.ssavaluetypes[i]) || return false
+        stmt = code[i]
+        isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+        if stmt isa ReturnNode
+            isdefined(stmt, :val) && held(stmt.val) && return false
+        elseif stmt isa Expr
+            for k = 1:length(stmt.args)
+                held(stmt.args[k]) || continue
+                f = k >= 2 && stmt.head === :call ? stmt.args[1] : nothing
+                f = f isa SSAValue ? singleton_type(frame.src.ssavaluetypes[f.id]) : f isa GlobalRef ? singleton_type(argextype(f, frame.src, frame.sptypes)) : f
+                f === isa || f === typeof || f === throw || f === rethrow || return false
+            end
+        end
+    end
+    return true
 end
 
 ##############
@@ -620,18 +1020,22 @@ function own_meta(m::Method)
         args = stmt.args
         (length(args) >= 1 && args[1] === :own) || continue
         names, modes, trusted = Symbol[], Symbol[], nothing
+        slots = Symbol[src.slotnames[i] for i = 1:Int(m.nargs)]
+        named = false       # is there an argument that is called `trusted`? Then this is about the argument
+        for s in slots
+            named |= s === :trusted
+        end
         for k = 2:2:(length(args) - 1)
             name, mode = args[k], args[k+1]
             name isa QuoteNode && (name = name.value)
             mode isa QuoteNode && (mode = mode.value)
-            if name === :trusted
+            if name === :trusted && !named
                 trusted = mode::Symbol
             else
                 push!(names, name::Symbol)
                 push!(modes, mode::Symbol)
             end
         end
-        slots = Symbol[src.slotnames[i] for i = 1:Int(m.nargs)]
         return OwnMeta(names, modes, trusted, slots)
     end
     return nothing

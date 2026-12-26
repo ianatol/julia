@@ -175,7 +175,8 @@ function make_ops!(BC, L, fn, parts)
                 b.retv = var(s.val) == 0 ? newvar(i, Any) : var(s.val)
             end
         elseif Meta.isexpr(s, :the_exception)
-            D == 0 || op(:OP_ALLOC, D, ())
+            # it can be anything, so nobody can take it apart
+            D == 0 && !tracked(t) || op(:OP_ALLOC, D == 0 ? newvar(i, t) : D, ())
         elseif Meta.isexpr(s, (:new, :splatnew))
             ismutabletype(C.widenconst(t)) ? (D == 0 || op(:OP_ALLOC, D, Int[var(x) for x in s.args[2:end]])) : copy(s.args[2:end])
         elseif Meta.isexpr(s, :call)

@@ -19,7 +19,8 @@
 # A8    a body that is read has no promise in its source
 # A9    each statement has the operations that it should have
 # A11   the operations of a statement are about the values that the statement has as operands
-# A12   no code that the compiler makes for more types than those of the call depends on a type that it does not know
+# A12   no code that the compiler makes for more types than those of the call depends on a type that it does not know. Below a trusted method, no method of the program has a
+#       promise about its effects, and each call is known
 # A10   what can happen after an operation in the code, can happen after it in the blocks of the solver too
 
 using Base: isvatuple, type_parameter, unwrapva
@@ -47,6 +48,11 @@ const ACCOUNT_COPIES = Any[typeassert, Core.ifelse, Core.compilerbarrier]
 const ACCOUNT_ROW_BUILTINS = Any[Core.memorynew, Core.memoryrefnew, Core.memoryrefoffset, Core.memoryrefget, Core.memoryrefset!,
     Core.memoryref_isassigned, Core.bitsizeof, Core.svec, Core._svec_len, Core._svec_ref, Core._typevar, Core._expr, Core.isdefinedglobal,
     Core.get_binding_type, Core.has_free_typevars, Core.throw_methoderror, Core.current_scope]
+
+# Code that is not the body of a program and not that of a row, but is only looked at for what it runs, may have these too
+const ACCOUNT_REACH_BUILTINS = Any[Core.swapfield!, Core.replacefield!, Core.setfieldonce!, Core.const_memoryrefget, Core.memoryrefunset!, Core.memoryrefswap!,
+    Core.memoryrefreplace!, Core.memoryrefsetonce!]
+account_runs_nothing(@nospecialize(f)) = account_in(f, ACCOUNT_BUILTINS) || account_in(f, ACCOUNT_ROW_BUILTINS) || account_in(f, ACCOUNT_REACH_BUILTINS)
 
 const ACCOUNT_INTRINSICS = let I = Core.Intrinsics
     IntrinsicFunction[I.add_int, I.sub_int, I.mul_int, I.neg_int, I.not_int, I.and_int, I.or_int, I.xor_int,
@@ -160,12 +166,13 @@ mutable struct AccountWalk
     const rows::IdDict{MethodInstance,String}   # instances of rows, and what is wrong with them
     const methods::IdDict{Method,Bool}          # is this a method that Base had when it was built?
     const native::IdDict{MethodInstance,String} # instances, and what is wrong with the code that the compiler makes for them
-    const calls::Vector{Tuple{FnKey,FnKey}}     # which body calls which
+    const trusted::IdDict{MethodInstance,String}    # the same for trusted methods, and all that they reach
+    const calls::Vector{Tuple{FnKey,FnKey}}     # which code calls which, bodies and all other
     const globals::IdDict{Int,String}           # rows, and what is wrong with their globals
     name::String                                # the body that is looked at
 end
 AccountWalk(world::UInt, L::Ledger) = AccountWalk(world, L, KernelInterpreter(world), Refusal[], FnKey[], IdDict{FnKey,Nothing}(),
-    IdDict{MethodInstance,String}(), IdDict{Method,Bool}(), IdDict{MethodInstance,String}(), Tuple{FnKey,FnKey}[], IdDict{Int,String}(), "")
+    IdDict{MethodInstance,String}(), IdDict{Method,Bool}(), IdDict{MethodInstance,String}(), IdDict{MethodInstance,String}(), Tuple{FnKey,FnKey}[], IdDict{Int,String}(), "")
 
 function account_fail!(w::AccountWalk, idx::Int, code::String, text::String, @nospecialize(sig)=nothing)
     push!(w.found, refusal(idx, :accounting, str(code, " ", isempty(w.name) ? "program" : w.name, ": ", text), sig))
@@ -239,8 +246,26 @@ function account_effect_promise(m::Method)
     length(flags) == length(src.code) || return "its flags are not known"
     for i = 1:length(flags)
         flags[i] & mask == 0 || return "a statement in it has a promise about its effects"
+        account_c_effects(src.code[i]) && return "a call of a C function in it has a promise about its effects"
     end
     return ""
+end
+
+# `@ccall` puts a promise in the calling convention: `(:ccall, 0x04ef, ...)`, with 0 for none
+function account_c_effects(@nospecialize(x))
+    todo = Any[x]
+    while !isempty(todo)
+        x = pop!(todo)
+        x isa Expr || continue
+        append!(todo, x.args)
+        x.head === :foreigncall || continue
+        length(x.args) >= 5 || return true
+        how = x.args[5] isa QuoteNode ? x.args[5].value : x.args[5]
+        how isa SimpleVector && (how = how[length(how)])
+        how isa Tuple && (length(how) >= 2 && iszero(how[2]) || return true)
+        how isa Union{Symbol,Tuple} || return true
+    end
+    return false
 end
 
 function account_body!(w::AccountWalk, fn::KFn)
@@ -767,6 +792,8 @@ function account_methods!(w::AccountWalk, fn::KFn, i::Int, ops::Vector{AccountOp
         account_fail!(w, i, "A1", "too many methods", sig)
     else
         for match in ms
+            # inference takes this one if there are more cases than it looks at
+            length(cases) <= InferenceParams().max_union_splitting || account_right(sig, match) || account_fail!(w, i, "A1", "it is not sure what can be called", sig)
             account_in(match.method, methods) || account_fail!(w, i, "A1", "a further method can be called", match.spec_types)
         end
     end
@@ -787,6 +814,7 @@ function account_claim!(w::AccountWalk, caller::FnKey, i::Int, t::Ticket, m::Met
         row isa Row || return account_fail!(w, i, "A3", "there is no such row", sig)
         row.method === m || return account_fail!(w, i, "A3", "the row is for another method", sig)
         sig <: row.types || return account_fail!(w, i, "A3", "the row is for other types", sig)
+        push!(w.calls, (caller, key))
         what = get(w.rows, key.mi, nothing)
         if what === nothing
             what = account_row(w, row, key.mi)
@@ -811,6 +839,10 @@ function account_claim!(w::AccountWalk, caller::FnKey, i::Int, t::Ticket, m::Met
         # what the source says about effects is not covered by that
         promise = account_effect_promise(m)
         isempty(promise) || account_fail!(w, i, "A8", str("a trusted method: ", promise), sig)
+        push!(w.calls, (caller, FnKey(key.mi)))
+        isempty(promise) || return nothing
+        what = get!(() -> account_reach(w, key.mi, true), w.trusted, key.mi)
+        isempty(what) || account_fail!(w, i, "A12", str("below a trusted method: ", what), sig)
     else
         account_fail!(w, i, "A2", "a ticket for something else", sig)
     end
@@ -875,7 +907,7 @@ function account_row(w::AccountWalk, first::Row, mi::MethodInstance)
             if stmt.head !== :call
                 what = account_row_form(row, m, stmt)
             else
-                what = account_row_call!(w, row, m, ir, stmt, seen, todo)
+                what = account_row_call!(w, row, m, ir, stmt, seen, todo, FnKey(x))
             end
             isempty(what) || return str("A4 in ", x, ": ", what)
         end
@@ -919,17 +951,20 @@ function account_row_form(row::Row, m::Method, stmt::Expr)
     return ""
 end
 
+# The types that a method is found with are an intersection, which is not always right
+account_right(@nospecialize(sig), match::MethodMatch) = match.fully_covers && match.spec_types == sig || meets(sig, match.method.sig, match.spec_types)
+
 function account_row_call!(w::AccountWalk, row::Row, m::Method, ir::IRCode, stmt::Expr,
-                           seen::IdDict{Tuple{Int,MethodInstance},Nothing}, todo::Vector{Tuple{Row,MethodInstance}})
+                           seen::IdDict{Tuple{Int,MethodInstance},Nothing}, todo::Vector{Tuple{Row,MethodInstance}}, from::FnKey)
     ops = account_operands(ir, stmt, true)
     ops === nothing && return "`f(x...)` where the elements of `x` are not known"
+    account_unsure_operand(ops, true) && return "an operand is a type that is not known"
     f = singleton_type(ops[1].type)
     if f isa IntrinsicFunction
         return account_in(f, ACCOUNT_ROW_NOT_INTRINSICS) ? str("the intrinsic function `", f, "`") : ""
     elseif f isa Builtin
         return account_in(f, ACCOUNT_BUILTINS) || account_in(f, ACCOUNT_ROW_BUILTINS) ? "" : str("a call of `", f, "`")
     end
-    account_unsure_operand(ops, true) && return "an operand is a type that is not known"
     types = account_types(ops)
     cases = account_cases(types)
     cases === nothing && (cases = Vector{Any}[types])
@@ -944,6 +979,8 @@ function account_row_call!(w::AccountWalk, row::Row, m::Method, ir::IRCode, stmt
         ms = account_lookup(w, c)
         ms === nothing && return str("too many methods for ", Tuple{c...})
         for match in ms
+            account_right(Tuple{c...}, match) || return str("it is not sure what can be called by ", Tuple{c...})
+            push!(w.calls, (from, FnKey(specialize_method(match))))
             what = account_row_method!(w, row, match, seen, todo)
             isempty(what) || return what
         end
@@ -1011,79 +1048,248 @@ end
 # A12: the compiler may make its code for larger types than those of the call: `x::Type` for `Int`, `x::Function` for `sin`, `x::Integer` with `@nospecialize`.
 # That is only right if inference is right for these types, and it is not where it looks for the methods of a call for an operand like in `account_unsure`.
 # `""`, or what is wrong. Looks at everything that inference can look at.
-function account_native(w::AccountWalk, mi::MethodInstance)
-    known = get(w.native, mi, nothing)
-    known === nothing || return known
-    what = ""
-    seen, todo = IdDict{MethodInstance,Nothing}(), MethodInstance[]
-    x = mi
-    while true
-        m = x.def::Method
-        sig = Compiler.get_compileable_sig(m, x.specTypes, x.sparam_vals)
-        if sig !== nothing && sig !== x.specTypes
-            now = unwrap_unionall(sig).parameters
-            for (i, t) in enumerate(unwrap_unionall(x.specTypes).parameters)
-                t === typeof(Union{}) && (i > length(now) || now[i] !== t) && (what = "one code for `Union{}` and other types")
-            end
-            y = specialize_method(m, sig, Base.typeintersect_env(sig, m.sig)[2]::SimpleVector)
-            haskey(seen, y) || (seen[y] = nothing; push!(todo, y))
-        end
-        (isempty(todo) || !isempty(what)) && break
-        x = pop!(todo)
-        length(seen) <= ACCOUNT_MAX_INSTANCES || (what = "the code for all types reaches too much"; break)
-        ir = infer_ir(w.interp, FnKey(x))
-        ir === nothing && (what = str("no code for ", x); break)
-        for i = 1:length(ir.stmts)
-            stmt = ir.stmts.stmt[i]
-            isexpr(stmt, :call) || continue
-            ops = account_operands(ir, stmt, true)
-            ops === nothing && (what = str("`f(x...)` in ", x); break)
-            f = singleton_type(ops[1].type)
-            f isa IntrinsicFunction && continue
-            if f isa Builtin
-                (account_in(f, ACCOUNT_BUILTINS) || account_in(f, ACCOUNT_ROW_BUILTINS)) && continue
-                what = str("a call of `", f, "` in ", x)
-                break
-            end
-            account_unsure_operand(ops, true) && (what = str("an operand is a type that is not known, in ", x); break)
-            ms = account_lookup(w, account_types(ops))
-            ms === nothing && continue      # inference gives up long before
-            for match in ms
-                y = specialize_method(match)
-                haskey(seen, y) || (seen[y] = nothing; push!(todo, y))
-            end
-        end
-        isempty(what) || break
+account_native(w::AccountWalk, mi::MethodInstance) = get!(() -> account_reach(w, mi, false), w.native, mi)
+
+# The instance for which the compiler makes the code for `x`, `nothing` if it is this one, or what is wrong
+function account_larger(x::MethodInstance)
+    m = x.def::Method
+    sig = Compiler.get_compileable_sig(m, x.specTypes, x.sparam_vals)
+    (sig === nothing || sig === x.specTypes) && return nothing
+    now = unwrap_unionall(sig).parameters
+    for (i, t) in enumerate(unwrap_unionall(x.specTypes).parameters)
+        t === typeof(Union{}) && (i > length(now) || now[i] !== t) && return "one code for `Union{}` and other types"
     end
-    w.native[mi] = what
-    return what
+    return specialize_method(m, sig, Base.typeintersect_env(sig, m.sig)[2]::SimpleVector)
 end
 
-# A12: no method reaches itself with types that inference would replace by larger ones
-function account_recursion!(w::AccountWalk)
-    for i = 1:length(w.calls)
-        from = w.calls[i][1]
-        first = true
-        for j = 1:(i - 1)
-            first &= w.calls[j][1] !== from
+# With `trusted`, this is about all that a trusted method calls, too. The methods of the program in it may not promise anything, as the compiler would rely on it. This can only be
+# known if each call is, so then `strict` is true for the instances that are really called. The code for more types is as before
+function account_reach(w::AccountWalk, mi::MethodInstance, trusted::Bool)
+    seen, todo = IdDict{Tuple{FnKey,Bool},Nothing}(), Tuple{FnKey,Bool}[]
+    function visit(from, key::FnKey, strict::Bool)
+        for (k, s) in ((key, strict), (account_larger(key.mi), false))
+            k isa MethodInstance && (k = FnKey(k))
+            k isa String && return k
+            k === nothing && continue
+            from === nothing || push!(w.calls, (from, k))
+            (haskey(seen, (k, s)) || haskey(seen, (k, true))) && continue
+            k === key && !strict && from === nothing && continue    # somebody else looks at this one
+            seen[(k, s)] = nothing
+            push!(todo, (k, s))
         end
-        first || continue
-        below = IdDict{FnKey,Nothing}()
-        more = true
-        while more
-            more = false
-            for (a, b) in w.calls
-                (a === from || haskey(below, a)) && !haskey(below, b) || continue
-                below[b] = nothing
-                more = true
+        return ""
+    end
+    what = visit(nothing, FnKey(mi), trusted)
+    while isempty(what) && !isempty(todo)
+        key, strict = pop!(todo)
+        x = key.mi
+        m = x.def::Method
+        length(seen) <= ACCOUNT_MAX_INSTANCES || return "the code for all types reaches too much"
+        if trusted && !account_stored(w, m)
+            isdefined(m, :generator) && return str(m, " is generated")
+            isdefined(m, :source) && m.source !== nothing || return str(m, " has no source")
+            what = account_effect_promise(m)
+            isempty(what) || return str(m, ": ", what)
+        end
+        ir = infer_ir(w.interp, key)
+        ir === nothing && return str("no code for ", x)
+        for i = 1:length(ir.stmts)
+            stmt = ir.stmts.stmt[i]
+            stmt isa Expr || continue
+            next = FnKey[]
+            if stmt.head === :call
+                what = account_reach_call!(w, next, m, ir, i, stmt, strict)
+            elseif strict && stmt.head === :foreigncall
+                what = account_reach_c!(w, next, m, ir, stmt)
+            elseif strict && !account_in(stmt.head, ACCOUNT_HEADS) && !account_in(stmt.head, ACCOUNT_REACH_HEADS)
+                what = str("`", stmt.head, "`")
+            end
+            for y in next
+                isempty(what) && (what = visit(key, y, strict))
+            end
+            isempty(what) || return str(what, " in ", x)
+        end
+    end
+    return what
+end
+const ACCOUNT_REACH_HEADS = Symbol[:new, :splatnew, :isdefined, :gc_preserve_begin, :gc_preserve_end, :foreignglobal, :copyast, :inbounds, :aliasscope, :popaliasscope,
+    :inline, :noinline]
+
+# A function that a call or somebody else can run with these types. False if it is not known what this is
+function account_reach_types!(w::AccountWalk, next::Vector{FnKey}, types::Vector{Any}, limit::Int=ACCOUNT_MAX_MATCHES, ops::Vector{AccountOperand}=AccountOperand[])
+    for t in types
+        t === Union{} && return true
+    end
+    types[1] <: Builtin && return false
+    types[1] isa DataType && types[1].name === unwrap_unionall(Core.OpaqueClosure).name && return false
+    r = findall(Tuple{types...}, method_table(w.interp); limit)
+    r isa MethodLookupResult || return false
+    for match in r.matches
+        account_right(Tuple{types...}, match::MethodMatch) || return false
+        push!(next, FnKey(specialize_method(match), account_consts(match.method, ops)))
+    end
+    return true
+end
+function account_reach_object!(w::AccountWalk, next::Vector{FnKey}, @nospecialize(t))
+    f = singleton_type(t)
+    f isa IntrinsicFunction && return true
+    f isa Builtin && return account_runs_nothing(f)
+    for u in uniontypes(widenconst(t))
+        account_reach_types!(w, next, Any[u, Vararg{Any}]) || return false
+    end
+    return true
+end
+
+function account_reach_c!(w::AccountWalk, next::Vector{FnKey}, m::Method, ir::IRCode, stmt::Expr)
+    isexpr(stmt.args[1], :tuple) || return "a C function that is not known"
+    for k = 6:length(stmt.args)
+        t = argextype(stmt.args[k], ir)
+        T = widenconst(t)
+        T <: Ptr || T <: Type && account_stored(w, m) || account_reach_object!(w, next, t) || return "a C function gets an object that it may call"
+    end
+    return ""
+end
+
+# At least as many methods as inference looks at. With more than these it knows nothing about the call. For a call with keyword arguments it is asked for the function itself
+function account_limit(w::AccountWalk, m::Method, types::Vector{Any})
+    f = types[1]
+    f === typeof(Core.kwcall) && length(types) > 2 && (f = types[3])
+    n = Compiler.get_max_methods_for_module(m.module)
+    return max(16, n === nothing ? 0 : n, Compiler.get_max_methods(w.interp, singleton_type(f)))
+end
+
+const ACCOUNT_UNKNOWN = "it is not known what is called"
+
+# The types of the operands of `f(x...)` if each `x` is a tuple or an array, with `Vararg` at the end if their number is not known
+function account_splat(ir::IRCode, stmt::Expr)
+    singleton_type(argextype(stmt.args[2], ir)) === iterate || return nothing
+    types = Any[widenconst(argextype(stmt.args[3], ir))]
+    rest = nothing
+    for k = 4:length(stmt.args)
+        T = widenconst(argextype(stmt.args[k], ir))
+        T isa DataType || return nothing
+        if T.name === Tuple.name
+            es = T.parameters
+        elseif T <: Array || T <: GenericMemory
+            es = Core.svec(Vararg{Base.eltype(T)})
+        else
+            return nothing
+        end
+        for e in es
+            if rest === nothing && !isvarargtype(e)
+                push!(types, e)
+            else
+                rest = Union{rest === nothing ? Union{} : rest, isvarargtype(e) ? unwrapva(e) : e}
             end
         end
-        m = from.mi.def::Method
-        for (_, to) in w.calls
-            haskey(below, to) && to.mi.def === m && to.mi !== from.mi || continue
-            t = to.mi.specTypes
-            t === Compiler.limit_type_size(t, from.mi.specTypes, Union{}, InferenceParams().tuple_complexity_limit_depth, 1 + length(unwrap_unionall(m.sig).parameters)) ||
-                return account_fail!(w, 0, "A12", str("a method calls itself with types that grow: ", m), t)
+    end
+    rest === nothing || push!(types, Vararg{rest})
+    return types
+end
+
+function account_reach_call!(w::AccountWalk, next::Vector{FnKey}, m::Method, ir::IRCode, i::Int, stmt::Expr, strict::Bool)
+    unsure = "an operand is a type that is not known,"
+    ops = account_operands(ir, stmt, true)
+    if ops === nothing
+        length(stmt.args) >= 4 || return "`f(x...)`"
+        f = singleton_type(argextype(stmt.args[3], ir))
+        fine = f isa Builtin && account_runs_nothing(f)
+        types = f isa Builtin && !fine ? nothing : account_splat(ir, stmt)
+        if types isa Vector{Any}
+            for t in types
+                account_unsure(isvarargtype(t) ? unwrapva(t) : t, true) && return unsure
+            end
+            fine || account_reach_types!(w, next, types, strict ? ACCOUNT_MAX_MATCHES : account_limit(w, m, types)) || !strict || return ACCOUNT_UNKNOWN
+            return ""
+        end
+        strict || return "`f(x...)`"
+        account_reach_object!(w, next, argextype(stmt.args[3], ir)) || return ACCOUNT_UNKNOWN
+        it = widenconst(argextype(stmt.args[2], ir))
+        for k = 4:length(stmt.args)
+            t = widenconst(argextype(stmt.args[k], ir))
+            account_unsure(t, true) && return unsure
+            account_reach_types!(w, next, Any[it, t]) && account_reach_types!(w, next, Any[it, t, Any]) || return ACCOUNT_UNKNOWN
+        end
+        return ""
+    end
+    f = singleton_type(ops[1].type)
+    for o in ops
+        account_unsure(o.type, true) || continue
+        # `Vector{T}` for a parameter `T` is again such a type, and a comparison only matters if inference has its result
+        f === Core.apply_type && account_parameter_type(o.type) && continue
+        f === (===) && !(ir.stmts.type[i] isa Const) && continue
+        return unsure
+    end
+    f isa IntrinsicFunction && return ""
+    if f isa Builtin
+        account_runs_nothing(f) && return ""
+        strict || return str("a call of `", f, "`")
+        for k = 2:length(ops)
+            account_reach_object!(w, next, ops[k].type) || return ACCOUNT_UNKNOWN
+        end
+        return ""
+    end
+    types = account_types(ops)
+    cases = account_cases(types)
+    for c in (cases === nothing ? Vector{Any}[types] : cases)
+        account_reach_types!(w, next, c, strict ? ACCOUNT_MAX_MATCHES : account_limit(w, m, c), strict ? ops : AccountOperand[]) || !strict || return ACCOUNT_UNKNOWN
+    end
+    return ""
+end
+
+# `Type{T} where T<:B`, for a `B` that says nothing about types of types
+function account_parameter_type(@nospecialize(t))
+    t isa UnionAll && Base.isTypeEq(t.body) && type_parameter(t.body) === t.var && t.var.lb === Union{} || return false
+    todo = Any[t.var.ub]
+    n = 0
+    while !isempty(todo)
+        x = pop!(todo)
+        (n += 1) <= 1000 || return false
+        if x isa TypeVar
+            push!(todo, x.lb, x.ub)
+        elseif x isa UnionAll
+            push!(todo, x.var, x.body)
+        elseif x isa Union
+            push!(todo, x.a, x.b)
+        elseif isvarargtype(x)
+            push!(todo, unwrapva(x))
+        elseif x isa Type && x !== Union{}
+            x <: Type && return false
+            x isa DataType && append!(todo, x.parameters)
+        end
+    end
+    return true
+end
+
+# A12: no method reaches itself with types that inference would replace by simpler ones, which are larger. If there is another method on the way, they are compared
+# with the signature instead of the call before
+function account_recursion!(w::AccountWalk)
+    next = IdDict{MethodInstance,IdSet{MethodInstance}}()
+    many = IdDict{Method,IdSet{MethodInstance}}()
+    for (a, b) in w.calls
+        push!(get!(() -> IdSet{MethodInstance}(), next, a.mi), b.mi)
+        for x in (a.mi, b.mi)
+            push!(get!(() -> IdSet{MethodInstance}(), many, x.def::Method), x)
+        end
+    end
+    depth = InferenceParams().tuple_complexity_limit_depth
+    for (from, _) in next
+        m = from.def::Method
+        length(many[m]) > 1 || continue
+        n = 1 + length(unwrap_unionall(m.sig).parameters)
+        below, todo = IdSet{MethodInstance}(), MethodInstance[from]
+        while !isempty(todo)
+            at = pop!(todo)
+            haskey(next, at) || continue
+            for to in next[at]
+                if to.def === m && to !== from
+                    t = to.specTypes
+                    same = t === Compiler.limit_type_size(t, from.specTypes, Union{}, depth, n)
+                    at.def === m || (same &= t === Compiler.limit_type_size(t, m.sig, m.sig, depth, n))
+                    same || return account_fail!(w, 0, "A12", str("a method calls itself with types that grow: ", m), t)
+                end
+                to in below || (push!(below, to); push!(todo, to))
+            end
         end
     end
     return nothing
@@ -1144,7 +1350,10 @@ function account_used(ir::IRCode)
             push!(used, stmt.id)
         elseif stmt isa Expr
             account_use!(used, stmt.args)
-        elseif stmt isa PhiNode || stmt isa PhiCNode
+        elseif stmt isa PhiCNode
+            # With the type `Union{}` it has no value: no statement that can throw comes after the variable was set
+            widenconst(ir.stmts.type[i]) === Union{} || account_use!(used, stmt.values)
+        elseif stmt isa PhiNode
             account_use!(used, stmt.values)
         elseif stmt isa PiNode
             account_use!(used, Any[stmt.val])
@@ -1350,7 +1559,7 @@ function account_values!(w::AccountWalk, c::CFn, ir::IRCode, i::Int, @nospeciali
     all, must = Int[], Int[]
     if stmt isa PhiCNode
         for k = 1:length(stmt.values)
-            isassigned(stmt.values, k) && push!(all, account_name(stmt.values[k]))
+            isassigned(stmt.values, k) && account_operand_name!(all, must, ir, stmt.values[k])
         end
     elseif stmt isa PiNode || (stmt isa UpsilonNode || stmt isa ReturnNode) && isdefined(stmt, :val)
         account_operand_name!(all, must, ir, stmt.val)
@@ -1362,8 +1571,11 @@ function account_values!(w::AccountWalk, c::CFn, ir::IRCode, i::Int, @nospeciali
         end
         # a field that cannot refer to anything gets nothing
         T = account_new_type(ir, stmt)
-        T === nothing || stmt.head === :splatnew || for k = 2:length(stmt.args)
-            k - 1 <= fieldcount(T) && !account_tracked(fieldtype(T, k - 1)) && (must = Int[])
+        if T !== nothing && stmt.head === :new
+            must = Int[]
+            for k = 2:length(stmt.args)
+                (k - 1 > fieldcount(T) || account_tracked(fieldtype(T, k - 1))) && account_operand_name!(Int[], must, ir, stmt.args[k])
+            end
         end
     elseif call isa AccountCall
         return account_builtin_values!(w, c, i, call, ops, origins)

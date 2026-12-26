@@ -62,8 +62,8 @@ refused with `:builtin`. For methods, `split_cases(Any[dispatch_type(o.type) for
 For each case, with the method `m` that dispatch finds and its instance `mi` (`specialize_method` of the match, for exactly the types of the case):
 
 1. a row with `row.method === m`: `T_ROW`, or a refusal. Fits if `mi.specTypes <: row.types` (else `:types`), if no argument with `MODE_VALUE` has a type of the kind `K_TRACKED` (else `:types`), if all premises hold (else `:premise`), and if `closed` (else `:closure`);
-2. `own_meta(m).trusted !== nothing`: `T_TRUSTED`. It is refused with `:not_readable` for a method of Julia itself, which needs a row, and if `promise_below` finds a promise about effects
-   (`@assume_effects`) in the method, or in a method outside of Julia that it can call: `trusted` does not speak for that, and the compiler could remove or share the call;
+2. `own_meta(m).trusted !== nothing`: `T_TRUSTED`. It is refused with `:not_readable` for a method of Julia itself, which needs a row, and if `walk_code`
+   finds something below it for which `trusted` does not speak, see "What is reached below a trusted method";
 3. `readable(m) === nothing`: `T_BODY`;
 4. a refusal: `:needs` if `m` is in `table.needs`, else `:not_readable`. `sig` is `mi.specTypes`.
 
@@ -84,9 +84,10 @@ Otherwise the refusal is `:global` at this statement, or `:operand` if inference
 |:--|:--|
 | `Kernel(world, table)` | `K.ledger === nothing`. Then `authorize!` works for one statement, and does not add bodies anywhere. Tests use this |
 | `readable(m)` | `nothing`, or a refusal `:not_readable` with one of the texts `NOT_READABLE_*` as detail |
-| `kernel_ir(K, key)` | the code, or a refusal `:inference` |
+| `kernel_ir(K, key)` | the code, or a refusal: `:inference`, or `:native` if inference can be wrong about this code |
 | `authorize!(K, fn, idx)` | the tickets of one statement, or a refusal. It only reads `fn`, and has no effect but on `K.ledger` |
 | `check(world, mi, table=ROW_TABLE[])` | the ledger. It never throws for a program |
+| `is_julia_method(m)` | in `interface.jl`. A method that Base, Core or the compiler had when Julia was built (`freeze_methods!`). One that somebody adds later with `@eval Base` is one of the user |
 | `is_julia_module(mod)` | in `interface.jl`. Base, Core and the compiler. All rules about "types of Base" use it, and `account.jl` has its own copy |
 | `kind(t)` | `K_PLAIN`, `K_SHARED`, `K_TRACKED`, for a type or an element of the lattice |
 | `any_bits(T)`, `literal_ok(x)` | sections 5.3 and 3.4 of the plan |
@@ -152,10 +153,34 @@ this is all that is known is refused** (`:not_concrete`). `is_vague_type(t)` tel
 The compiler does not make code for each type of an argument. For `@nospecialize`, for a function that is only passed on, for many varargs, and for types in tuples, it infers and compiles the method for a wider type (`get_compileable_sig`), and calls that. In this code, types can be known less than in the code
 that the kernel has read, and then the compiler makes the mistake above, where the kernel could not see it. The same happens if inference replaces the types of a method that calls itself by larger ones, as they grow (`limit_type_size`). Hence (phrase `:native`, rule A12):
 
-* `widened` looks at the native signature of each body and row. If it is another one, it goes through this code and what it reaches (at most `MAX_BODIES`), and refuses it if there is a call with a type that is not known. More than `MAX_REACHED` methods for a call end this way: inference does not use any of them then.
-* `growing_recursion` refuses a program in which a body reaches itself again with larger types.
+* `widened` looks at the native signature of each body and row. If it is another one, it goes through this code and what it reaches (at most `MAX_BODIES`), and refuses it if a type that is not known is an operand of a call. This is also so for builtin functions, as inference has wrong results for some of them (`fieldtype`).
+  There are two exceptions: `apply_type` with a type parameter whose bound says nothing about types of types, and `===` if inference does not have the result. Calls that can reach more methods than inference looks at are left out, as it knows nothing about them. (The limit is that of the function, and for keyword
+  arguments that of the function that `Core.kwcall` calls.)
+* `growing_recursion` refuses a program in which a method reaches itself again with types that `limit_type_size` would replace, compared with the call before, or with the signature of the method if there is another method between them. So also types that get smaller are refused in the last case, if they are more complex than the signature.
+  This is about all code that was looked at: bodies, rows, native code, and what is below trusted methods.
 
-Not looked at: the native code below a trusted method, and recursion inside of audited code.
+### What is reached below a trusted method
+
+`trusted` is the word of the author for what the method does. It is not one for what the compiler makes of it. `walk_code` goes through the code of the method and all that it calls, and refuses the call of the trusted method (`:not_readable`) if there is
+
+* a method that is not one of Julia itself and has a promise about its effects: `@assume_effects` for the method or for a statement, also for `@ccall`, where it is a part of the calling convention. The compiler could remove or share the call;
+* a generated function, or a method without a source, that is not one of Julia;
+* **a call of which it is not known what it runs**, as there could be a promise. For `f(x...)` with unknown elements this is the function with any arguments, and `iterate`. A function (each object, as each can be one) that is an operand of a builtin function like `invokelatest` or `finalizer`, or of a C function, is taken for
+  called with any arguments;
+* a call with a type that is not known, or code about which inference can be wrong: the result of the trusted method has the type that inference says.
+
+So a trusted method cannot use everything: `println`, `string` with several arguments, `sort`, tasks and locks are refused, `push!`, `copyto!`, `Dict{Int,Int}`, `unsafe_store!` and `@ccall` are fine.
+
+### Where inference is not to be believed
+
+The kernel and the audit both take types from inference. `infer_ir` gives no code if one of these things, which are wrong or not modelled in Julia itself, can matter. It is the only way to code, for bodies, rows, native code and below trusted methods, and the audit has the same function, so here it is no second opinion:
+
+* **Exceptions.** Inference does not know that a stack can overflow, that there may be no memory, or that somebody presses Ctrl-C. It leaves out a handler, or a branch in it. `KernelInterpreter` says that each statement in a `try` can throw anything. Its results for the body are compared with those that the compiler has
+  (`same_with_exceptions`): the types have to be the same, but for the value of a number. The exception itself may have another type, if it is only an operand of `isa`, `typeof`, `throw` and `rethrow`.
+* **Intersections.** `typeintersect` can be too small. Where a value gets a smaller type by `isa`, `typeassert`, `===`, `Core.ifelse` or `new`, `meets` tests with subtyping alone that no value is lost, and refuses if it does not know. The same is done for the types with which a method is found, if these are not exact.
+* **Type parameters.** For `x::Tuple{Type{T}}` and the argument `(Int,)` there is no `T`, but inference takes it for defined. `parameters_known` refuses methods that use a type parameter and have a `Type{T}` anywhere but as the type of an argument.
+* **The source.** A macro can put any object into it. `lowered` refuses a source in which one that belongs to lowering or the compiler (`GotoNode`, `GotoIfNot`, `ReturnNode`, `EnterNode`, `NewvarNode`, `Argument`, phi nodes, ...) stands where lowering never puts it, a `return` without a value, and a place in the code that does not exist.
+* **Constant arguments.** The body for a constant `Symbol` may not have a larger result than the one without it, as the compiler keeps the other result then.
 
 ### What is reached below a row
 
@@ -312,7 +337,7 @@ Section 9 of the plan has the rules A1 to A9. It is only asked if there are no r
 * A1, A5: `M.x` has the ticket `T_FORM`, and `getproperty(::Module, ::Symbol)` has to be the method of Base, from a list of its own. The global then has to be allowed as an operand. A constant module as any other operand is an error of A5.
 * A3: also the globals in the code of a row and below, see "What is compared at each check".
 * A4: goes on with the row of a method below, if it has one for these types, as `closed` does.
-* A1, A6: a call or a new object with a type that is not known. A12: native code that is wider than what was read, and types that grow in a recursion.
+* A1, A6: a call or a new object with a type that is not known. A12: native code that is wider than what was read, types that grow in a recursion, and all below a trusted method (`account_reach`). This is a walk of its own, but it was written by somebody who knew that of the kernel.
 * A9: the operations with the `idx` of a statement are at least those in the table above. The operations of all blocks together count. A value that may be represented by parts is not looked at.
 * A10, which the plan does not have: the control flow. An event is a statement with operations, a `return`, or the phi nodes of a block for one way to it. For each place where an event stands in the blocks, each event that can
   come next in the code can come next there, a statement in a `try` can go to its handler, and the block of an event has a handler if and only if the statement has one.
@@ -322,11 +347,11 @@ Section 9 of the plan has the rules A1 to A9. It is only asked if there are no r
   the value for this edge, for a `return` the value. Each tracked operand has to be there, and the result of a statement with a call has to come from this call. A variable with an unknown origin is an error. Limits: variables that are parts of one value, or elements of one splatted tuple, are not told apart, as they have the same
   origin.
 
-`account_freeze!()` has to be called once, at the end of the build of Base. Without this, each row fails with A3.
+`account_freeze!()` and `freeze_methods!()` have to be called once, at the end of the build of Base. Without the first one, each row fails with A3, and without the second one, all methods count as those of a user.
 
 ### What `policy!` does
 
-It can only push to `violations` and `lints`. `no_signature` is for a body of the user (the root module of the method is neither Base nor Core) without `own_meta`, that has a name of its own: not for closures, and not for methods that lowering makes for keywords and default arguments. `message(L, c, v)` is the text for the user.
+It can only push to `violations` and `lints`. `no_signature` is for a body of the user (not `is_julia_method`) without `own_meta`, that has a name of its own: not for closures, and not for methods that lowering makes for keywords and default arguments. `message(L, c, v)` is the text for the user.
 
 ## Known refusals
 
@@ -338,11 +363,15 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
 
 * A type that is not constant as an operand, see "Types as values": `x.t === Int` for a field `t::Type{Int}`, `T[]` for a type out of a container. With a field `t::DataType` the program can be accepted.
 * `f(@nospecialize(x::Integer)) = g(typeof(x))` and the like, see "Native code", even if `g` does not care about the type.
+* A method that uses `T` and has an argument like `x::Tuple{Type{T},Int}`, or a tuple of types as a bound. With `x::Type{T}` or `x::Tuple{T,Int}` the program can be accepted.
+* A `try` whose result has another type if a call in it can throw, where the compiler knows that it cannot.
+* A trusted method that prints something, or calls something that is only known when it runs.
+* A field of a type like `(Tuple{Any,T} where T)`, if it is tested with `isa` against a type with a type variable that is there twice.
 * After somebody defined more methods for `getproperty` than inference looks at (3 for a type that is not known), everything that uses `reinterpret(UInt, ::Int)`, which includes ranges with a step and indexing of matrices.
 
 ## Tests
 
-Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl` (with `account_parts.jl`), `records.jl`, `stale.jl` (a changed program gets a new answer, and its old code is not used any more), `types.jl` (types as values, native code, what is compared at each check, and what was found late), `evidence.jl`, and
+Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl` (with `account_parts.jl`), `records.jl`, `stale.jl` (a changed program gets a new answer, and its old code is not used any more), `types.jl` (types as values, native code, what is compared at each check, and what was found late), `attacks.jl` (programs of attackers, each with one that is right), `evidence.jl`, and
 
 `julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
 

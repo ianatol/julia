@@ -802,7 +802,7 @@ function body_function!(L::Ledger, fn::KFn)
     for t in ir.argtypes
         push!(argtypes, widenconst(t))
     end
-    c = CFn(fn.number, cfn_name(fn.key, fn.number), is_julia_module(m.module) ? :library : :checked, fn.key;
+    c = CFn(fn.number, cfn_name(fn.key, fn.number), is_julia_method(m) ? :library : :checked, fn.key;
         annotated=meta !== nothing, argtypes)
     returns = false
     for i = 1:length(ir.stmts)

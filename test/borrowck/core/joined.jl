@@ -111,6 +111,10 @@ const ERRORS = [
         "f, (Int,)", "const choose = Core.ifelse\n@borrowck f(n::Int) = (v = [n]; w = [n]; x = choose(n > 1, v, w); drop!(w); x[1])", identity),
     ("A11", "lower.jl", "            push!(xs, value!(st, o))\n        end\n        for t in tickets", "            push!(xs, value!(st, o))\n        end\n        length(xs) == 3 && xs[2] isa Int && xs[3] isa Int && xs[3] > 0 && (xs[3] = xs[2])\n        for t in tickets",
         "f, (Int,)", "@noinline @borrowck g(a::Vector{Int}, b::Vector{Int}) = b[1]\n@borrowck f(n::Int) = (v = [n]; w = [n]; drop!(w); g(v, w))", identity),
+    ("A12", "gate.jl", "        m = growing_recursion(K)\n", "        m = nothing\n",
+        "f, ()", "struct V{T}; n::Int; end\n@borrowck h(v::V{T}) where T<:Vector = v.n == 0 ? 0 : k(v)\n@borrowck h(v::V) = 1\n@borrowck k(v::V{Vector{T}}) where T = h(V{T}(v.n))\n@borrowck f() = h(V{Vector{Vector{Vector{Vector{Int}}}}}(1))", identity),
+    ("A12", "gate.jl", "why = get!(() -> walk_code(K, mi, true), K.trusted, mi)", "why = nothing",
+        "f, (Int,)", "struct P; n::Int; end\nBase.@assume_effects :total (p::P)(x) = nothing\n@own trusted=because g(x::Int) = (invokelatest(P(x), 1); nothing)\n@borrowck f(x::Int) = (g(x); x)", identity),
     ("A10", "lower.jl", "    h === nothing && return 0\n", "    return 0\n",
         "f, (Int,)", "@borrowck f(n::Int) = (v = [n]; w = [n]; try; drop!(v); w[n]; catch; return v[1]; end; 1)", identity),
     ("A10", "lower.jl", "stmt.dest == bb + 1 ? Int[bb+1] : Int[bb+1, stmt.dest]", "Int[bb+1]",
@@ -147,7 +151,7 @@ end
         println(rpad(rule, 4), " ", rpad(file, 10), " verify: ", rpad(isempty(verify) ? "nothing" : join(verify, ' '), 10), " audit: ", join(audit, ' '))
         @test (rule, status, rule in audit) == (rule, :solved, true)
     end
-    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:11
+    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:12
     load_core()
 end
 

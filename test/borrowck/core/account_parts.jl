@@ -386,7 +386,7 @@ end
     function call(xs...; types=(), below=Method[], needs=Method[], w=walk_of(), row=row_of(PM.plain, Int; below, needs))
         ir = statements((Expr(:call, xs...),), (Any,); argtypes=Any[types...])
         todo = Tuple{BC.Row,Core.MethodInstance}[]
-        r = BC.account_row_call!(w, row, m, ir, ir.stmts.stmt[1], IdDict{Tuple{Int,Core.MethodInstance},Nothing}(), todo)
+        r = BC.account_row_call!(w, row, m, ir, ir.stmts.stmt[1], IdDict{Tuple{Int,Core.MethodInstance},Nothing}(), todo, BC.FnKey(instance(PM.plain, Tuple{Int})))
         return r, Any[(x[1].id, x[2].specTypes) for x in todo]
     end
     refused(text, xs...; kw...) = (r = call(xs...; kw...); contains(r[1], text) && isempty(r[2]))
@@ -480,7 +480,7 @@ const PN = PartsNative
     @test native(PN.inner, Int) == "" && native(BP.wide, Int) |> startswith("an operand is a type that is not known")
     @test native(PN.typed, Core.TypeofBottom) == "one code for `Union{}` and other types"
     @test native(PN.many, Int, Core.TypeofBottom, Core.TypeofBottom, Core.TypeofBottom) == "one code for `Union{}` and other types"
-    @test startswith(native(PN.splats, VI), "`f(x...)` in ") && startswith(native(PN.finalizes, Int), "a call of `finalizer` in ") && startswith(native(PN.adds, Int), "`f(x...)` in MethodInstance for string")
+    @test startswith(native(PN.splats, VI), "`f(x...)` in ") && startswith(native(PN.finalizes, Int), "a call of `finalizer` in ") && startswith(native(PN.adds, Int), "an operand is a type that is not known, in MethodInstance for Base.promote_typeof")
     for f in (PN.reads, PN.adds2, PN.loops)
         @test native(f, Int) == ""
     end
@@ -623,7 +623,7 @@ struct TwoVectors; v::Vector{Int}; w::Vector{Int}; end
     @test right(phi, VI, op(COPY, 6, 1; n=4), op(COPY, 6, 2; n=7)) && wrong(phi, VI, op(COPY, 6, 2; n=4)) && wrong(phi, VI, op(COPY, 6, 1; n=7)) && wrong(phi, VI, op(COPY, 6, 1; n=9)) && wrong(phi, VI, op(COPY, 6; n=4)) && right(phi, VI)
     @test right(Core.PhiNode(Int32[4, 7], half), VI, op(ALLOC, 6; n=4), op(COPY, 6, 1; n=7)) && wrong(Core.PhiNode(Int32[4, 7], half), VI, op(COPY, 6, 1; n=4))
     phic = Core.PhiCNode(Any[A(2), A(3)])
-    @test right(phic, VI, op(COPY, 6, 1)) && right(phic, VI, op(COPY, 6, 1, 2)) && wrong(phic, VI, op(COPY, 6, 3)) && wrong(phic, VI, op(COPY, 6, 7)) && right(Core.PhiCNode(half), VI, op(COPY, 6, 1)) && wrong(Core.PhiCNode(half), VI, op(COPY, 6, 2))
+    @test wrong(phic, VI, op(COPY, 6, 1)) && right(phic, VI, op(COPY, 6, 1, 2)) && wrong(phic, VI, op(COPY, 6, 3)) && wrong(phic, VI, op(COPY, 6, 7)) && right(Core.PhiCNode(half), VI, op(COPY, 6, 1)) && wrong(Core.PhiCNode(half), VI, op(COPY, 6, 2))
     # the result
     ret = Core.ReturnNode(A(2))
     @test right(ret, Union{}; c=body((1, 2))) && wrong(ret, Union{}; c=body((2, 2))) && right(ret, Union{}; c=body((1, 2), (2, 9))) && right(ret, Union{}; c=body((0, 2))) && right(ret, Union{}, op(READ, 0, 1); c=body((1, 2)))
@@ -634,8 +634,8 @@ struct TwoVectors; v::Vector{Int}; w::Vector{Int}; end
     @test right(two, TwoVectors, op(ALLOC, 6, 1, 2)) && wrong(two, TwoVectors, op(ALLOC, 6, 1)) && wrong(two, TwoVectors, op(ALLOC, 6, 2)) && wrong(two, TwoVectors, op(ALLOC, 6)) && right(two, TwoVectors)
     mixed = new(PlainAndNot, A(5), A(2))
     @test right(mixed, PlainAndNot, op(ALLOC, 6, 1)) && wrong(mixed, PlainAndNot, op(ALLOC, 6, 2)) && right(new(PlainAndNot, A(2)), PlainAndNot, op(ALLOC, 6))
-    # FAULT: with one field that is plain, nobody asks for the other ones (`must` becomes empty)
-    @test_broken wrong(mixed, PlainAndNot, op(ALLOC, 6))
+    # a plain field changes nothing for the other ones
+    @test wrong(mixed, PlainAndNot, op(ALLOC, 6))
     @test right(new(TwoVectors, A(4); head=:splatnew), TwoVectors, op(ALLOC, 6, 3)) && wrong(new(PlainAndNot, A(4); head=:splatnew), PlainAndNot, op(ALLOC, 6)) && wrong(new(TwoVectors, A(4); head=:splatnew), TwoVectors, op(ALLOC, 6, 1))
     @test wrong(new(Any, A(2)), Any, op(ALLOC, 6)) && wrong(new(BP.S, A(2)), BP.S, op(ALLOC, 6))
 

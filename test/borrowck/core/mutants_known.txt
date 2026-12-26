@@ -39,23 +39,13 @@ gate.jl all_concrete: t !== Union{} -> true
     Implied: `Tuple{types...}` throws an error for `Union{}` before this is asked, so the program is not accepted. No program is known in which inference leaves such a statement.
 gate.jl add_widened!: has_instance(todo, wide) -> false
     It only saves time: an instance that is there twice is looked at twice.
-gate.jl growing_recursion: i == j -> false
-    It only saves time: bodies of a method that has only one body are looked at too.
-gate.jl growing_recursion: L.order[j].key.mi.def !== m -> false
-    It only saves time, as the last one.
-gate.jl growing_recursion: alone -> false
-    It only saves time, as the last one.
 gate.jl is_larger: from === to -> false
     Implied: `limit_type_size` gives a type back that is not larger than the one it is compared with.
-gate.jl called_methods: length(ops) >= 2 -> true
-    Implied: the loop over the operands from the second one on does nothing if there is none.
-gate.jl inferred_matches: [f === nothing] -> false
-    Implied: with `nothing` for the function, `get_max_methods` gives the same as without a function.
-gate.jl check: [r === nothing] -> true
+gate.jl check_program: [r === nothing] -> true
     It only looks for a further refusal in a program that is refused already.
-gate.jl check: [isempty(fn.refusals)] -> true
+gate.jl check_program: [isempty(fn.refusals)] -> true
     It only looks for a further refusal in a body that is refused already.
-gate.jl check: [!refused(L)] -> true
+gate.jl check_program: [!refused(L)] -> true
     It only looks for a further refusal in a program that is refused already.
 kinds.jl kind: t isa Type -> false
     Implied: `widenconst` gives a type back as it is.
@@ -251,20 +241,6 @@ account.jl account_binding: isdefined(ref.mod, ref.name) -> true
     Implied: `isconst` is `false` for a global that is not defined. If it were not, the error would be a refusal (A2).
 account.jl account_row_names: ref === nothing -> false
     Implied: `account_row_names` says yes to `nothing`.
-account.jl account_native: haskey(seen, y) -> false
-    It only saves time: this happens once, for the first instance.
-account.jl account_native: !isempty(what) -> false
-    The loop would go on, and could only say something else that is wrong.
-account.jl account_native: (what = str("no code for ", x); break) -> true
-    The next line raises an error, which is a refusal (A2).
-account.jl account_native: isempty(what) -> true
-    The loop would go on, and could only say something else that is wrong.
-account.jl account_recursion!: [w.calls[j][1] !== from] -> true
-    It only saves time: the same body is looked at again.
-account.jl account_recursion!: first -> true
-    As the last one.
-account.jl account_recursion!: to.mi !== from.mi -> true
-    Implied: the same types are never replaced by larger ones.
 account.jl account_step: op.dst != 0 -> true
     Implied: this function matters only for an operation with a result, and the callers test that.
 account.jl account_about!: [x > 0] -> true

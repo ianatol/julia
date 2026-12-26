@@ -736,7 +736,7 @@ end
         @test BorrowCoreTest.phrases(r) == [:not_readable] && occursin("too much code", only(r.refusals)[3].text)
     end
     r = trusts("@generated h(x::Int) = error(\"no code\")", "h(x)")
-    @test BorrowCoreTest.phrases(r) == [:not_readable] && occursin("has no code", only(r.refusals)[3].text)
+    @test BorrowCoreTest.phrases(r) == [:not_readable] && occursin(BorrowCoreTest.CORE[].NOT_READABLE_GENERATED, only(r.refusals)[3].text)
 end
 
 @testset "`@inbounds` that is never reached" begin
@@ -855,13 +855,13 @@ end
     @test only(reasons("h(x::Type) = 1\nk(x::Int) = 1\nk(x) = h(Union{})\ng(@nospecialize(x)) = k(x)"))[2] |> startswith("an argument is `Union{}`")
     vague = "Core.compilerbarrier(:type, Int)::Some"
     @test only(reasons("const Some = Type{<:Integer}\nh(x) = 1\ng(x) = h($vague)"))[2] |> startswith("a call with a type of which it is not known which one it is")
-    @test only(reasons("const Some = Type{<:Integer}\nh(x) = 1\nk(x::Int) = 1\nk(x) = h($vague)\ng(@nospecialize(x)) = k(x)"))[2] |> contains("does not know the type of what is called in it")
+    @test only(reasons("const Some = Type{<:Integer}\nh(x) = 1\nk(x::Int) = 1\nk(x) = h($vague)\ng(@nospecialize(x)) = k(x)"))[2] |> contains("the compiler makes one code for many types of an argument, and it has a call with a type of which it is not known which one it is")
     # what a call can reach
     row = only(r for r in kernel_table().rows if r.id == 3)
     function follow(types...)
         K = BC.Kernel(Base.get_world_counter())
         K.ledger = BC.Ledger(K.world, BorrowCoreTest.dummy_key(BC), BC.RowTable())
-        why = BC.follow_case!(K, Tuple{BC.Row,Core.MethodInstance}[], row, Any[types...])
+        why = BC.follow_case!(K, Tuple{BC.Row,Core.MethodInstance}[], row, K.ledger.entry.mi, Any[types...])
         return why, K.ledger.evidence
     end
     mod = Module(:KernelReached)
@@ -914,25 +914,21 @@ end
 @testset "promises below a trusted method" begin
     said(source, g) = verdict("$source\n@own trusted=because g(x::Int) = ($g; nothing)\nf(x::Int) = (g(x); x)", "f, (Int,)")
     for (promise, phrases) in (("", []), ("Base.@assume_effects :total ", [:not_readable]))
-        # with elements of `f(x...)` that are not known
-        @test said("$(promise)h(xs::Int...) = 1", "h(Main.VECTOR...)") == phrases
+        # with an unknown number of elements of `f(x...)`
+        @test said("$(promise)h(xs::Int...) = 1", "h(Base.inferencebarrier((x,))::Tuple{Vararg{Int}}...)") == phrases
         # with a builtin function that has the function as an operand
         @test said("$(promise)h(x::Int) = 1", "invokelatest(h, x)") == phrases
         # inference looks at more methods than usually, if a function says so
         many = "abstract type A end\n" * join(("struct T$i <: A; end\n$(i == 20 ? promise : "")h(::T$i; k=1) = 1" for i in 1:20), "\n") * "\nconst TS = A[T20()]"
         @test said("Base.Experimental.@max_methods 30 function h end\n$many", "h(TS[x])") == phrases
         P = "struct P; n::Int; end\n$(promise)(p::P)(x::Int) = 1\nconst M = which(P(1), (Int,))"
-        if promise == ""
-            @test said(P, "invoke(P(x), M, 1)") == phrases && said("Base.Experimental.@max_methods 30 function h end\n$many", "h(TS[x]; k=2)") == phrases
-        else
-            # FAULTS of the kernel: `called_methods` leaves out a function that is an object with plain fields, and it asks for the number of methods of `Core.kwcall`,
-            # where inference takes that of the function
-            @test_broken said(P, "invoke(P(x), M, 1)") == phrases
-            @test_broken said(P, "invokelatest(P(x), 1)") == phrases
-            @test_broken said("Base.Experimental.@max_methods 30 function h end\n$many", "h(TS[x]; k=2)") == phrases
-        end
+        # an object with only plain fields can be called too
+        @test said(P, "invoke(P(x), M, 1)") == phrases
+        @test said(P, "invokelatest(P(x), 1)") == phrases
+        # a call with keyword arguments is one of `Core.kwcall`, but inference takes the number of methods of the function
+        @test said("Base.Experimental.@max_methods 30 function h end\n$many", "h(TS[x]; k=2)") == phrases
     end
-    @test said("", "Core._apply_iterate(iterate)") == []
+    @test said("", "Core._apply_iterate(iterate)") == [:not_readable]
 end
 
 @testset "the entry point" begin
