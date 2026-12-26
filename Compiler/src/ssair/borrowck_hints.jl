@@ -1486,7 +1486,8 @@ function bck_insert_hints!(prog::BckProgram, fn::BckFn, ir::IRCode, sv::Optimiza
             mi = stmt.args[1]::MethodInstance
             hir = get(helpers, mi, nothing)
             if hir === nothing
-                hir, _ = typeinf_ircode(interp, mi, nothing)
+                # by the interpreter of the compiler: `interp` evaluates nothing, so the code would not be simplified
+                hir, _ = typeinf_ircode(NativeInterpreter(get_inference_world(interp)), mi, nothing)
                 helpers[mi] = hir
             end
             hir, spec_info, di = retrieve_ir_for_inlining(mi, hir::IRCode, true)

@@ -141,7 +141,9 @@ not for memory safety, and are not part of the certificate.
   hints, nor one that was not checked yet, as in a cycle of methods that call each other.
 * The compiler does this, so methods that it does not optimize
   are not rejected, and get no hints: those run with `--compile=min` or `--compile=no`, or in a module with these options or
-  `infer=false`. `check_program` works there as usual.
+  `infer=false`. `check_program` works there as usual. Nor does an interpreter other than the one of Julia itself, as it can have a table with other methods.
+* What the compiler checks is the same code as in `check_program`. Hints go into the code that runs, in which calls may have been evaluated or removed
+  already, so that is analyzed as well, and there are only hints if nothing that was refused in the complete code is missing in it (`bck_accounts_for`).
 * `check_program` infers a program again, with constants, and may see that some code cannot be reached where the compiler does not.
   So it also infers each method with a signature that the program may call in the way the compiler does (`bck_compiled_error`), for the types of the call
   and for those that code is compiled for, if they are different, as for a `Function` that is only passed on. What it finds there
@@ -217,7 +219,28 @@ their arguments, because those that call them do. A public function is taken to 
 calls an internal function, by its name or as a value (`map(Base.f, v)`), then everything that it calls is searched for a promise of
 `:noub`, up to the next public function (`bck_promise`). If there is one, then the call is `unsupported`: `an internal function of Base`. In Base
 the same call is fine if the code names the function. A public function that is given an internal one is not pure, and its code is checked.
-Trusted functions without a model, and broadcasting, take no internal functions.
+Trusted functions without a model, and broadcasting, take no internal functions. The intrinsic functions that divide without a check of the divisor
+(`sdiv_int`, ...) count as such a promise in Base, as only the public functions that use them do the check. A few functions that work on the
+names of keywords, and `supertype`, have the promise and are fine for all arguments (`BCK_HARMLESS`).
+
+### Promises of others
+
+Nothing shows that an `@assume_effects` outside of Base is true, and with a false one inference may evaluate a call while it compiles, or remove
+it. So a method that has one is `unsupported`, whether it is for the whole method or for one call in it, wherever the program gets to it, even if the method is
+trusted. The same goes for the other ways to promise something about a computation:
+
+* `sdiv_int`, `udiv_int`, `srem_int` and `urem_int` check nothing. They are only accepted with a constant divisor other than 0 and -1. (`div`, `rem` and
+  the like are fine.)
+* `@simd ivdep` promises that a loop has no dependencies, and is refused, like each `loopinfo` that is not known. `@simd` alone promises nothing about memory.
+* An atomic access with an explicit order that is weaker than `:acquire` for a load or `:release` for a store. Another task could see an object that is not
+  finished. The order must be constant.
+
+### Calls without keywords
+
+A function with keywords is split by lowering. The body, which has the signature, is a method of its own, and `f(x)` calls another method, which
+only calls the body with the default values. That one is inferred and checked like a closure. It is recognized by its code: what it returns is a call of a
+function with one method, which has a signature, comes from the same line, takes the keywords first and then the arguments of this method, in their order
+(`bck_is_keywordless`). It does not work for a local function with keywords: that one is in a `Box`, so its calls are not resolved.
 
 ### Functions that the checker knows
 
@@ -240,7 +263,7 @@ An entry of the table applies to argument types that it lists, and only if the f
 for them. `sort!(::Vector{Float64})` can be an entry, and `sort!` for elements with a user-defined `isless` cannot. An
 entry for a function that takes functions names a **model**: a checked method that does the same with plain loops, and
 is put into the certificate in its place, so that the calls are checked. The model must call the function whenever the real
-one does, and more often if in doubt: `any` and `all` go on after `missing`, while `count` throws. `map`, `foreach`, `sum(f, v)`, `filter`,
+one does, and more often if in doubt: `any` and `all` go on after `missing`, while `count` throws. `map`, `ntuple`, `foreach`, `sum(f, v)`, `filter`,
 comprehensions and `with_lock` need one.
 
 Somebody can define a method of a function that Base calls internally, like `fill!` or `similar` for a type of element, or
@@ -293,6 +316,11 @@ The checker reads the inferred code **before inlining**: the `IRCode` after the 
 still have the names that signatures are attached to, variables are in SSA form, and unreachable code that inference
 has not removed is still present. So the verdict does not depend on the optimizer.
 
+Usually, some calls are gone by then: a call with constant arguments may have been evaluated, and one that has no effect, as far as inference
+knows, is dropped if its result is not used. But there may be an error in such a call. So the checker infers the program itself, with
+an interpreter that evaluates nothing (`BorrowInterpreter`; the exceptions are the functions in `BCK_HARMLESS`), and it looks at the code before calls are
+dropped (`bck_infer`).
+
 | Julia | operation |
 |:--|:--|
 | `%new` of a mutable type; `memorynew` | `alloc` |
@@ -333,7 +361,7 @@ checker does not cover them.
 
 **Cannot be checked**, because there is no operation: dynamic dispatch, `invokelatest`, `eval`, generated functions,
 `@cfunction`, `llvmcall`, `cglobal`, any `ccall` that is not in the table, `@inbounds` or `boundscheck` off at a call
-or access, `@assume_effects` outside of Base, pointer arithmetic, pointers that come from integers, memory or foreign
+or access, `@assume_effects` outside of Base, an unchecked division, `@simd ivdep`, weak atomic orders, pointer arithmetic, pointers that come from integers, memory or foreign
 code when they are dereferenced or given to a function, `unsafe_wrap`, `unsafe_pointer_to_objref`, `WeakRef`,
 `finalizer` with a C function, `setglobal!`, globals that are not constant, `current_task`, task-local storage, and
 `Task` used through `@sync`, `@async` or `@threads`. Nor may the caught exception be used, except in `isa`, `typeof`

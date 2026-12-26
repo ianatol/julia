@@ -692,7 +692,7 @@ Base.getindex(v::Vector{Pirate}, i::Int) = (push!(VGLOBAL, 1); Pirate(i))
         @borrowck f16() = (t = Threads.@spawn 1; t.result === 1)
         @test !isempty(rules(f16))
         @borrowck f17(x::Int) = Base.@assume_effects :nothrow :noub :foldable x + 1
-        @test accepted(f17, (Int,)) || !isempty(rules(f17, (Int,)))
+        @test rules(f17, (Int,)) == [:unsupported]
         @borrowck f18(v::Vector{Int}) = sum(x -> x > 0 ? x : "a", v)
         @test !isempty(rules(f18, (Vector{Int},)))
         @borrowck f19(x::Int, y::Int) = Core.Intrinsics.unchecked_sdiv_int(x, y)
@@ -1330,6 +1330,7 @@ global VALIDATOR_KEEPS = nothing
         before = CLOSED[]
         @test_throws ErrorException f6(2)
         @test CLOSED[] == before
+        GC.gc() # not in the middle of a test below
         # it is returned
         @borrowck f7(n::Int) = newcell(n)
         before = CLOSED[]
@@ -2980,7 +2981,7 @@ end
     @borrowck f8(c::Bool) = getfield(c ? ModuleGlobals : (big = 1,), :big) isa Int
     for f in (f1, f2, f3, f4, f5, f7)
         r = check_program(f, (); verifier="")
-        @test unique(v.rule for v in r.violations) == [:shared_state] && isempty(r.hints)
+        @test unique(v.rule for v in r.violations) == [:shared_state] && all(h -> f === f2 && h.variable == "w", r.hints)
     end
     @test rules(f6, (Int,)) == [:shared_state] && rules(f8, (Bool,)) == [:unsupported]
     @test sum(ModuleGlobals.big) == 15000.0
@@ -3272,4 +3273,228 @@ end
     isempty(e) || println(stderr, first(e, 2000))
     @test split(out, '\n') == ["BorrowCheckError", "BorrowCheckError", "BorrowCheckError", "1.0", "BorrowCheckError", "BorrowCheckError",
                                "0 [:rejected, :rejected, :rejected, :rejected]", "15001.0 true"]
+end
+
+# Promises of others, which nothing shows to be true. Such calls would be evaluated by inference, or removed.
+module PromiseTests
+using Base: @borrowck, @own
+Base.@assume_effects :foldable evil(n::Int) = (v = [1, 2, 3]; GC.@preserve v unsafe_load(pointer(v), n))
+Base.@assume_effects :removable quiet(v::Vector{Int}, n::Int) = GC.@preserve v unsafe_load(pointer(v), n)
+Base.@assume_effects :foldable @borrowck signed(n::Int) = n + 1
+Base.@assume_effects :foldable @own trusted=:test vouched(n::Int) = n + 1
+const G = [1.0, 2.0]
+Base.@assume_effects :foldable leak() = G
+struct Num; x::Int; end
+Base.@assume_effects :total Base.widen(x::Int16) = (v = [1]; GC.@preserve v Int32(unsafe_load(pointer(v), 1) + x))
+Base.@assume_effects :foldable Base.isless(a::Num, b::Num) = (v = [1]; GC.@preserve v a.x * unsafe_load(pointer(v)) < b.x)
+@borrowck f1() = evil(6)
+@borrowck f2() = evil(100000000000000) # evaluating this would crash
+@borrowck f3(v::Vector{Int}, n::Int) = (quiet(v, n); 1)
+@borrowck f4() = signed(1)
+@borrowck f5() = vouched(1)
+@borrowck f6() = (v = leak(); w = leak(); v[1] = 5.0; w[1])
+@borrowck f7(n::Int) = (v = zeros(Int, n); Base.@assume_effects :foldable :nothrow fill!(v, 7); sum(v))
+@borrowck f8() = (Base.@assume_effects :foldable (() -> evil(100000000000000))(); 1)
+@borrowck f9(x::Int16) = widemul(x, x) # Base calls the method, with types of Base only
+@borrowck f10(n::Int) = maximum([Num(n), Num(1)]).x
+@borrowck f11(n::Int) = sum(x -> (Base.@assume_effects :nothrow x + 1), fill(1, n))
+@borrowck f12() = (Base.__safe_getindex((1, 2, 3), 100000000000000); 1)
+# with a hint, if the call with the promise was not seen
+@borrowck h1(n::Int) = (a = fill(1, n); s = a[1]; evil(1); quiet([1], 1); b = fill(2, n); s + b[1])
+@borrowck h2(n::Int) = (a = fill(1, n); s = a[1]; b = fill(2, n); s + b[1])
+# what Base evaluates for constants is still understood
+@borrowck kw(v::Vector{Int}; k::Int=1, l::Int=2) = v[1] + k + l
+@borrowck g1(n::Int) = kw([n]; l=3) + Base.Math.div(n, 2) + Int(Base.Checked.checked_add(1, 2))
+@borrowck g2(n::Int) = (x = [n]; f = y -> x[1] + y; f(1))
+end
+
+@testset "promises about effects" begin
+    P = PromiseTests
+    why = "a promise of `@assume_effects`"
+    @test all(f -> refused(why, f), (P.f1, P.f2, P.f4, P.f5, P.f6, P.f8))
+    @test refused(why, P.f3, (Vector{Int}, Int)) && refused(why, P.f7, (Int,)) && refused(why, P.f9, (Int16,))
+    @test refused("method of others in Base", P.f10, (Int,)) && refused(why, P.f11, (Int,)) && refused("an internal function of Base", P.f12)
+    @test rules(P.h1, (Int,)) == [:unsupported]
+    @test compiled_hints(P.h1, (Int,)) == (0, 0) && compiled_hints(P.h2, (Int,))[1] == 2
+    @test P.h1(5000) == 3 && P.f7(3) in (0, 21)
+    @test accepted(P.g1, (Int,)) && accepted(P.g2, (Int,)) && P.g1(4) == 4 + 1 + 3 + 2 + 3 && P.g2(4) == 5
+end
+
+@testset "a violation in code that has no effect" begin
+    # inference finds the effects itself, and the compiler removes the call
+    @noinline @own v=:move gone(v::Vector{Int}) = (v; nothing)
+    @borrowck f1() = (v = [1]; gone(v); x = length(v); 0)
+    @borrowck f2(b::Bool) = (v = [1]; drop!(v); isempty(v); 0)
+    @test :use_after_move in rules(f1) && getrule(f1) === :use_after_move
+    @test :use_after_move in rules(f2, (Bool,)) && getrule(f2, true) === :use_after_move
+end
+
+@testset "division without a check" begin
+    unchecked(f, tt) = any(v -> v.rule === :unsupported && occursin("does not check the divisor", v.msg), check_program(f, tt; verifier="").violations)
+    for (i, op) in enumerate((:sdiv_int, :udiv_int, :srem_int, :urem_int))
+        name(k) = Symbol(:unchecked_division, k, i)
+        op = GlobalRef(Core.Intrinsics, op)
+        @test unchecked(@eval(@borrowck $(name(1))(a::Int, b::Int) = $op(a, b)), (Int, Int))
+        @test unchecked(@eval(@borrowck $(name(2))(a::Int) = $op(a, 0)), (Int,))
+        @test unchecked(@eval(@borrowck $(name(3))(a::Int) = $op(a, -1)), (Int,))
+        @test accepted(@eval(@borrowck $(name(4))(a::Int) = $op(a, 3)), (Int,))
+    end
+    @borrowck f1(v::Vector{Int}, a::Int, b::Int) = (q = Core.Intrinsics.sdiv_int(a, b); b == 0 && return -1; v[q])
+    @test unchecked(f1, (Vector{Int}, Int, Int))
+    @borrowck f2(a::Int, b::Int) = Base._sdiv_nocheck(a, b)
+    @test refused("an internal function of Base", f2, (Int, Int))
+    @borrowck g1(a::Int, b::Int) = div(a, b) + rem(a, b) + cld(a, b) + fld(a, b) + mod(a, b) + mod1(a, b) + div(a, b, RoundNearest) + sum(divrem(a, b))
+    @borrowck g2(a::UInt8, b::UInt8) = div(a, b) + rem(a, b) + cld(a, b)
+    @borrowck g3(a::Float64, b::Float64) = rem(a, b) + mod(a, b) + div(a, b)
+    @test accepted(g1, (Int, Int)) && accepted(g2, (UInt8, UInt8)) && accepted(g3, (Float64, Float64))
+    @test_throws DivideError g1(1, 0)
+end
+
+mutable struct AtomicName; @atomic s::String; @atomic n::Int; end
+@testset "orders of atomic accesses" begin
+    why = "the order of an atomic access"
+    for (i, order) in enumerate((:not_atomic, :unordered, :monotonic, :acquire, :release, :acquire_release, :sequentially_consistent))
+        q = QuoteNode(order)
+        load = @eval @borrowck $(Symbol(:load_atomic, i))(a::AtomicName) = length(getfield(a, :s, $q))
+        store = @eval @borrowck $(Symbol(:store_atomic, i))(a::AtomicName, n::Int) = (setfield!(a, :s, repeat("x", n), $q); nothing)
+        @test order in (:acquire, :sequentially_consistent) ? accepted(load, (AtomicName,)) : refused(why, load, (AtomicName,))
+        @test (order in (:release, :sequentially_consistent)) != any(v -> startswith(v.msg, why), check_program(store, (AtomicName, Int); verifier="").violations)
+    end
+    @borrowck f1(a::AtomicName, o::Symbol) = length(getfield(a, :s, o))
+    @test refused(why, f1, (AtomicName, Symbol))
+    @borrowck function f2(n::Int)
+        a = AtomicName("a", 0)
+        t = Threads.@spawn setfield!(a, :s, repeat("x", n), :monotonic)
+        k = length(getfield(a, :s, :acquire))
+        wait(t)
+        return k
+    end
+    @test refused(why, f2, (Int,))
+end
+
+macro loopinfo(x) esc(Expr(:loopinfo, x)) end
+@testset "promises about loops" begin
+    why = "a promise about a loop"
+    @own v=:mut f1(v::Vector{Int}) = (@simd ivdep for i in 2:length(v); v[i] = v[i-1] + 1; end; v[end])
+    @test refused(why, f1, (Vector{Int},))
+    @borrowck f2(n::Int) = (s = 0; i = 0; while i < n; s += i; i += 1; @loopinfo(:whatever); end; s)
+    @test refused(why, f2, (Int,))
+    @own v=:mut g1(v::Vector{Int}) = (@simd for i in 1:length(v); v[i] += 1; end; v[end])
+    @test accepted(g1, (Vector{Int},)) && g1([1, 2]) == 3
+end
+
+@testset "`get!` with a function as the first argument" begin
+    @borrowck f1(id::IdDict{Any,Any}, n::Int) = (d = Dict{Int,Int}(1 => n); get!(id, d, 1); nothing)
+    @test check_program(f1, (IdDict{Any,Any}, Int); verifier="").status === :rejected
+    @borrowck g1(n::Int) = (d = Dict{Int,Vector{Int}}(); push!(get!(Vector{Int}, d, 2), n); get!(() -> [n], d, 3)[1] + length(d))
+    @test accepted(g1, (Int,)) && g1(5) == 7
+end
+
+module KeywordTests
+using Base: @borrowck, @own, drop!
+@borrowck f1(v::Vector{Float64}; k::Int=1) = sum(v) + k
+@borrowck f2(v::Vector{Float64}, m::Int=2, r::Int...; k::Int=length(v), l=k + 1, kw...) = sum(v) + k + m + l + length(r)
+@own v=:mut f3(v::Vector{T}; x::T=one(T)) where {T} = (push!(v, x); length(v))
+@borrowck g1(n::Int) = f1(fill(1.0, n))
+@borrowck g2(n::Int) = f1(fill(1.0, n); k=1)
+@borrowck g3(n::Int) = f2(fill(1.0, n)) + f2(fill(1.0, n), 3) + f2(fill(1.0, n), 3, 4, 5)
+@borrowck g4(n::Int) = f3(fill(1.0, n))
+# the signature still counts
+@own v=:borrow f4(v::Vector{Int}; x::Int=1) = (push!(v, x); length(v))
+@borrowck h1(n::Int) = f4([n])
+f5(v::Vector{Int}; k::Int=1) = v[1] + k
+@borrowck h2(n::Int) = f5([n])
+@borrowck f6(v::Vector{Int}; k::Int=(drop!(v); 1)) = v[1] + k # in the default
+@borrowck h3(n::Int) = f6([n])
+# almost the same as what lowering makes, but nobody signed it
+const f7body = getglobal(@__MODULE__, only(n for n in names(@__MODULE__; all=true) if startswith(string(n), "#f1#")))
+f7(v::Vector{Float64}) = f7body(1, f1, v)
+@borrowck h4(n::Int) = f7(fill(1.0, n))
+end
+
+@testset "`ntuple`" begin
+    @borrowck f1(n::Int) = (v = [n]; t = ntuple(i -> v, 3); push!(t[1], 1); length(v))
+    @borrowck f2(n::Int) = (v = [n]; t = ntuple(i -> v, 3); drop!(v); length(t[1]))
+    @borrowck f3(n::Int) = (t = ntuple(i -> fill(i, n), 3); s = length(t[1]); w = fill(9, n); s + w[1] + t[2][1])
+    @test accepted(f1, (Int,)) && f1(3) == 2
+    @test rules(f2, (Int,)) == [:use_after_move]
+    @test accepted(f3, (Int,)) && f3(5000) == 5011
+end
+
+@testset "calls without the keywords" begin
+    K = KeywordTests
+    for (f, x) in (K.g1 => 5001.0, K.g2 => 5001.0, K.g3 => 45013.0, K.g4 => 5001)
+        @test accepted(f, (Int,)) && f(5000) == x
+        @test compiled_hints(f, (Int,))[1] >= 1
+    end
+    @test :read_only in rules(K.h1, (Int,))
+    @test refused("`f5` has no signature", K.h2, (Int,)) && refused("`f7` has no signature", K.h4, (Int,))
+    @test !isempty(rules(K.h3, (Int,)))
+end
+
+# An interpreter with an overlay table can use other methods than those that the checker sees
+module OverlayTests
+const BC = Base.Compiler
+Base.Experimental.@MethodTable TABLE
+struct Interp <: BC.AbstractInterpreter
+    native::BC.NativeInterpreter
+    cache::BC.InferenceCache
+    codes::IdDict{Core.MethodInstance,Core.CodeInstance}
+end
+Interp() = Interp(BC.NativeInterpreter(), BC.InferenceCache(), IdDict{Core.MethodInstance,Core.CodeInstance}())
+BC.InferenceParams(i::Interp) = BC.InferenceParams(i.native)
+BC.OptimizationParams(i::Interp) = BC.OptimizationParams(i.native)
+BC.get_inference_world(i::Interp) = BC.get_inference_world(i.native)
+BC.get_inference_cache(i::Interp) = i.cache
+BC.cache_owner(i::Interp) = i.codes
+BC.method_table(i::Interp) = BC.OverlayMethodTable(BC.get_inference_world(i), TABLE)
+end
+@testset "no hints and no verdict with an overlay table" begin
+    @noinline @borrowck part(v::Vector{Int}) = v[1]
+    @borrowck f(n::Int) = (a = fill(1, n); s = part(a); b = fill(2, n); s + b[1])
+    @borrowck bad(v::Vector{Int}) = push!(v, 1)
+    hinted(ir) = count(BC.bck_is_release, ir.stmts.stmt)
+    @test hinted(only(Base.code_ircode(f, (Int,)))[1]) >= 1
+    @test hinted(only(Base.code_ircode(f, (Int,); interp=OverlayTests.Interp()))[1]) == 0
+    @test only(Base.code_ircode(bad, (Vector{Int},)))[2] === Union{} || getrule(bad, [1]) === :read_only
+    ir = only(Base.code_ircode(bad, (Vector{Int},); interp=OverlayTests.Interp()))[1]
+    @test !any(s -> occursin("BorrowCheckError", string(s)), ir.stmts.stmt)
+end
+
+@testset "methods of others for what hints use" begin
+    code = """
+        using Base: @borrowck, @own, check_program
+        const BC = Base.Compiler
+        hints(f) = count(BC.bck_is_release, only(Base.code_ircode(f, (Int,)))[1].stmts.stmt)
+        # A handler that calls `rethrow` never returns, but this method of it does
+        struct Keep; end
+        @eval Base borrowck_catch1(v::Vector{Int}) = (try; v[length(v)+1]; catch; rethrow(ErrorException("")); end; 0)
+        @eval Base borrowck_catch2(v::Vector{Int}) = (try; v[length(v)+1]; catch; rethrow(Main.Keep()); end; 0)
+        const catch1, catch2 = Base.borrowck_catch1, Base.borrowck_catch2
+        prog() = BC.BckProgram(BC.BorrowInterpreter(Base.get_world_counter()))
+        why(f) = BC.bck_method_handlers(prog(), only(methods(f)), Base.method_instance(f, (Vector{Int},)), false)
+        println(why(catch1), " ", why(catch2))
+        @eval Base rethrow(::Main.Keep) = nothing
+        println(why(catch1), " ", why(catch2), " ", catch2([1]))
+        # The function that a hint calls
+        struct Item; x::Int; end
+        const SEEN = Any[]
+        @borrowck g(n::Int) = (a = fill(Item(1), n); s = a[1].x; b = fill(Item(2), n); s + b[1].x)
+        println(hints(g) > 0)
+        @eval Base _release_hint(id::Int, v::Vector{Main.Item}) = (push!(Main.SEEN, v); nothing)
+        @borrowck g2(n::Int) = (a = fill(Item(1), n); s = a[1].x; b = fill(Item(2), n); s + b[1].x)
+        println(hints(g2), " ", g2(5000), " ", length(SEEN))
+        """
+    out = readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`)
+    @test split(out, '\n') == ["nothing nothing", "the handler may return the handler may return 0", "true", "0 3 0"]
+end
+
+@testset "`invoke` of another method than the one in the table" begin
+    prog = BC.BckProgram(BC.BorrowInterpreter(Base.get_world_counter()))
+    V = Vector{Float64}
+    t = Tuple{typeof(copy),V}
+    special, general = which(copy, (V,)), which(copy, (AbstractArray,))
+    @test special !== general
+    @test BC.bck_known_callee(prog, Base.specialize_method(special, t, Core.svec(Float64)), V) !== nothing
+    @test BC.bck_known_callee(prog, Base.specialize_method(general, t, Core.svec()), V) === nothing
 end

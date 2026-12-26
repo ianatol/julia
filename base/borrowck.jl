@@ -467,6 +467,14 @@ function _model_foreach(f, xs)
     end
     return nothing
 end
+# The tuple has all results
+function _model_ntuple(f, n)
+    x = f(1)
+    for i in 2:n
+        x = f(i)
+    end
+    return (x,)
+end
 _model_number(x) = (donotdelete(x); nothing)
 function _model_sum(f, xs)
     s = 0
@@ -679,7 +687,7 @@ function _borrowck_table!()
     t(getindex, Tuple{D,_BKey}, (b, b), 1, "looks up a key, throws if there is none")
     t(get, Tuple{Dict{<:_BKey,V},_BKey,Any} where V, (b, b, 1), 1, "looks up a key")
     t(get!, Tuple{Dict{K,V},K,V} where {K<:_BKey,V}, (m, b, 1), 1, "looks up a key, or stores a value")
-    t(get!, Tuple{Any,Dict{K},K} where {K<:_BKey}, (), 1, "", model = _model_get!)
+    t(get!, Tuple{Callable,Dict{K},K} where {K<:_BKey}, (), 1, "", model = _model_get!) # with another first argument, that is the dictionary
     t(setindex!, Tuple{Dict{K,V},V,K} where {K<:_BKey,V}, (m, 1, b), 1, "stores a value")
     t(setindex!, Tuple{Dict{K,<:_BNum},_BNum,K} where {K<:_BKey}, (m, b, b), 1, "converts a number and stores it")
     t(delete!, Tuple{Dict{K},K} where {K<:_BKey}, (m, b), 1, "removes a key")
@@ -796,6 +804,7 @@ function _borrowck_table!()
     t(with_lock, Tuple{Any,Locked}, (), :fresh, "", model = _model_with_lock)
     t(iterate, Tuple{Channel,Vararg{Nothing}}, (), :fresh, "", model = _model_next)
     t(map, Tuple{Any,X}, (), :fresh, "", model = _model_map)
+    t(ntuple, Tuple{Any,Int}, (), :fresh, "", model = _model_ntuple)
     t(foreach, Tuple{Any,X}, (), :fresh, "", model = _model_foreach)
     t(collect, Tuple{G}, (), :fresh, "", model = _model_collect)
     t(collect, Tuple{X}, (), :fresh, "", model = _model_collect)

@@ -567,6 +567,48 @@ function bck_is_generated(m::Method)
     return false
 end
 
+# Lowering splits a function with keywords. The body, which has the signature, is a function `b` with the keywords as its first arguments. Calls
+# without keywords go to a method that only does `return b(defaults..., self, args...)`. Is `m` that method for a `b` with a signature?
+# Then it is checked like other code that lowering makes, as it was not written by anybody.
+# (A local function with keywords is in a `Box`, so calls of it are not resolved anyway.)
+function bck_is_keywordless(prog::BckProgram, m::Method)
+    isdefined(m, :source) && !isdefined(m, :generator) || return false
+    src = isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    ret = nothing
+    for stmt in src.code
+        isa(stmt, ReturnNode) || continue
+        ret === nothing && isdefined(stmt, :val) || return false # a single one
+        ret = stmt.val
+    end
+    follow(@nospecialize x) = isa(x, SSAValue) ? src.code[x.id] : x
+    call = follow(ret)
+    isexpr(call, :call) || return false
+    # in the world of the program, not in that of the checker
+    value(@nospecialize x) = (t = bck_lowered_type(x, src.code, get_inference_world(prog.interp)); isa(t, Const) ? t.val : nothing)
+    args = call.args
+    if value(args[1]) === Core._apply_iterate
+        # `_apply_iterate(iterate, b, tuple(defaults..., self, args...), varargs)`
+        m.isva && length(args) == 5 && value(args[2]) === Base.iterate || return false
+        front = follow(args[4])
+        isexpr(front, :call) && value(front.args[1]) === Core.tuple || return false
+        args = Any[args[3], front.args[2:end]..., args[5]]
+    elseif m.isva
+        return false
+    end
+    b = value(args[1])
+    b === nothing && return false
+    r = findall(Tuple{Core.Typeof(b),Vararg{Any}}, method_table(prog.interp); limit=1)
+    (r === nothing || length(r.matches) != 1) && return false
+    o = r.matches[1].method
+    nkw = Int(o.nkw)
+    nkw > 0 && o.module === m.module && o.file === m.file && o.line == m.line && o.isva == m.isva || return false
+    length(args) == o.nargs == 1 + nkw + m.nargs || return false
+    for i = 1:Int(m.nargs)
+        follow(args[1 + nkw + i]) === SlotNumber(i) || follow(args[1 + nkw + i]) === Argument(i) || return false
+    end
+    return bck_method_meta(prog, o) !== nothing
+end
+
 # A method that lowering made for default arguments does not get the signature
 function bck_is_default(prog::BckProgram, m::Method)
     t = unwrap_unionall(m.sig)::DataType
@@ -574,7 +616,8 @@ function bck_is_default(prog::BckProgram, m::Method)
     r === nothing && return false
     for match in r
         o = match.method
-        o !== m && o.file === m.file && o.line == m.line && o.nargs > m.nargs && bck_method_meta(prog, o) !== nothing && return true
+        o !== m && o.file === m.file && o.line == m.line && o.nargs > m.nargs &&
+            (bck_method_meta(prog, o) !== nothing || bck_is_keywordless(prog, o)) && return true
     end
     return false
 end
@@ -640,7 +683,8 @@ function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller,
     reason = ""
     if meta !== nothing
         reason = bck_trusted_reason(meta)
-        reason == "" || (status = :trusted)
+        # With a promise, inference may remove a call of a trusted function, and what it does with it. Then `bck_extract!` refuses it.
+        reason == "" || !bck_is_base(m) && bck_has_override(m) || (status = :trusted)
     end
     annotated = meta !== nothing && role === :call
     # The real functions behind these models allocate the result or check the length only once. (`foreach` does not.)
@@ -657,7 +701,8 @@ function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller,
             fn.mode[i] = role === :spawn ? M_MOVE : M_FIN
         end
     end
-    if meta === nothing && status === :checked && !model && role === :call && !bck_is_generated(m) && !bck_is_ctor(m) && !bck_is_default(prog, m)
+    if meta === nothing && status === :checked && !model && role === :call && !bck_is_generated(m) && !bck_is_ctor(m) && !bck_is_default(prog, m) &&
+       !bck_is_keywordless(prog, m)
         bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` has no signature; define it with `@borrowck` or `@own`"))
     end
     if status === :trusted
@@ -1542,6 +1587,8 @@ end
 # Is this `boundscheck` argument on? `Expr(:boundscheck)` is, unless a caller has `@inbounds`, which is a violation there.
 function bck_checked(st::BckExtract, @nospecialize x)
     x === true && return true
+    c = bck_type(st, x)
+    isa(c, Const) && return c.val === true
     while isa(x, SSAValue)
         s = st.ir[x][:stmt]
         isexpr(s, :boundscheck) && return isempty(s.args) || s.args[1] !== false
@@ -1567,6 +1614,19 @@ function bck_is_endless(prog::BckProgram, fn::BckFn)
     return n > 40
 end
 
+# The code that is checked: after inference, as the source has it, with every call that can be reached. The passes would remove a call whose
+# effects say that nobody sees it, and `BorrowInterpreter` evaluates none. So what is wrong with such a call is found, too.
+function bck_infer(interp::AbstractInterpreter, mi::MethodInstance)
+    frame = typeinf_frame(interp, mi, false)
+    frame === nothing && return nothing, Any
+    opt = OptimizationState(frame, interp)
+    ir = run_passes_ipo_safe(opt.src, opt, "CC: SLOT2REG")
+    for i = 1:length(ir.stmts)
+        isa(ir.stmts[i][:stmt], Expr) && (ir.stmts[i][:flag] &= ~IR_FLAGS_REMOVABLE)
+    end
+    return compact!(ir), widenconst(ignorelimited(frame.result.result))
+end
+
 function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=nothing, @nospecialize(givenrt=Any))
     fn.done = true
     mi = fn.mi::MethodInstance
@@ -1579,13 +1639,17 @@ function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=
         bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` is a generated function"))
         return bck_giveup!(fn)
     end
+    if !bck_is_base(m) && bck_has_override(m)
+        bck_violation!(fn, :unsupported, 0, bck_str(BCK_WHY_PROMISE, ": `", m.name, "` has one, and nothing shows that it is true"))
+        return bck_giveup!(fn)
+    end
     if isdefined(m, :ccallable) || !isdefined(m, :source)
         bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` has no Julia code"))
         return bck_giveup!(fn)
     end
     ir, rt = given, givenrt
     if ir === nothing
-        ir, rt = typeinf_ircode(prog.interp, mi, "CC: COMPACT_1")
+        ir, rt = bck_infer(prog.interp, mi)
         if ir === nothing
             bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` cannot be inferred"))
             return bck_giveup!(fn)
@@ -1905,10 +1969,15 @@ function bck_expr!(st::BckExtract, idx::Int, stmt::Expr, dst::Int)
             isa(tok, SSAValue) && i == tok.id && bck_emit!(st, OP_UNPRES, 0, Int[k])
         end
     elseif head === :isdefined || head === :throw_undef_if_not || head === :static_parameter ||
-           head === :boundscheck || head === :leave || head === :pop_exception || head === :loopinfo ||
+           head === :boundscheck || head === :leave || head === :pop_exception ||
+           head === :loopinfo && Base.all(a -> a === nothing || a === Symbol("julia.simdloop"), args) ||
            head === :meta || head === :inbounds || head === :code_coverage_effect || head === :aliasscope ||
            head === :popaliasscope || head === :latestworld
         bck_fresh!(st, dst)
+    elseif head === :the_exception && bck_is_only_asked(st, idx)
+        # as if it was not there
+    elseif head === :loopinfo
+        bck_bad!(st, :unsupported, bck_str("a promise about a loop: `", Base.join(args, " "), "` may be wrong. `@simd` without `ivdep` is supported"))
     elseif head === :foreigncall
         name = args[1]
         isa(name, QuoteNode) && (name = name.value)
@@ -2055,6 +2124,20 @@ function bck_base(st::BckExtract, @nospecialize x)
     return x
 end
 
+# Is the caught exception only used in `isa`, with a result that is known from its type?
+function bck_is_only_asked(st::BckExtract, idx::Int)
+    for i = 1:length(st.ir.stmts)
+        used = false
+        for u in userefs(st.ir.stmts[i][:stmt])
+            u[] === SSAValue(idx) && (used = true)
+        end
+        used || continue
+        s = st.ir.stmts[i][:stmt]
+        isexpr(s, :call) && singleton_type(bck_type(st, s.args[1])) === isa && isa(st.ir.stmts[i][:type], Const) || return false
+    end
+    return true
+end
+
 ### field and memory access
 
 function bck_object_type(st::BckExtract, @nospecialize x)
@@ -2074,6 +2157,7 @@ function bck_getfield!(st::BckExtract, args::Vector{Any}, dst::Int)
         end
     end
     xt = widenconst(bck_type(st, x))
+    bck_order_fine(st, xt, args, 4, :acquire) || return bck_bad!(st, :unsupported, bck_order_msg("read", "acquire"), args)
     p = bck_parts(st, x)
     if p !== nothing && isa(fc, Const)
         f = try_compute_fieldidx(p.type, fc.val)
@@ -2130,6 +2214,26 @@ function bck_getfield!(st::BckExtract, args::Vector{Any}, dst::Int)
     end
     return
 end
+
+# What a synchronized object refers to is only complete for another task if the store releases it and the load acquires it. So the operands from
+# `from` on, except for the one about bounds, have to be such an order if there is an atomic field. Without one, the access throws.
+function bck_order_fine(st::BckExtract, @nospecialize(xt), args::Vector{Any}, from::Int, order::Symbol)
+    for i = from:length(args)
+        t = bck_type(st, args[i])
+        widenconst(t) === Bool || isa(t, Const) && (t.val === order || t.val === :sequentially_consistent) && continue
+        for u in uniontypes(xt)
+            u = unwrap_unionall(u)
+            isa(u, DataType) && !isabstracttype(u) || return false
+            ismutabletype(u) || continue
+            for f = 1:fieldcount(u)
+                isfieldatomic(u, f) && return false
+            end
+        end
+    end
+    return true
+end
+bck_order_msg(how::String, order::String) = bck_str("the order of an atomic access: a field is ", how, " with a weaker order than `:", order,
+    "`, so a task may see an object that another one has not finished")
 
 # The current statement reads a global
 function bck_global!(st::BckExtract, dst::Int)
@@ -2201,6 +2305,7 @@ function bck_setfield!(st::BckExtract, args::Vector{Any}, dst::Int)
     x, w = args[2], args[4]
     why = bck_not_settable(st, args)
     why === nothing || return bck_bad!(st, :unsupported, why, args)
+    bck_order_fine(st, widenconst(bck_type(st, x)), args, 5, :release) || return bck_bad!(st, :unsupported, bck_order_msg("changed", "release"), args)
     t = bck_object_type(st, x)::DataType
     f = try_compute_fieldidx(t, (bck_type(st, args[3])::Const).val)::Int
     bck_write_effect!(st, x, w, isfieldatomic(t, f), args)
@@ -2221,15 +2326,21 @@ for name in (:abs_float, :add_float, :add_float_fast, :add_int, :add_ptr, :and_i
              :div_float, :div_float_fast, :eq_float, :eq_float_fast, :eq_int, :flipsign_int, :floor_llvm, :fma_float, :fpext, :fpiseq, :fptosi,
              :fptoui, :fptrunc, :have_fma, :le_float, :le_float_fast, :lshr_int, :lt_float, :lt_float_fast, :max_float, :max_float_fast,
              :min_float, :min_float_fast, :mul_float, :mul_float_fast, :mul_int, :muladd_float, :ne_float, :ne_float_fast, :ne_int, :neg_float,
-             :neg_float_fast, :neg_int, :not_int, :or_int, :rint_llvm, :sdiv_int, :sext_int, :shl_int, :sitofp, :sle_int, :slt_int, :sqrt_llvm,
-             :sqrt_llvm_fast, :srem_int, :sub_float, :sub_float_fast, :sub_int, :sub_ptr, :trunc_int, :trunc_llvm, :udiv_int, :uitofp,
-             :ule_int, :ult_int, :urem_int, :xor_int, :zext_int)
+             :neg_float_fast, :neg_int, :not_int, :or_int, :rint_llvm, :sext_int, :shl_int, :sitofp, :sle_int, :slt_int, :sqrt_llvm,
+             :sqrt_llvm_fast, :sub_float, :sub_float_fast, :sub_int, :sub_ptr, :trunc_int, :trunc_llvm, :uitofp,
+             :ule_int, :ult_int, :xor_int, :zext_int)
     push!(BCK_ARITHMETIC, getglobal(Intrinsics, name))
 end
+# These check nothing: LLVM takes it for granted that the divisor is not 0, and not -1 if the number is the smallest one
+const BCK_DIVISION = Any[Intrinsics.sdiv_int, Intrinsics.udiv_int, Intrinsics.srem_int, Intrinsics.urem_int]
+bck_divides_fine(@nospecialize divisor) = isa(divisor, Const) && isa(divisor.val, Base.BitInteger) && !(divisor.val in (0, -1))
 
 function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{Any}, @nospecialize(info::CallInfo), dst::Int)
     if isa(f, IntrinsicFunction)
-        if !contains_is(BCK_ARITHMETIC, f)
+        if contains_is(BCK_DIVISION, f)
+            length(args) == 3 && bck_divides_fine(bck_type(st, args[3])) || return bck_bad!(st, :unsupported,
+                bck_str("`", f, "` does not check the divisor, which is only fine for a constant other than 0 and -1"), args)
+        elseif !contains_is(BCK_ARITHMETIC, f)
             return bck_bad!(st, :unsupported, bck_str("`", f, "` is not supported"), args)
         elseif f === Intrinsics.bitcast && length(args) == 3
             v = bck_lookup(st, args[3])
@@ -2257,7 +2368,8 @@ function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{A
         return bck_copy!(st, dst, bck_uses!(st, args, 3))
     elseif f === (===) || f === isa || f === typeof || f === isdefined || f === nfields || f === Core.sizeof ||
            f === donotdelete || f === throw || f === memoryrefoffset || f === fieldtype || f === apply_type || f === (<:) ||
-           f === Core.throw_methoderror || f === memoryref_isassigned || f === Core._typevar || f === Core.isdefinedglobal
+           f === Core.throw_methoderror || f === memoryref_isassigned || f === Core._typevar || f === Core.isdefinedglobal ||
+           f === Core.get_binding_type
         if f === memoryref_isassigned && !bck_checked(st, args[end])
             bck_violation!(st.fn, :bounds, idx, "an element is accessed without a bounds check")
         end
@@ -2484,6 +2596,10 @@ function bck_call!(st::BckExtract, idx::Int, args::Vector{Any}, @nospecialize(in
             bck_any_bits_fine(t) || length(args) == 3 && bck_is_named(st, args[1]) && bck_is_named(st, args[2]) ||
                 return bck_bad!(st, :unsupported, bck_bits_msg(t), args)
         end
+        if f === Base.getproperty && length(args) == 3 && argtypes[2] === Module && isa(st.ir.stmts[idx][:type], Const) &&
+                isa(bck_type(st, args[3]), Const)
+            return bck_global!(st, dst) # `Module.name`
+        end
         s = get(BCK_SPECIAL, f, nothing)
         s === nothing || (bck_special!(st, idx, s, f, args, argtypes, info, dst) && return)
     end
@@ -2573,7 +2689,8 @@ function bck_is_pure(st::BckExtract, idx::Int, match::MethodMatch, edge::Union{N
         bck_kind(q) === BCK_SHARED && bck_may_change(q) && return false # it may read a field of it, such as the lock
         bck_base_types(p) || return false
     end
-    return true
+    # The effects can come from a promise of a method that somebody else defined for types of Base
+    return edge.min_world <= BCK_OWN_WORLD[] || bck_not_closed(st.prog, match.spec_types, false) === nothing
 end
 
 # Are there objects in a shared value of type `t` that have fields to be changed or synchronized?
@@ -2686,8 +2803,9 @@ function _bck_promise(prog::BckProgram, @nospecialize(start), first_::MethodInst
     end
     return nothing
 end
-# Does this method have an `@assume_effects` that turns off a check, for all of it or for a statement?
+# Does this method have an `@assume_effects` that turns off a check, for all of it or for a statement, or an unchecked division?
 function bck_has_promise(m::Method)
+    bck_is_harmless(m) && return false
     promises(o::EffectsOverride) = o.noub || o.noub_if_noinbounds
     promises(decode_effects_override(m.purity)) && return true
     isdefined(m, :source) || return isdefined(m, :generator)
@@ -2695,6 +2813,7 @@ function bck_has_promise(m::Method)
     for i = 1:length(src.code)
         i <= length(src.ssaflags) && promises(decode_statement_effects_override(src.ssaflags[i])) && return true
         stmt = src.code[i]
+        bck_names_division(stmt) && return true
         isexpr(stmt, :(=)) && (stmt = stmt.args[2])
         isexpr(stmt, :foreigncall) || continue
         cc = stmt.args[5]
@@ -2707,6 +2826,32 @@ function bck_has_promise(m::Method)
     end
     return false
 end
+
+# These functions about names and types were read: nothing in them needs more of the arguments than that they have the right types, and they return
+# symbols, types or a `Bool`
+const BCK_HARMLESS = Any[Base.diff_names, Base.merge_names, Base.sym_in, Core._typeof_captured_variable, supertype]
+bck_is_harmless(m::Method) = bck_is_base(m) &&
+    contains_is(BCK_HARMLESS, singleton_type(unwrap_unionall((unwrap_unionall(m.sig)::DataType).parameters[1])))
+
+# Does lowered code name an intrinsic function that divides without a check? The effects do not show that these need another divisor than 0,
+# and than -1 for the smallest number. The public functions of Base that use them check this.
+function bck_names_division(@nospecialize x)
+    isa(x, Expr) && return Base.any(bck_names_division, x.args)
+    isa(x, ReturnNode) && return isdefined(x, :val) && bck_names_division(x.val)
+    isa(x, QuoteNode) && (x = x.value)
+    isa(x, IntrinsicFunction) && return contains_is(BCK_DIVISION, x)
+    return isa(x, GlobalRef) && isdefined(Intrinsics, x.name) && contains_is(BCK_DIVISION, getglobal(Intrinsics, x.name))
+end
+# Does this method have any promise of `@assume_effects`, for all of it or for a statement? `m.purity` does not show the latter. The flags in
+# the source are those of the promises, as inference adds its own to a copy.
+function bck_has_override(m::Method)
+    m.purity == 0x0000 || return true
+    isdefined(m, :source) || return isdefined(m, :generator)
+    src = isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    mask = (one(UInt32) << NUM_EFFECTS_OVERRIDES - one(UInt32)) << NUM_IR_FLAGS
+    return Base.any(flag -> flag & mask != 0, src.ssaflags)
+end
+const BCK_WHY_PROMISE = "a promise of `@assume_effects`"
 
 # Why this call of a method of Base may break a precondition that nobody checks, or `nothing`. A method of Base that names the function, and
 # all internal functions that it passes on, knows what to do with it. It may also pass on closures: it made them, or this was asked when code of
@@ -2730,6 +2875,7 @@ end
 function bck_match_call!(st::BckExtract, idx::Int, call::Pair, match::MethodMatch, edge, dst::Int, direct::Bool=true)
     prog = st.prog
     args = Any[call.first..., call.second...]
+    bck_is_harmless(match.method) && return bck_fresh!(st, dst)
     why = bck_is_base(match.method) && bck_method_meta(prog, match.method) === nothing ? bck_not_for_all(st, args, match, edge) : nothing
     # A public function that is given an internal one is not pure, but its code can be checked
     if why === nothing && bck_is_pure(st, idx, match, edge)
@@ -4538,6 +4684,17 @@ get_inference_cache(interp::BorrowInterpreter) = interp.inf_cache
 cache_owner(::BorrowInterpreter) = :borrowck
 method_table(interp::BorrowInterpreter) = interp.method_table
 may_optimize(::BorrowInterpreter) = false
+# Nothing is evaluated: the program is not run while it is checked, and each call is found. Only a few known functions for names and types
+# are, as else each call with keywords could be one with a wrong keyword. (This is not a method of `concrete_eval_eligible`, which inference
+# does not ask again when the propagation of constants has improved the effects.)
+function _concrete_eval_eligible(interp::BorrowInterpreter, @nospecialize(f), effects::Effects, proof::Union{Nothing,InferenceProof},
+                                 arginfo::ArgInfo, sv::AbsIntState)
+    contains_is(BCK_HARMLESS, f) || return :none
+    r = findall(argtypes_to_type(arginfo.argtypes), method_table(interp); limit=1)
+    (r === nothing || length(r) != 1 || !bck_is_harmless(r[1].method)) && return :none
+    return invoke(_concrete_eval_eligible, Tuple{AbstractInterpreter,Any,Effects,Union{Nothing,InferenceProof},ArgInfo,AbsIntState},
+                  interp, f, effects, proof, arginfo, sv)
+end
 # The ordinary heuristic asks whether the optimizer could inline the method, which is not known here
 const_prop_methodinstance_heuristic(::BorrowInterpreter, ::Union{InferenceResult,Nothing}, ::MethodInstance, ::ArgInfo, ::AbsIntState) = true
 may_compress(::BorrowInterpreter) = false
@@ -4715,21 +4872,33 @@ end
 
 Check a method with a signature, just before its calls are inlined. If it violates the rules, then its code is replaced
 by one that throws. Otherwise hints to the collector are inserted.
+
+What is checked is the code from `bck_infer`, the same as in `check_program`. Hints are for the code that runs, `ir`, in which calls may have been
+evaluated or removed already. So this is analyzed as well.
 """
 function borrowck_pass!(ir::IRCode, sv::OptimizationState)
     mi = sv.linfo
     isa(mi.def, Method) || return nothing
+    # Another interpreter can have other methods (`OverlayMethodTable`) or rules than those that are looked at here
+    isa(sv.inlining.interp, NativeInterpreter) || return nothing
     prog = BckProgram(BorrowInterpreter(get_inference_world(sv.inlining.interp)))
     fn = bck_callee!(prog, mi, :call, nothing, 0)
-    fn.status === :checked || return nothing
-    bck_extract!(prog, fn, bck_copy_ir(ir), compute_ir_rettype(ir))
+    fn.annotated && fn.status === :checked || return nothing
+    bck_extract!(prog, fn)
     v = bck_first_error!(prog, fn)
     if v !== nothing
         sv.src.inlining = SRC_FLAG_NEVER_INLINE # its callers were compiled as if it returned
         return BorrowckState(prog, fn, bck_reject(ir, prog, fn, v[1], v[2]), true)
     end
-    BCK_HINTS[] && bck_place_hints!(prog, fn)
     bck_add_lookups!(prog, sv)
+    all_ = prog
+    prog = BckProgram(all_.interp)
+    fn = bck_callee!(prog, mi, :call, nothing, 0)
+    if BCK_HINTS[]
+        bck_extract!(prog, fn, bck_copy_ir(ir), compute_ir_rettype(ir))
+        bck_first_error!(prog, fn) === nothing && bck_accounts_for(prog, all_) && bck_place_hints!(prog, fn)
+        bck_add_lookups!(prog, sv)
+    end
     if !isempty(fn.hints)
         # Such a method is not inlined, so that all hints are in code that was checked
         sv.src.inlining = SRC_FLAG_NEVER_INLINE
@@ -4737,6 +4906,23 @@ function borrowck_pass!(ir::IRCode, sv::OptimizationState)
         ir = bck_insert_hints!(prog, fn, ir, sv)
     end
     return BorrowckState(prog, fn, bck_remove_guard!(ir), false)
+end
+
+# Is everything that was refused in the code with all calls, `all_`, also refused in the code that runs? If not, then a call was evaluated or removed
+# that the checker does not understand, and then there are no hints. All other calls were checked, so it does not matter whether they run.
+function bck_accounts_for(prog::BckProgram, all_::BckProgram)
+    key(f::BckFn, v::BckViolation) = (f.mi === nothing ? f.sig : (f.mi::MethodInstance).def, f.role, v.rule, v.msg)
+    left = Any[]
+    for f in prog.fns, v in f.violations
+        push!(left, key(f, v))
+    end
+    for f in all_.fns, v in f.violations
+        k = key(f, v)
+        i = findfirst(x -> x == k, left)
+        i === nothing && return false
+        deleteat!(left, i)
+    end
+    return true
 end
 
 # Add the edges that `bck_lookup!` and `bck_not_closed` collected
@@ -4797,7 +4983,9 @@ function bck_first_error!(prog::BckProgram, fn::BckFn)
         f = parts[i]
         i += 1
         bck_check!(prog, f)
-        if first_ === nothing && (f === fn || f.status === :model || f.status === :checked && (f.caller === fn || bck_is_generated((f.mi::MethodInstance).def::Method)))
+        if first_ === nothing && (f === fn || f.status === :model || f.status === :checked && (f.caller === fn ||
+                bck_is_generated((f.mi::MethodInstance).def::Method) ||
+                bck_is_keywordless(prog, (f.mi::MethodInstance).def::Method)))
             for v in f.violations
                 v.rule === :unsupported || (first_ = (f, v); break)
             end
@@ -4825,14 +5013,11 @@ function bck_spread!(prog::BckProgram)
     return
 end
 
-# The violation for which the compiler would replace the code of `mi` by an error. This does the same as `borrowck_pass!`, with the code
-# that the compiler has at that point. `borrowck_program` infers more precisely, and may not see code that the compiler takes as reachable.
+# The violation for which the compiler would replace the code of `mi` by an error. This does the same as `borrowck_pass!`.
 function bck_compiled_error(mi::MethodInstance, world::UInt)
-    ir, rt = typeinf_ircode(NativeInterpreter(world), mi, "CC: COMPACT_1")
     prog = BckProgram(BorrowInterpreter(world))
     fn = bck_callee!(prog, mi, :call, nothing, 0)
-    ir === nothing && return (fn, BckViolation(:unsupported, "the compiler cannot infer this method", 0, 0))
-    bck_extract!(prog, fn, ir, rt)
+    bck_extract!(prog, fn)
     return bck_first_error!(prog, fn)
 end
 
@@ -4928,11 +5113,18 @@ end
 
 function bck_reject(old::IRCode, prog::BckProgram, fn::BckFn, in_::BckFn, v::BckViolation)
     err = Base._borrowck_error(v.rule, bck_message(in_, v), in_.mi, bck_line(in_, v.idx))
-    at = in_ === fn && v.idx > 0 ? v.idx : in_ !== fn && in_.calleridx > 0 ? in_.calleridx : 1
-    di = copy(old.debuginfo)
+    # the statement of `fn` that leads there
+    at, f = v.idx, in_
+    while f !== fn && f.caller !== nothing
+        at, f = f.calleridx, f.caller::BckFn
+    end
+    from = (fn.ir::IRCode).debuginfo
+    di = copy(from)
     locs = zeros(Int32, 6)
-    for k = 1:3
-        locs[k] = locs[k+3] = old.debuginfo.codelocs[3 * (at - 1) + k]
+    if 1 <= at <= length((fn.ir::IRCode).stmts)
+        for k = 1:3
+            locs[k] = locs[k+3] = from.codelocs[3 * (at - 1) + k]
+        end
     end
     di.codelocs = locs
     stmts = InstructionStream(Any[Expr(:call, GlobalRef(Core, :throw), QuoteNode(err)), ReturnNode()],
