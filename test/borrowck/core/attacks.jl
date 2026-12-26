@@ -161,6 +161,70 @@ end
     @test attack("@own trusted=because h(trusted::Vector{Int}) = 1\n@borrowck f(v::Vector{Int}) = h(v)", "f, (Vector{Int},)").status in (:refused, :violations)
 end
 
+# The parts of this walk one by one. The gate (`walk_code`) and the audit (`account_reach`) have to say the same
+@testset "the walk below a trusted method" begin
+    world = Base.get_world_counter()
+    p = "Base.@assume_effects :total "
+    n = 0
+    function walks(name, source, bad)
+        mod = Module(Symbol(:Walk, n += 1))
+        Base.include_string(mod, source)
+        mi = Base.method_instance(invokelatest(getglobal, mod, :g), (Int,))
+        what = invokelatest(BCA.walk_code, invokelatest(BCA.Kernel, Base.get_world_counter()), mi, true)
+        w = invokelatest(BCA.AccountWalk, Base.get_world_counter(), BCA.Ledger(Base.get_world_counter(), BCA.FnKey(mi), core_table()))
+        text = invokelatest(BCA.account_reach, w, mi, true)
+        @test (name, bad, what !== nothing, text != "") == (name, bad, bad, bad)
+    end
+    # (what, the source before `g`, the body of `g`), first with and then without a fault
+    B = "bar(@nospecialize(x)) = Base.inferencebarrier(x)\n"
+    for (name, w1, g1, w2, g2) in Any[
+        # each place where a promise can stand
+        ("a statement", "k(x) = x\nh(x) = (Base.@assume_effects :nothrow k(x); 1)", "h(x)", "k(x) = x\nh(x) = (k(x); 1)", "h(x)"),
+        ("a C function deeper", "h(x) = (y = Base.@assume_effects :total @ccall abs(x::Cint)::Cint; y + 1)", "h(x)", "h(x) = (y = @ccall abs(x::Cint)::Cint; y + 1)", "h(x)"),
+        ("the old form", "h(x) = (y = Base.@assume_effects :total ccall(:abs, Cint, (Cint,), x); y + 1)", "h(x)", "h(x) = (y = ccall(:abs, Cint, (Cint,), x); y + 1)", "h(x)"),
+        ("only in the code for all types", "$(p)k(x::Integer) = 1\nk(x::Int) = 1\nh(@nospecialize(x::Integer)) = k(x)", "h(x)", "k(x::Integer) = 1\nk(x::Int) = 1\nh(@nospecialize(x::Integer)) = k(x)", "h(x)"),
+        # no source
+        ("no source", "h(x) = 1\nonly(methods(h)).source = nothing", "h(x)", "h(x) = 1", "h(x)"),
+        # `f(x...)`
+        ("an array", "$(p)h(xs::Int...) = 1", "h([x, 1]...)", "h(xs::Int...) = 1", "h([x, 1]...)"),
+        ("a memory", "$(p)h(xs::Int...) = 1", "h(Memory{Int}(undef, 2)...)", "h(xs::Int...) = 1", "h(Memory{Int}(undef, 2)...)"),
+        ("more than one", "$(p)h(xs::Int...) = 1", "h((x, 1)..., [x]..., (1,)...)", "h(xs::Int...) = 1", "h((x, 1)..., [x]..., (1,)...)"),
+        ("a type after an array", "$(p)h(xs::Union{Int,String}...) = 1", "h([x]..., (\"a\",)...)", "$(p)h(x::Int, xs::String) = 1\nh(xs...) = 1", "h((x,)..., (x,)...)"),
+        ("types in an array", "h(xs...) = 1\nconst TS = Type{<:Integer}[Int]", "h(TS...)", "h(xs...) = 1\nconst TS = DataType[Int]", "h(TS...)"),
+        ("a builtin that calls", "$(p)h(x) = 1\nconst FS = Any[h, 1]", "invokelatest(FS...)", "const FS = Any[1, 1]", "tuple(FS...)"),
+        ("another `iterate`", "struct It; end\n$(p)it(x...) = nothing\nh(xs...) = 1", "Core._apply_iterate(it, h, It())", "struct It; end\nit(x...) = nothing\nh(xs...) = 1", "Core._apply_iterate(it, h, It())"),
+        ("the function", "struct It; end\nBase.iterate(::It) = nothing\nBase.iterate(::It, x) = nothing\n$(p)h(xs...) = 1", "h(It()...)", "struct It; end\nBase.iterate(::It) = nothing\nBase.iterate(::It, x) = nothing\nh(xs...) = 1", "h(It()...)"),
+        # types that are not known
+        ("an operand", B * "h(x) = 1", "h(bar(Int)::Type{<:Integer})", B * "h(x) = 1", "h(bar(Int)::DataType)"),
+        ("an operand of a builtin", B, "(typeof((bar(Int)::Type{<:Integer}, 1)); 1)", B, "(typeof((bar(Int)::DataType, 1)); 1)"),
+        ("a function that is not known", B, "bar(abs)(x)", B, "abs(x)"),
+        ("a call that can be many methods", B, "bar(x) + 1", B, "(bar(x)::Int) + 1"),
+        ("an opaque closure", "const OC = Base.Experimental.@opaque (x::Int) -> x", "OC(x)", "const OC = (x::Int) -> x", "OC(x)"),
+        # other statements
+        ("a function for C", "h(x) = 1", "@cfunction(h, Int, (Int,))", "h(x) = 1", "h(x)"),
+        ("an object for C", "$(p)h(x) = 1", "@ccall jl_typeof(h::Any)::Any", "$(p)h(x) = 1", "(h; @ccall abs(1::Cint)::Cint)")]
+        walks(name, "$w1\ng(x::Int) = ($g1; nothing)", true)
+        walks(name, "$w2\ng(x::Int) = ($g2; nothing)", false)
+    end
+    # the type of a type parameter: with `Vector{T}` it is again one, if `T` is not a type of types
+    for t in Any[Type{T} where T, Type{T} where T<:Integer, Type{T} where T<:Tuple, Type{T} where T<:Union{Int,String}, Type{T} where T<:Tuple{Vararg{Int}}, Type{T} where T<:(Vector{S} where S<:Real)]
+        @test BCA.is_any_type(t) && BCA.account_parameter_type(t)
+    end
+    for t in Any[Type{Int}, Int, Vector{T} where T, Type{Vector{T}} where T, Type{T} where T>:Int, Type{T} where T<:Type, Type{T} where T<:Type{<:Integer}, Type{T} where T<:Union{Int,DataType}, Type{T} where T<:Union{DataType,Int},
+                 Type{T} where T<:Tuple{Type}, Type{T} where T<:Tuple{Vararg{Type}}, Type{T} where T<:(Vector{S} where S<:Type), Type{T} where T<:Vector{Type{Int}}]
+        @test !BCA.is_any_type(t) && !BCA.account_parameter_type(t)
+    end
+    # the calling convention
+    c(how) = Expr(:foreigncall, Expr(:tuple, QuoteNode(:f)), Cvoid, Core.svec(), 0, how)
+    for (how, bad) in Any[(QuoteNode(:ccall), false), (QuoteNode((:ccall, 0x0000, false)), false), (QuoteNode(Core.svec(1, 1, :ccall)), false), (QuoteNode(Core.svec(1, 1, (:ccall, 0x0000, true))), false),
+        (QuoteNode((:ccall, 0x0001, false)), true), (QuoteNode(Core.svec(1, 1, (:ccall, 0x0100, false))), true), (QuoteNode((:ccall,)), true), (1, true)]
+        for x in (c(how), Expr(:(=), Core.SlotNumber(2), c(how)))
+            @test BCA.promises_c(x) == BCA.account_c_effects(x) == bad
+        end
+    end
+    @test BCA.promises_c(Expr(:foreigncall, 1)) && BCA.account_c_effects(Expr(:foreigncall, 1)) && !BCA.promises_c(1) && !BCA.account_c_effects(1)
+end
+
 @testset "`check` does not throw" begin
     for source in ("@eval f(x::Int) = (y = \$(Core.EnterNode(3)); x)", "g(x) = 1\nf(x::Int) = g(Union{})")
         mi = load_case(Case("throws", :may, 1, "f, (Int,)", Symbol[], "", source))
