@@ -14,6 +14,7 @@ include("corpus/history.jl")
 include("corpus/progs.jl")
 include("corpus/examples.jl")
 load_core()
+const EARLY = Ref(Base.get_world_counter())
 
 const TESTS = filter(!startswith("--"), ARGS)
 const STRICT = "--strict" in ARGS

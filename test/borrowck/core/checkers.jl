@@ -60,7 +60,8 @@ function answer_new(@nospecialize(f), types::Tuple)
     match = C._findsup(Base.signature_type(f, Tuple{types...}), nothing, world)[1]
     match === nothing && return Answer(false, Symbol[], Method[], Method[], "no method", "")
     r = BorrowCoreTest._run_check(BorrowCoreTest.CORE[], C.specialize_method(match), EVIDENCE_TABLE[], :all)     # `run_check` without `invokelatest`
-    r.status === :error && return Answer(false, Symbol[], Method[], Method[], "", r.text)
+    # neither may the parts of the core disagree
+    r.status in (:error, :unsolved, :accounting) && return Answer(false, Symbol[], Method[], Method[], "", first(sprint(show, r), 2000))
     ms, trusted = Method[], Method[]
     if r.ledger !== nothing
         BC = BorrowCoreTest.CORE[]

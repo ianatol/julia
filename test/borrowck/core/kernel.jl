@@ -12,7 +12,8 @@ if !@isdefined(BorrowCoreTest)
     using .BorrowCoreTest
     include("corpus/rows1.jl")
     include("corpus/corpus.jl")
-    include("corpus/progs.jl")
+    include("corpus/history.jl")
+include("corpus/progs.jl")
     include("corpus/examples.jl")
     load_core()
 end
@@ -25,68 +26,10 @@ include("default_no.jl")
     CASE_TABLE[] = nothing
 end
 
-"""
-    fill_record(row, instances)
-
-What an audit of `row` would have to cover for these instances: all methods, C functions and calls that cannot be followed. `reached` in rows1.jl misses some,
-as it takes `DataType` for the type of a type that is known, where dispatch has `Type{T}`. Test data, **not an audit**
-"""
-function fill_record(row, instances::Vector{Any})
-    BC = BorrowCoreTest.CORE[]
-    CC = Base.Compiler
-    interp = BC.KernelInterpreter(Base.get_world_counter())
-    below, foreign, listed = copy(row.below), Tuple{String,Bool}[], Tuple{Method,Symbol}[]
-    todo = copy(instances)
-    list(mi, what) = (mi.def, what) in listed || push!(listed, (mi.def, what))
-    done = 0
-    while done < length(todo)
-        mi = todo[done += 1]
-        ir = BC.infer_ir(interp, BC.FnKey(mi))
-        ir === nothing && (@info "no code" mi row.id; continue)
-        for i in 1:length(ir.stmts)
-            s = ir.stmts[i][:stmt]
-            Meta.isexpr(s, :foreigncall) && push!(foreign, (string(s.args[1]), false))
-            Meta.isexpr(s, :call) || continue
-            ops = BC.call_operands(ir, s)
-            ops === nothing && (list(mi, :_apply_iterate); continue)
-            CC.singleton_type(ops[1].type) isa Core.Builtin && continue
-            cases = BC.split_cases(Any[BC.dispatch_type(o.type) for o in ops])
-            cases === nothing && (list(mi, :dynamic); continue)
-            for types in cases
-                BC.all_concrete(types) || (list(mi, :dynamic); continue)
-                found = CC.findall(Tuple{types...}, CC.method_table(interp); limit=1)
-                found !== nothing && length(found.matches) == 1 && found.matches[1].fully_covers || (list(mi, :dynamic); continue)
-                match = found.matches[1]
-                match.method in below || push!(below, match.method)
-                next = CC.specialize_method(match)
-                next in todo || push!(todo, next)
-            end
-        end
-    end
-    return below, unique!(foreign), listed
-end
-
-if !@isdefined(KERNEL_ROWS)
-    const KERNEL_ROWS = IdDict{Module,Any}()
-end
-function kernel_rows()
-    BC = BorrowCoreTest.CORE[]
-    examples = Dict(r[1] => (r[2], r[end]) for r in rows1_list())
-    return map(stage1_table().rows) do r
-        f, types = examples[r.id]
-        below, foreign, listed = fill_record(r, Any[Base.method_instance(f, ts) for ts in types])
-        # The auditor has to show the premises of the rows below. `vect` writes all elements before anybody sees the array
-        needs = Method[m for m in below if any(q -> q.method === m && !isempty(q.premises), stage1_table().rows)]
-        BC.Row(r.id, r.method, r.types, r.lowering, r.modes, r.groups, r.ret, r.premises, below, needs, foreign, listed)
-    end
-end
-
-# The rows and makers of `stage1_table()`, with complete records
+# The table of stage 1, or the same with other rows
 function kernel_table(; change=identity)
-    BC = BorrowCoreTest.CORE[]
-    rows = get!(() -> invokelatest(kernel_rows), KERNEL_ROWS, BC)
     t = stage1_table()
-    return BC.RowTable(change(rows), t.makers, t.needs)
+    return change === identity ? t : BorrowCoreTest.CORE[].RowTable(change(t.rows), t.makers, t.needs)
 end
 # The same with one field of one row changed
 change_row(id::Int; with...) = kernel_table(; change=rows -> [r.id == id ? typeof(r)((get(with, f, getfield(r, f)) for f in fieldnames(typeof(r)))...) : r for r in rows])
@@ -665,6 +608,28 @@ end
         (length(r.ledger.order), time, c.id)
     end
     println("largest example: ", maximum(results))
+end
+
+@testset "trusted methods and divisors" begin
+    for c in HISTORY
+        startswith(c.id, r"L[24]") || continue
+        r = run_check(load_case(c), kernel_table(); upto=:gate)
+        @test (c.id, r.status, BorrowCoreTest.phrases(r)) == (c.id, :refused, c.ways)
+    end
+    # without a promise. The method calls itself, a builtin with a function as an operand, and a function with a splatted call
+    ok = Case("trusted", :accepted, 1, "f, (Int,)", Symbol[], "", raw"""
+        fill1(n::Int, m::Int...) = n < 0 ? fill1(-n, m...) : fill(1.0, n)
+        @own trusted=:new_array array(n::Int) = n == 0 ? array(1) : Core._apply_iterate(iterate, fill1, (n,), (1, 2))
+        @borrowck f(n::Int) = (v = array(5); v[1] = n; 1 ÷ 3)
+        """)
+    r = run_check(load_case(ok), kernel_table(); upto=:gate)
+    @test r.status === :gate
+    r.status === :gate || println(r)
+end
+
+@testset "`@inbounds` that is never reached" begin
+    r = run_check(load_case(Case("dead", :refused, 1, "f, (Vector{Int},)", Symbol[], "", "@borrowck f(v::Vector{Int}) = (throw(1); @inbounds v[1])")), kernel_table(); upto=:gate)
+    @test r.status === :refused && BorrowCoreTest.phrases(r) == [:bounds]
 end
 
 @testset "size and words" begin

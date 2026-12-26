@@ -20,7 +20,8 @@ const MAX_PARTS = 16
 
 # In how many tracked values can an object of this type be split?
 function count_parts(@nospecialize(t), depth::Int=0)
-    t isa DataType && isconcretetype(t) && !ismutabletype(t) && !isprimitivetype(t) && depth <= 4 || return 1
+    t isa DataType && isconcretetype(t) && !ismutabletype(t) && !isprimitivetype(t) || return 1
+    depth <= 4 || return MAX_PARTS + 1      # too deep, or a type that contains itself: no parts at all
     n = 0
     for i = 1:fieldcount(t)
         f = fieldtype(t, i)
@@ -303,10 +304,11 @@ has_phis(ir::IRCode, bb::Int) = begin
     return false
 end
 
-# The assignments of the phi nodes of `to`, at the end of the current block. All of them happen at once.
+# The assignments of the phi nodes of `to`, at the end of the current block. All of them happen at once. `n` of the operations is `from`
 function phis!(st::Lowering, from::Int, to::Int)
     idxs, dsts, srcs = Int[], Any[], Any[]
     old = st.idx
+    st.n = from
     for idx in st.ir.cfg.blocks[to].stmts
         stmt = st.ir.stmts[idx][:stmt]
         stmt === nothing && continue
@@ -337,7 +339,7 @@ function phis!(st::Lowering, from::Int, to::Int)
         st.idx = idxs[k]
         assign!(st, dsts[k], Any[srcs[k]])
     end
-    st.idx = old
+    st.idx, st.n = old, 0
     return nothing
 end
 
@@ -788,12 +790,11 @@ function body_function!(L::Ledger, fn::KFn)
     m = fn.key.mi.def::Method
     ir = fn.ir::IRCode
     meta = own_meta(m)
-    root = moduleroot(m.module)
     argtypes = Any[]
     for t in ir.argtypes
         push!(argtypes, widenconst(t))
     end
-    c = CFn(fn.number, cfn_name(fn.key, fn.number), root === Base || root === Core ? :library : :checked, fn.key;
+    c = CFn(fn.number, cfn_name(fn.key, fn.number), is_julia_module(m.module) ? :library : :checked, fn.key;
         annotated=meta !== nothing, argtypes)
     returns = false
     for i = 1:length(ir.stmts)

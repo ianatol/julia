@@ -16,6 +16,9 @@ using ..Compiler:
     argextype, compact!, method_table, run_passes_ipo_safe, singleton_type, specialize_method,
     typeinf, typeinf_frame, typeintersect, uniontypes, widenconst, _uncompressed_ir
 
+# Is this a module of Julia itself? The compiler is one with a root of its own. The standard libraries are not
+is_julia_module(mod::Module) = (root = moduleroot(mod); root === Core || root === Base || root === moduleroot(Compiler))
+
 # Text is only made for reports
 str(@nospecialize(xs...)) = Base.string(xs...)::String
 
@@ -111,6 +114,7 @@ const NOT_READABLE_GENERATED    = "it is a generated function"
 const NOT_READABLE_CCALLABLE    = "it can be called from C"
 const NOT_READABLE_PROMISE      = "it has a promise about its effects"
 const NOT_READABLE_CALL_PROMISE = "a statement in it has a promise about its effects"
+const NOT_READABLE_TRUSTED      = "it only says that it can be trusted. For a method of Julia, this needs an audit"
 const TOO_LARGE_PROGRAM         = "more than 3000 instances"
 const TOO_LARGE_METHOD          = "more than 200 instances of one method"
 
@@ -181,7 +185,7 @@ end
 struct Op
     kind::UInt8         # OP_*
     idx::Int            # the statement in `KFn.ir` that it is for, or 0 in tests
-    n::Int              # the case of the ticket that it is for, or 0 if the operation is not for a case
+    n::Int              # the case of the ticket that it is for. For a phi node: the basic block from which control comes. Otherwise 0
     dst::Int            # a variable, or 0 for none
     args::Vector{Int}   # variables. 0 stands for a plain or shared value, and is only possible in OP_CALL
     fn::Int             # OP_CALL: the number of the callee in `Ledger.cfns`, otherwise 0
@@ -507,6 +511,9 @@ Compiler.const_prop_methodinstance_heuristic(::KernelInterpreter, ::Union{Infere
     ::Compiler.ArgInfo, ::Compiler.AbsIntState) = true
 Compiler.concrete_eval_eligible(::KernelInterpreter, @nospecialize(f), ::Compiler.MethodCallResult, ::Compiler.ArgInfo,
     ::Compiler.AbsIntState) = :none
+# This one is asked too, after constant propagation, and not only by the function above
+Compiler._concrete_eval_eligible(::KernelInterpreter, @nospecialize(f), ::Compiler.Effects, ::Union{Nothing,Compiler.InferenceProof},
+    ::Compiler.ArgInfo, ::Compiler.AbsIntState) = :none
 Compiler.code_cache(interp::KernelInterpreter) = BckCodeCache(interp.codes, InternalCodeCache(nothing, WorldRange(interp.world)))
 Compiler.code_cache(interp::KernelInterpreter, wr::WorldRange) = BckCodeCache(interp.codes, InternalCodeCache(nothing, wr))
 

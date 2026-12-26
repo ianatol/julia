@@ -1,8 +1,6 @@
 # A second look at the solution of the solver: the rules of interface.md, tested in one pass for each function. It does not find
 # anything out itself: regions, modes and usable variables are claims, and each of them is compared with what the operations need.
 # It does not share code with solve.jl or lower.jl. The names S1, R1, C1, ... are those of interface.md.
-# C6 is only here: a call, or the end of a block, may only leave out the variable of a value that is plain or shared.
-# Where `@own` names an argument without a reference as the origin of a result, or as the target of `into`, this file refuses what interface.md allows.
 
 # Everything. An empty result is one of the conditions for a yes
 function verify(L::Ledger)

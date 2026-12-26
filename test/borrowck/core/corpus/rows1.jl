@@ -1,5 +1,5 @@
 # The rows and makers of stage 1 as test data, to run the kernel before the audited records exist. **Not an audit**: nobody has
-# shown the claims, `below` is what a simple walk finds for the examples given here, and `foreign` lists what that walk sees.
+# shown the claims. `below`, `needs`, `foreign` and `listed` are what two walks find for the examples given here, so everything that they find is allowed.
 
 using .BorrowCoreTest: C
 
@@ -118,6 +118,46 @@ function reached(BC::Module, mis::Vector{Any})
     return methods_, foreign
 end
 
+"""
+    reached_by_dispatch(instances, below)
+
+What the kernel's `closed` finds for these instances: all methods, C functions and calls that cannot be followed. `reached` misses some,
+as it takes exactly one type for the type of a type that is known, where dispatch has all equal ones. `below` is the start of the list
+"""
+function reached_by_dispatch(instances::Vector{Any}, start::Vector{Method})
+    BC = BorrowCoreTest.CORE[]
+    interp = BC.KernelInterpreter(Base.get_world_counter())
+    below, foreign, listed = copy(start), Tuple{String,Bool}[], Tuple{Method,Symbol}[]
+    todo = copy(instances)
+    list(mi, what) = (mi.def, what) in listed || push!(listed, (mi.def, what))
+    done = 0
+    while done < length(todo)
+        mi = todo[done += 1]
+        ir = BC.infer_ir(interp, BC.FnKey(mi))
+        ir === nothing && error("no code for ", mi)
+        for i in 1:length(ir.stmts)
+            s = ir.stmts[i][:stmt]
+            Meta.isexpr(s, :foreigncall) && push!(foreign, (string(s.args[1]), false))
+            Meta.isexpr(s, :call) || continue
+            ops = BC.call_operands(ir, s)
+            ops === nothing && (list(mi, :_apply_iterate); continue)
+            C.singleton_type(ops[1].type) isa Core.Builtin && continue
+            cases = BC.split_cases(Any[BC.dispatch_type(o.type) for o in ops])
+            cases === nothing && (list(mi, :dynamic); continue)
+            for types in cases
+                BC.all_concrete(types) || (list(mi, :dynamic); continue)
+                found = C.findall(Tuple{types...}, C.method_table(interp); limit=1)
+                found !== nothing && length(found.matches) == 1 && found.matches[1].fully_covers || (list(mi, :dynamic); continue)
+                match = found.matches[1]
+                match.method in below || push!(below, match.method)
+                next = C.specialize_method(match)
+                next in todo || push!(todo, next)
+            end
+        end
+    end
+    return below, unique!(foreign), listed
+end
+
 const STAGE1_TABLES = IdDict{Module,Any}()
 function make_stage1_table(BC::Module)
     world = Base.get_world_counter()
@@ -127,9 +167,15 @@ function make_stage1_table(BC::Module)
         mis = Any[C.specialize_method(C._findsup(Base.signature_type(f, e), nothing, world)[1]) for e in examples]
         all(mi -> mi.def === m && mi.specTypes <: types, mis) || error("rows1.jl: an example of row $id does not fit")
         below, foreign = reached(BC, mis)
+        below, foreign2, listed = reached_by_dispatch(mis, below)
+        foreign = unique!(vcat(foreign, foreign2))
         ps = Tuple{UInt8,Int}[(getglobal(BC, p), i) for (p, i) in premises]
-        r = BC.mkrow(id, m, types, getglobal(BC, lowering), modes, ret; premises=ps, below, foreign)
+        r = BC.mkrow(id, m, types, getglobal(BC, lowering), modes, ret; premises=ps, below, foreign, listed)
         push!(rows, r)
+    end
+    # The auditor has to show the premises of the rows below. (`vect` writes all elements before anybody sees the array)
+    for r in rows, m in r.below
+        any(q -> q.method === m && !isempty(q.premises), rows) && push!(r.needs, m)
     end
     for (id, f, file, types, owner, example, invariant) in makers1_list()
         m = find1(f, file, example)

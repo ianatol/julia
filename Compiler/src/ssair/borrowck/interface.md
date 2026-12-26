@@ -23,7 +23,7 @@ After `check`, stop if `refused(L)`. After `policy!`, stop if `violated(L)`. The
 | file | may use | may not use |
 |:--|:--|:--|
 | `interface.jl` | | |
-| `tables.jl`, `kinds.jl`, `gate.jl` | `interface.jl` | inferred effects, `CallInfo`, names of functions or modules (but `kinds.jl` may ask for the module of a type) |
+| `tables.jl`, `kinds.jl`, `gate.jl` | `interface.jl` | inferred effects, `CallInfo`, names of functions or modules (but `is_julia_module` says what belongs to Julia) |
 | `lower.jl`, `solve.jl`, `policy.jl` | `interface.jl`, `kind` | the gate |
 | `verify.jl` | `interface.jl`, `kind` | `lower.jl`, `solve.jl`, `policy.jl` |
 | `account.jl` | `interface.jl`, except `call_operands` and `split_cases` | everything else, also `kind`: it has its own |
@@ -62,7 +62,8 @@ refused with `:builtin`. For methods, `split_cases(Any[dispatch_type(o.type) for
 For each case, with the method `m` that dispatch finds and its instance `mi` (`specialize_method` of the match, for exactly the types of the case):
 
 1. a row with `row.method === m`: `T_ROW`, or a refusal. Fits if `mi.specTypes <: row.types` (else `:types`), if no argument with `MODE_VALUE` has a type of the kind `K_TRACKED` (else `:types`), if all premises hold (else `:premise`), and if `closed` (else `:closure`);
-2. `own_meta(m).trusted !== nothing`: `T_TRUSTED`;
+2. `own_meta(m).trusted !== nothing`: `T_TRUSTED`. It is refused with `:not_readable` for a method of Julia itself, which needs a row, and if `promise_below` finds a promise about effects
+   (`@assume_effects`) in the method, or in a method outside of Julia that it can call: `trusted` does not speak for that, and the compiler could remove or share the call;
 3. `readable(m) === nothing`: `T_BODY`;
 4. a refusal: `:needs` if `m` is in `table.needs`, else `:not_readable`. `sig` is `mi.specTypes`.
 
@@ -77,12 +78,14 @@ For each case, with the method `m` that dispatch finds and its instance `mi` (`s
 | `kernel_ir(K, key)` | the code, or a refusal `:inference` |
 | `authorize!(K, fn, idx)` | the tickets of one statement, or a refusal. It only reads `fn`, and has no effect but on `K.ledger` |
 | `check(world, mi, table=ROW_TABLE[])` | the ledger. It never throws for a program |
+| `is_julia_module(mod)` | in `interface.jl`. Base, Core and the compiler. All rules about "types of Base" use it, and `account.jl` has its own copy |
 | `kind(t)` | `K_PLAIN`, `K_SHARED`, `K_TRACKED`, for a type or an element of the lattice |
 | `any_bits(T)`, `literal_ok(x)` | sections 5.3 and 3.4 of the plan |
 
 A constant (a literal in the code, or the value of a `GlobalRef`) of the kind `K_TRACKED` is allowed by the gate, and becomes a violation in `lower!`. All other constants need `literal_ok`.
 
 `refusal(idx, phrase, detail, sig)` is the only way to make a refusal. `PHRASES` is the closed list. A refusal with the phrase `:bounds` is reported under the rule `bounds`, all others under `unsupported`.
+`@inbounds` in a body of Julia itself is `:form`, as the program did nothing wrong. It is refused also where inference finds that the statement is never reached.
 
 ## Rows
 
@@ -101,7 +104,7 @@ stage 1 as test data (`stage1_table()`). They are not audited.
 * `L_READ` needs `ret` `RET_STATIC` or `RET_NONE`, and `L_RELEASE` needs `RET_NONE`. `L_MOVE` has one argument with `MODE_V`, and `ret` is `RET_NEW`.
 * Premises: `(P_ANY_BITS, i)` holds if operand `i` is, or has as its type, an `Array{T}` with `any_bits(T)`. `(P_IN_HANDLER, _)` holds if the statement is only reached through a handler, before the `:pop_exception` of it. `P_LENGTH` and `P_STATE` never hold.
 * `closed`: the methods that are reached from the instance have to be in `below`. One that has a row itself is not entered, and this row has to have no premise unless its method is in `needs`.
-* `foreign` has the names as in the first argument of `:foreigncall`, and `true` if it may run Julia code. Only `false` is accepted.
+* `foreign` has the names as in the first argument of `:foreigncall`, as text (`"(:memmove,)"`), and `true` if it may run Julia code. Only `false` is accepted.
 * `listed`: `(method, what)` allows a call in the code of `method` that `closed` cannot follow. `what` is `:invoke`, `:invokelatest`, `:modifyfield!`, `:finalizer`, `:_task`, `:opaque_closure`, `:_apply_iterate`, or `:dynamic` for the call of
   something that is not known.
 
@@ -137,7 +140,8 @@ record. Ids are unique over rows and makers.
 So a body with varargs has one parameter for all of them, a tuple, and the caller makes this tuple with a `copy`. The function of a row or a trusted method has one parameter for each operand.
 
 **Variables.** A value has a variable if and only if its type has the kind `K_TRACKED`. Plain and shared values have none, and stand as `0` in the arguments of a call. (That is enough before stage 4: shared objects never change, so a use of them cannot be wrong.)
-A value that is represented by its **parts** (a tuple or closure) has no variable of its own. A body whose argument `i` is given by its parts has `params[i] == 0`, and further parameters with `origin == i`. Only bodies without `own_meta` have such arguments.
+A value that is represented by its **parts** has no variable of its own. This is so for each concrete immutable type with 2 to 16 tracked leaves in at most 5 levels, but not for arguments of annotated methods, varargs, and the arguments and results of rows and trusted methods.
+ A body whose argument `i` is given by its parts has `params[i] == 0`, and further parameters with `origin == i`. Only bodies without `own_meta` have such arguments.
 
 **Meaning.** A region is a set of objects. References only lead from an object to objects of its region, or to shared ones.
 
@@ -151,7 +155,7 @@ A value that is represented by its **parts** (a tuple or closure) has no variabl
 | `call D F V...` | |
 | `release V...` | the objects in the regions of `V...` are given up |
 
-**What each statement becomes.** `V` is the variable of the operand, `D` that of the result. An operation with an operand that has no variable is left out, unless something else is said. All operations have the `idx` of the statement, and `n` of the case if it is about a case.
+**What each statement becomes.** `V` is the variable of the operand, `D` that of the result. An operation with an operand that has no variable is left out, unless something else is said. All operations have the `idx` of the statement, and `n` of the case if it is about a case. The operations of a `PhiNode` have the number of the basic block from which control comes as `n`.
 Each statement is translated exactly once, also in code that cannot be reached. A statement with a `D` always defines it: `alloc D` comes last if nothing else in the table does.
 
 | ticket | operations |
@@ -179,8 +183,8 @@ The cases of a call follow each other in one block. (If two cases take the same 
 operand of it, or `RET_NEW` if there is none.
 
 For `@own`, `meta = own_meta(m)`. Each name in it has to be exactly one of `meta.slots`, which are the arguments in order, and else there is the violation `signature`. The same violation is for a name that is there twice, and for an unknown mode. (`self` has no meaning here: the macro replaces it.) Without a mode, an argument is `:borrow`. `x=into(y)` joins the groups of `x` and `y`,
-with the stronger mode of both, and at least `MODE_M`. Arguments that are not tracked have no group, and `into` has no effect if one of the two is not tracked. For a trusted method with varargs, the mode of the last slot is that of all further operands, which are one group.
-The result: `:fresh`, or nothing, is `RET_NEW`; a name is the group of this argument, or `RET_NEW` if it is not tracked; `:static` is `RET_NONE` for a trusted method.
+with the stronger mode of both, and at least `MODE_M`. Arguments that are not tracked have no group. `x=into(y)` has no effect if `x` is not tracked; if only `y` is not tracked, it is the violation `signature`. For a trusted method with varargs, the mode of the last slot is that of all further operands, which are one group.
+The result: `:fresh`, or nothing, is `RET_NEW`; a name is the group of this argument. If it is not tracked, but the result is, this is the violation `signature`; `:static` is `RET_NONE` for a trusted method.
 
 A **body** has `RET_NONE` if and only if no `ReturnNode` returns an operand of the kind `K_TRACKED`. Otherwise `:static` is the violation `signature`, and the rest is as above.
 
@@ -230,20 +234,41 @@ function: `refusal(op.idx, :solution, "R3 main#1: ...")`. `verify_rules(L)` test
 * **C4** For each body: `argtypes` are `widenconst` of `ir.argtypes`; the first parameters have `origin[i] == i`, and a variable if and only if the type is of the kind `K_TRACKED` and there are no parts for it; further ones have the origin of an argument. `ret == RET_NONE` as said above (for an annotated function this counts as C5).
 * **C5** `annotated == (own_meta(m) !== nothing)`. If so, there are no parts, and `mode`, `group` and `ret` follow from the signature.
 
-What `verify` cannot see: whether an operation is missing or belongs to another statement (this is A9 of `account`), and whether a trusted function or a row does what it says.
+* **C6** The operands of a call operation are those of the statement: 0 stands only for an argument whose type is plain or shared, and the end of a block with a result belongs to a `ReturnNode` whose value
+  has the kind `K_TRACKED` if and only if `retv != 0`.
+
+`C0` is an exception inside of `verify`. It is a refusal like the others.
+
+What `verify` cannot see: whether an operation is missing or belongs to another statement (this is A9 of `account`), whether the blocks are those of the code (A10), and whether a trusted function or a row does what it says.
+Nobody checks that a variable in an operation is that of the right operand; C6 only sees one that is missing.
 
 ### What `account` tests
 
 Section 9 of the plan has the rules A1 to A9. It is only asked if there are no refusals and no violations, and returns refusals with the phrase `:accounting`, and a detail that starts with the code, a space and the name of the function: `"A2 f#1: ..."`. It makes a `KernelInterpreter` of its own and calls `infer_ir` with the same keys, which gives the same statements with the same numbers.
 
 * A5: no constant of the kind `K_TRACKED` occurs, since that is a violation, which would have ended the check before.
-* A9: the operations with the `idx` of a statement are at least those in the table above. The operations of all blocks together count.
+* A8: also a trusted method has no promise about effects itself. A3: it does not belong to Julia.
+* A9: the operations with the `idx` of a statement are at least those in the table above. The operations of all blocks together count. A value that may be represented by parts is not looked at.
+* A10, which the plan does not have: the control flow. An event is a statement with operations, a `return`, or the phi nodes of a block for one way to it. For each place where an event stands in the blocks, each event that can
+  come next in the code can come next there, a statement in a `try` can go to its handler, and the block of an event has a handler if and only if the statement has one.
+
+`account_freeze!()` has to be called once, at the end of the build of Base. Without this, each row fails with A3.
 
 ### What `policy!` does
 
 It can only push to `violations` and `lints`. `no_signature` is for a body of the user (the root module of the method is neither Base nor Core) without `own_meta`, that has a name of its own: not for closures, and not for methods that lowering makes for keywords and default arguments. `message(L, c, v)` is the text for the user.
 
+## Known refusals
+
+Programs that the plan expects in stage 1, and that are refused because a rule of the plan does not suffice. No special case was made for them.
+
+* A module is only allowed as an operand of `getglobal`, and `FnKey` has only constants of the type `Symbol`. But `Base.x` in the code of a method is a call of `getproperty(::Module, ::Symbol)`, with the module in a
+  statement of its own. So `div` with a rounding mode, `rem`, `mod` (`s_intdiv`) and `zip` (`s_zip`) are refused, and also `Core.Intrinsics.f(x)` and `getglobal(M, :x)` in programs.
+* `Expr(:isdefined, Expr(:static_parameter, 1))` in `eltype` (`s_some`: `pairs` of a vector).
+
 ## Tests
+
+Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `mutants.jl` (slow), `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl`, `records.jl`, `evidence.jl`, and
 
 `julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
 

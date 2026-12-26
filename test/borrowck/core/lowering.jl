@@ -134,16 +134,6 @@ const LOWERING = [
         r = own_program("@own v=:mut function f(v::Vector{Int})\n w = borrow_mut(v)\n w[1] = 1\n v[1]\n end", Tuple{Vector{Int}})
         @test r.status === :solved && isempty(text(r, :lints))
     end
-    # Two ledgers of corpus/ledgers.jl say that block 1 of `setproperty!` leads to block 3, but it leads to block 2, and that one to block 3
-    @testset "$(e.name), with the edge corrected" for e in TICKET_LEDGERS
-        L = ticket_ledger(e)
-        BC = BorrowCoreTest.CORE[]
-        invokelatest(BC.lower_all!, L)
-        invokelatest(BC.solve!, L)
-        text = replace(e.solution, r"(fn setproperty! .*\n(?:.*\n)*? *block 1\n(?:.*\n)*? *goto )3" => s"\g<1>2")
-        @test (text != e.solution) == (e.name in ("keep", "made"))
-        @test compare_solutions(L, parse_solution(replace(text, r"^ +"m => ""))) == ""
-    end
 end
 
 # Random operations: whatever `solve!` has no objection to satisfies the rules, by the second look

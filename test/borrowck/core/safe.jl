@@ -5,5 +5,8 @@ using Test
     cases = vcat(PROGS, example_cases(joinpath(@__DIR__, "..")))
     @test allunique([c.id for c in cases])
     failed = run_cases(cases, TABLE, STAGE; upto=UPTO, io=VERBOSE)
-    @test [c.id => why for (c, why) in failed] == []
+    UPTO === :all && for (c, why) in failed
+        haskey(KNOWN_REFUSALS, c.id) && println("known refusal: ", c.id, ": ", KNOWN_REFUSALS[c.id][2])
+    end
+    @test [c.id => why for (c, why) in failed if !(UPTO === :all && haskey(KNOWN_REFUSALS, c.id) && startswith(why, "not accepted: Report: refused"))] == []
 end

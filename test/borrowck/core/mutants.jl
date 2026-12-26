@@ -12,6 +12,7 @@ include("core.jl")
 using .BorrowCoreTest
 include("corpus/rows1.jl")
 include("corpus/corpus.jl")
+include("corpus/history.jl")
 include("corpus/progs.jl")
 include("corpus/examples.jl")
 

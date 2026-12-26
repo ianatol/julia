@@ -152,7 +152,7 @@ const TICKET_LEDGERS = [
         in 1 2
         read 1 @3
         read 2 @6
-        goto 3
+        goto 2
         block 2
         in 1 2
         goto 3
@@ -220,7 +220,7 @@ const TICKET_LEDGERS = [
         block 1
         in 1
         read 1 @3
-        goto 3
+        goto 2
         block 2
         in 1
         goto 3

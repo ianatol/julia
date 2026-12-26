@@ -14,14 +14,14 @@ isassigned(BorrowCoreTest.CORE) || load_core()
 @isdefined(TICKET_LEDGERS) || include("corpus/ledgers.jl")
 
 audit(L, mi=L.entry.mi, world=L.world) = invokelatest(BorrowCoreTest.CORE[].account, world, mi, L)
-acodes(rs) = sort!(unique!(String[split(r.text, ": ")[2][1:2] for r in rs]))
+acodes(rs) = sort!(unique!(String[split(split(r.text, ": ")[2], " ")[1] for r in rs]))
 show_failures(rs) = String[string(r.idx, " ", r.text, r.sig === nothing ? "" : " [$(r.sig)]") for r in rs]
 
 #######################
 # A ledger maker      #
 #######################
-# It follows the tables of interface.md, and makes the tickets of every statement without asking if it is allowed. There are no regions and only
-# one block for each end. With `parts`, the values that may be represented by parts have no operation. It uses `call_operands`, `split_cases` and `kind`, which
+# It follows the tables of interface.md, and makes the tickets of every statement without asking if it is allowed. There are no regions, and one
+# block for each statement, with a block for each way to phi nodes. With `parts`, the values that may be represented by parts have no operation. It uses `call_operands`, `split_cases` and `kind`, which
 # account.jl does not use. Where it cannot go on (a method that cannot be read, a type that is not known), it returns a text. With `lax`, it goes on, and
 # claims that everything is fine: a gate with holes.
 
@@ -131,15 +131,26 @@ function make_ops!(BC, L, fn, parts)
         push!(c.params, var(Core.Argument(i)))
         push!(c.argtypes, C.widenconst(ir.argtypes[i]))
     end
-    b = BC.Block()
+    tries = C.compute_trycatch(ir)
+    handler(i) = (h = C.gethandler(tries, i); h === nothing ? 0 : first(ir.cfg.blocks[ir.stmts[h.enter_idx][:stmt].catch_dest].stmts) + 1)
+    for i in 0:length(ir.stmts)     # block 1 leads to the first statement, and nothing leads to it
+        push!(c.blocks, BC.Block(i == 0 ? 0 : handler(i)))
+    end
+    push!(c.blocks[1].succs, 2)
+    ways = Dict{Tuple{Int,Int},Int}()
+    way(from, to) = get!(() -> (push!(c.blocks, BC.Block()); push!(c.blocks[end].succs, first(ir.cfg.blocks[to].stmts) + 1); length(c.blocks)), ways, (from, to))
     for i in 1:length(ir.stmts)
+        b = c.blocks[i+1]
         s, t = ir.stmts[i][:stmt], ir.stmts[i][:type]
         D = hasvar(t) ? var(Core.SSAValue(i)) : 0
-        op(kind, dst, args; kw...) = push!(b.ops, BC.Op(getglobal(BC, kind), i, dst, Int[a for a in args if a != 0 || kind === :OP_CALL]; kw...))
+        n = 0
+        op(kind, dst, args; n=n, kw...) = push!(b.ops, BC.Op(getglobal(BC, kind), i, dst, Int[a for a in args if a != 0 || kind === :OP_CALL]; n, kw...))
         copy(xs) = D == 0 || (vs = filter(!=(0), Int[var(x) for x in xs]); isempty(vs) ? op(:OP_ALLOC, D, ()) : op(:OP_COPY, D, vs))
         reads(xs) = for x in xs; v = var(x); v == 0 || op(:OP_READ, 0, (v,)); end
         if s isa Core.PhiNode
             for k in 1:length(s.edges)
+                b = c.blocks[way(Int(s.edges[k]), C.block_for_inst(ir.cfg, i))]
+                n = Int(s.edges[k])     # for the operations of phi nodes: where control comes from
                 isassigned(s.values, k) ? copy((s.values[k],)) : copy(())
             end
         elseif s isa Core.PhiCNode
@@ -154,8 +165,6 @@ function make_ops!(BC, L, fn, parts)
             if isdefined(s, :val) && tracked(C.argextype(s.val, ir))
                 b.retv = var(s.val) == 0 ? newvar(i, Any) : var(s.val)
             end
-            push!(c.blocks, b)
-            b = BC.Block()
         elseif Meta.isexpr(s, :the_exception)
             D == 0 || op(:OP_ALLOC, D, ())
         elseif Meta.isexpr(s, (:new, :splatnew))
@@ -192,7 +201,17 @@ function make_ops!(BC, L, fn, parts)
             end
         end
     end
-    isempty(b.ops) || push!(c.blocks, b)
+    for i in 1:length(ir.stmts)
+        s, p = ir.stmts[i][:stmt], C.block_for_inst(ir.cfg, i)
+        s isa Core.ReturnNode && continue
+        if i < last(ir.cfg.blocks[p].stmts)
+            push!(c.blocks[i+1].succs, i + 2)
+        else
+            for q in (s isa Core.GotoNode ? (s.label,) : s isa Core.GotoIfNot ? (p + 1, s.dest) : (p + 1,))
+                q <= length(ir.cfg.blocks) && push!(c.blocks[i+1].succs, get(ways, (p, q), first(ir.cfg.blocks[q].stmts) + 1))
+            end
+        end
+    end
 end
 
 "A copy that can be changed. The code is shared"
@@ -291,6 +310,29 @@ function may_be_missing(BC::Module, x)
     return !(op.dst != 0 ? whole(op.dst) : all(whole, op.args))
 end
 
+"Ledgers with another control flow: one edge less, no handler, two operations in another order. (Rule A10)"
+function flow_changes(BC::Module, L)
+    r = Any[]
+    for (k, fn) in enumerate(L.order), (a, b) in enumerate(fn.cfn.blocks)
+        block(M) = M.order[k].cfn.blocks[a]
+        for j in eachindex(b.succs)
+            # two edges to the same block count once
+            count(==(b.succs[j]), b.succs) == 1 && push!(r, ("edge $j of block $a of $(fn.cfn.name)", M -> deleteat!(block(M).succs, j), (k, a)))
+        end
+        # (a block without operations can lead to the handler through the next one)
+        b.handler == 0 || isempty(b.ops) || push!(r, ("handler of block $a of $(fn.cfn.name)", M -> (block(M).handler = 0), (k, a)))
+        for j in 2:length(b.ops)
+            b.ops[j].idx == b.ops[j-1].idx || push!(r, ("order of operations $(j - 1) and $j of block $a of $(fn.cfn.name)", M -> (o = block(M).ops; (o[j-1], o[j]) = (o[j], o[j-1])), (k, a)))
+        end
+    end
+    return r
+end
+# Can this block be reached from the start, and does something happen after it?
+function matters(c, a::Int)
+    after(from) = (seen = Set{Int}(); todo = [from]; while !isempty(todo); k = pop!(todo); k in seen && continue; push!(seen, k); append!(todo, c.blocks[k].succs); c.blocks[k].handler == 0 || push!(todo, c.blocks[k].handler); end; seen)
+    return a in after(1)
+end
+
 "Those of `changes` that the audit does not find"
 function survivors(L, changes)
     left = Any[]
@@ -364,6 +406,8 @@ instance(@nospecialize(f), ts) = C.specialize_method(C._findsup(Base.signature_t
         changes = op_changes(BC, L)
         left = [x[1] for x in survivors(L, changes)]
         @test [x[1] for x in changes if x[1] in left && !may_be_missing(BC, x)] == []
+        # each edge of these ledgers leads to something that happens, and so does each handler
+        @test [x[1] for x in survivors(L, flow_changes(BC, L)) if matters(L.order[x[3][1]].cfn, x[3][2])] == []
         union!(kinds, (x[3].kind for x in changes if x[3] !== nothing && !(x[1] in left)))
     end
     @test kinds == Set(0x01:0x08)

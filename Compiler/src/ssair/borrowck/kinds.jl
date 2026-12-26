@@ -4,10 +4,7 @@ using Base: allocatedinline, datatype_fielddesc_type, issingletontype
 using ..Compiler: datatype_min_ninitialized
 
 # Is this a type of Julia itself? All others are types of the user, also those of the standard libraries
-function is_julia_type(t::DataType)
-    root = moduleroot(t.name.module)
-    return root === Core || root === Base || root === moduleroot(Compiler)
-end
+is_julia_type(t::DataType) = is_julia_module(t.name.module)
 
 # A type without fields whose objects have a content that only C code knows. (`SimpleVector` and others in `Core`, or made by a C library)
 is_opaque(t::DataType) = fieldcount(t) == 0 && ismutabletype(t) && (is_julia_type(t) || datatype_fielddesc_type(t) == 3)
@@ -79,8 +76,11 @@ function literal_ok(@nospecialize(x))
     x isa Base.OneTo{Int} && return x === Base.OneTo{Int}(x.stop)
     x isa StepRange{Int,Int} && return x.step != 0 && x === StepRange{Int,Int}(x.start, x.step, x.stop)
     t <: Union{Tuple,NamedTuple,Pair} || !is_julia_type(t) && !ismutabletype(t) || return false
+    fields = Any[]
     for i = 1:fieldcount(t)
         Core.isdefined(x, i) && literal_ok(Core.getfield(x, i)) || return false
+        push!(fields, Core.getfield(x, i))
     end
-    return true
+    # A `Bool` is stored as a byte, which can be 2. It is lost in `getfield`, so an object that is made of the fields is another one
+    return x === ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), t, fields, length(fields))
 end

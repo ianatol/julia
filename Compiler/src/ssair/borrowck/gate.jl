@@ -11,14 +11,11 @@ mutable struct Kernel
     const interp::KernelInterpreter
     const reading::IdDict{Method,Any}               # what `how_to_read` found
     const closures::IdDict{Tuple{Int,MethodInstance},Any}   # what `closed` found, by row. All of this is for one world
+    const trusted::IdDict{MethodInstance,Any}       # what `promise_below` found
     ledger::Union{Nothing,Ledger}   # `nothing` until `check` starts, or if a single statement is tested
 end
 Kernel(world::UInt, table::RowTable=RowTable()) =
-    Kernel(world, table, KernelInterpreter(world), IdDict{Method,Any}(), IdDict{Tuple{Int,MethodInstance},Any}(), nothing)
-
-# `concrete_eval_eligible` alone does not stop inference from running a function: after constant propagation it asks this one
-Compiler._concrete_eval_eligible(::KernelInterpreter, @nospecialize(f), ::Compiler.Effects, ::Union{Nothing,Compiler.InferenceProof},
-    ::Compiler.ArgInfo, ::Compiler.AbsIntState) = :none
+    Kernel(world, table, KernelInterpreter(world), IdDict{Method,Any}(), IdDict{Tuple{Int,MethodInstance},Any}(), IdDict{MethodInstance,Any}(), nothing)
 
 # For texts. Types and values are not printed, as this may call methods of the user
 name_of(t::DataType) = str(t.name.name)
@@ -33,23 +30,31 @@ evidence!(K::Kernel, @nospecialize(e)) = (K.ledger === nothing || push!(K.ledger
 # The flags of a statement in the source that are promises (`Base.@assume_...`)
 const PROMISE_FLAGS = ((one(UInt32) << NUM_EFFECTS_OVERRIDES) - one(UInt32)) << NUM_IR_FLAGS
 
+# Does this method promise something about its effects, or a statement in it? `nothing` or the text
+function promise_of(m::Method)
+    Base.isdefined(m, :source) && m.source isa Union{String,CodeInfo} || return nothing
+    m.purity == 0 || return NOT_READABLE_PROMISE
+    for flag in _uncompressed_ir(m).ssaflags
+        flag & PROMISE_FLAGS == 0 || return NOT_READABLE_CALL_PROMISE
+    end
+    return nothing
+end
+
 # `nothing`, or why the body of this method cannot be read
 function readable(m::Method)
     Base.isdefined(m, :generator) && return refusal(0, :not_readable, NOT_READABLE_GENERATED)
     Base.isdefined(m, :source) && m.source isa Union{String,CodeInfo} || return refusal(0, :not_readable, NOT_READABLE_NO_SOURCE)
     Base.isdefined(m, :ccallable) && return refusal(0, :not_readable, NOT_READABLE_CCALLABLE)
-    m.purity == 0 || return refusal(0, :not_readable, NOT_READABLE_PROMISE)
-    for flag in _uncompressed_ir(m).ssaflags
-        flag & PROMISE_FLAGS == 0 || return refusal(0, :not_readable, NOT_READABLE_CALL_PROMISE)
-    end
-    return nothing
+    why = promise_of(m)
+    return why === nothing ? nothing : refusal(0, :not_readable, why)
 end
 
 # :trusted, `nothing` if the body is read, or a refusal
 function how_to_read(K::Kernel, m::Method)
     return get!(K.reading, m) do
         meta = own_meta(m)
-        meta !== nothing && meta.trusted !== nothing ? :trusted : readable(m)
+        meta === nothing || meta.trusted === nothing ? readable(m) :
+            is_julia_module(m.module) ? refusal(0, :not_readable, NOT_READABLE_TRUSTED) : :trusted
     end
 end
 
@@ -139,12 +144,18 @@ constant_symbol(@nospecialize(t)) = t isa Const && t.val isa Symbol
 # Statements #
 ##############
 
+# In each case this is a refusal, but in a method of Julia it is not the program that breaks a rule
+refusal_inbounds(fn::KFn, idx::Int) =
+    is_julia_module((fn.key.mi.def::Method).module) ? refusal(idx, :form, "a statement with `@inbounds`") : refusal(idx, :bounds)
+
 # The tickets of one statement, or a refusal
 function authorize!(K::Kernel, fn::KFn, idx::Int)
     ir = fn.ir::IRCode
     stmt = ir.stmts[idx][:stmt]
     stmt === nothing && return Ticket[Ticket(idx, T_FORM)]
-    ir.stmts[idx][:flag] & IR_FLAG_INBOUNDS == 0 || return refusal(idx, :bounds)
+    if ir.stmts[idx][:flag] & IR_FLAG_INBOUNDS != 0
+        return refusal_inbounds(fn, idx)
+    end
     isexpr(stmt, :call) && return authorize_call!(K, fn, idx, stmt)
     (isexpr(stmt, :new) || isexpr(stmt, :splatnew)) && return authorize_new(K, fn, idx, stmt)
     phrase = form(K, ir, idx, stmt)
@@ -385,7 +396,7 @@ function intrinsic_ok(f::IntrinsicFunction, ops::Vector{Operand})
         end
         c === I_DIV || return true
         d = ops[3].type
-        return d isa Const && d.val != 0 && d.val != -1
+        return d isa Const && d.val != 0 && ~d.val != 0     # with all bits set it is -1, also in an unsigned type
     end
     nargs == 2 || return false
     to, from = constant_type(ops[2].type), widenconst(ops[3].type)
@@ -435,7 +446,10 @@ function authorize_case!(K::Kernel, fn::KFn, idx::Int, n::Int, types::Vector{Any
     end
     has_row && return refusal(idx, :types, "", mi.specTypes)
     how = how_to_read(K, m)
-    how === :trusted && return Ticket(idx, n, T_TRUSTED, 0, FnKey(mi))
+    if how === :trusted
+        why = get!(() -> promise_below(K, mi), K.trusted, mi)
+        return why === nothing ? Ticket(idx, n, T_TRUSTED, 0, FnKey(mi)) : refusal(idx, :not_readable, why, mi.specTypes)
+    end
     if how isa Refusal
         for need in K.table.needs
             need.method === m && return refusal(idx, :needs, need.text, mi.specTypes)
@@ -598,6 +612,80 @@ function is_foreign_name(@nospecialize(x), name::String)
     return length(x.args) == 1 && x.args[1] isa QuoteNode && str(x.args[1].value) == name
 end
 
+###################
+# Trusted methods #
+###################
+
+# A trusted method keeps its word, but it does not speak for a promise about effects, its own or one of a method that it calls: with it, the compiler may
+# remove the call, or run it only once. Promises of Julia itself are believed. `nothing`, or why there may be one. A call that inference does not resolve
+# has no known effects, so the compiler removes nothing because of it.
+function promise_below(K::Kernel, mi::MethodInstance)
+    todo = MethodInstance[mi]
+    done = 0
+    while done < length(todo)
+        done += 1
+        done <= MAX_BODIES || return "the trusted method calls too much code to exclude a promise (`@assume_...`) in it"
+        m = todo[done].def::Method
+        if !is_julia_module(m.module)
+            why = promise_of(m)
+            why === nothing || return str(name_of(m), ", for which `trusted` does not speak: ", why)
+        end
+        ir = infer_ir(K.interp, FnKey(todo[done]))
+        ir === nothing && return str(name_of(m), ", which the trusted method calls, has no code that can be searched for a promise (`@assume_...`)")
+        for idx = 1:length(ir.stmts)
+            stmt = ir.stmts[idx][:stmt]
+            isexpr(stmt, :call) || continue
+            for match in called_methods(K, m, ir, stmt)
+                next = specialize_method(match::MethodMatch)
+                has_instance(todo, next) || push!(todo, next)
+            end
+        end
+    end
+    return nothing
+end
+
+# What a call may run, as far as inference resolves it. `f(x...)` and `invoke` count as a call of `f` with anything
+function called_methods(K::Kernel, m::Method, ir::IRCode, stmt::Expr)
+    ops = call_operands(ir, stmt)
+    if ops === nothing
+        length(stmt.args) >= 3 || return Any[]
+        t = argextype(stmt.args[3], ir)
+        sig = Tuple{widenconst(t),Vararg{Any}}
+    else
+        t = ops[1].type
+        f = singleton_type(t)
+        if f isa Builtin
+            length(ops) >= 2 && !(contains(QUIET_BUILTINS, f) || f isa IntrinsicFunction) || return Any[]
+            # the function is one of the operands
+            found = Any[]
+            for i = 2:length(ops)
+                sig = Tuple{widenconst(ops[i].type),Vararg{Any}}
+                kind(ops[i].type) !== K_PLAIN && append!(found, inferred_matches(K, m, singleton_type(ops[i].type), sig))
+            end
+            return found
+        end
+        types = Any[]
+        for o in ops
+            push!(types, widenconst(o.type))
+        end
+        sig = Tuple{types...}
+    end
+    return inferred_matches(K, m, singleton_type(t), sig)
+end
+
+function inferred_matches(K::Kernel, m::Method, @nospecialize(f), @nospecialize(sig))
+    limit = f === nothing ? Compiler.get_max_methods(K.interp) : Compiler.get_max_methods(K.interp, f)
+    r = findall(sig, method_table(K.interp); limit=max(limit, 16))
+    return r === nothing ? Any[] : r.matches
+end
+
+function has_instance(mis::Vector{MethodInstance}, mi::MethodInstance)
+    for x in mis
+        x === mi && return true
+    end
+    return false
+end
+
 ###############
 # The program #
 ###############
@@ -627,6 +715,12 @@ function check(world::UInt, mi::MethodInstance, table::RowTable=ROW_TABLE[])
                 end
             else
                 append!(fn.tickets, r)
+            end
+        end
+        # also where inference found that a statement is never reached
+        if isempty(fn.refusals)
+            for flag in _uncompressed_ir(fn.key.mi.def::Method).ssaflags
+                flag & IR_FLAG_INBOUNDS == 0 || (push!(fn.refusals, refusal_inbounds(fn, 0)); break)
             end
         end
     end

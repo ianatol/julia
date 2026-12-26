@@ -310,7 +310,7 @@ const HISTORY = Case[
         @borrowck @noinline cfgB() = getfield(Cfg, :B)
         @borrowck f(n::Int) = (b = cfgB(); b[1] = n; b[1])
         """),
-    Case("R4.4b", :refused, 0, "f, (Int,)", [:shared_state], "the same with `getglobal`", raw"""
+    Case("R4.4b", :refused, 0, "f, (Int,)", [:shared_state, :global], "the same with `getglobal`. (Lowering makes a statement of its own for the module, and this is refused)", raw"""
         module Cfg; const B = fill(3.0, 5000); end
         @borrowck f(n::Int) = (b = getglobal(Cfg, :B); b[1] = n; b[1])
         """),
@@ -605,4 +605,70 @@ const HISTORY = Case[
         const WARM = g(4)
         @borrowck f(n::Int) = g(n)
         """),
+
+    # Found later, by the attack on the old checker of 2026-12-26 (section "FOUND LATER" of the plan)
+    Case("L1", :refused, 0, "f, (Int,)", [:not_readable], "a function with a promise is not evaluated while the program is checked, also not after constant propagation. This one would crash", raw"""
+        Base.@assume_effects :foldable boom(k::Int) = (unsafe_store!(Ptr{Int}(8), k); k)
+        g(k::Int) = boom(k)
+        @borrowck f(n::Int) = n + g(3) + boom(4)
+        """),
+    Case("L2", :refused, 0, "f, (Int,)", [:not_readable], "a promise in what a trusted function calls: both arrays are one, or the call is gone", raw"""
+        Base.@assume_effects :foldable make(n::Int) = fill(1.0, n)
+        @own trusted=:new_array array(n::Int) = make(n)
+        @borrowck f(n::Int) = (v = array(5); w = array(5); v[1] = n; w[1] == n ? 1 : 0)
+        """),
+    Case("L2b", :refused, 0, "f, (Int,)", [:not_readable], "the promise is at a call in a closure below the trusted function", raw"""
+        wipe(v) = (g = () -> (Base.@assume_effects :foldable :nothrow fill!(v, 7.0); nothing); g())
+        @own trusted=:writes v=:mut wipe!(v::Vector{Float64}) = (wipe(v); nothing)
+        @borrowck f(n::Int) = (v = zeros(5); wipe!(v); v[1] == n ? 1 : 0)
+        """),
+    Case("L2c", :refused, 0, "f, (Int,)", [:not_readable], "the promise is on the trusted function itself", raw"""
+        Base.@assume_effects :foldable @own trusted=:new_array array(n::Int) = fill(1.0, n)
+        @borrowck f(n::Int) = (v = array(5); w = array(5); v[1] = n; w[1] == n ? 1 : 0)
+        """),
+    Case("L2d", :refused, 0, "f, (Int,)", [:not_readable], "the function with the promise is an argument of a call that is not resolved", raw"""
+        Base.@assume_effects :foldable make(n::Int) = fill(1.0, n)
+        @own trusted=:new_array array(n::Int) = invoke(make, Tuple{Int}, n)
+        @borrowck f(n::Int) = (v = array(5); w = array(5); v[1] = n; w[1] == n ? 1 : 0)
+        """),
+    Case("L2e", :refused, 0, "f, (Int,)", [:not_readable], "the promise is in a generated function below the trusted function", raw"""
+        Base.@assume_effects :foldable make(n::Int) = fill(1.0, n)
+        @generated between(n::Int) = :(make(n))
+        @own trusted=:new_array array(n::Int) = between(n)
+        @borrowck f(n::Int) = (v = array(5); w = array(5); v[1] = n; w[1] == n ? 1 : 0)
+        """),
+    Case("L3", :refused, 0, "f, (Int,)", [:operand, :global], "a literal range that no constructor makes", raw"""
+        @eval @borrowck f(n::Int) = (s = 0; for i in $(reinterpret(StepRange{Int,Int}, (1, 2, 100))); s += i; end; s)
+        """),
+    Case("L3b", :refused, 0, "f, (Int,)", [:global], "the same in a constant, in a struct of the user", raw"""
+        struct Holds; r::StepRange{Int,Int}; end
+        const H = Holds(reinterpret(StepRange{Int,Int}, (1, 2, 100)))
+        @borrowck f(n::Int) = (s = 0; for i in H.r; s += i; end; s)
+        """),
+    Case("L3c", :refused, 0, "f, (Int,)", [:global], "a `SubString` that is longer than its string", raw"""
+        const S = eval(Expr(:new, SubString{String}, "abc", 1_000_000, 50_000_000))
+        @borrowck f(n::Int) = codeunit(S, n)
+        """),
+    Case("L3d", :refused, 0, "f, (Int,)", [:global], "`CartesianIndices` with an improper axis", raw"""
+        const I = CartesianIndices((eval(Expr(:new, Base.OneTo{Int}, -4)),))
+        @borrowck f(n::Int) = (s = 0; for i in I; s += i[1]; end; s)
+        """),
+    Case("L3e", :refused, 0, "f, (Base.RefValue{Bool},)", [:global], "a struct with a `Bool` that has the byte 2. (Alone, such a `Bool` becomes `false`, see N28)", raw"""
+        struct S; b::Bool; end
+        const B = reinterpret(S, 0x02)
+        @own r=:mut f(r::Base.RefValue{Bool}) = (r[] = B.b; nothing)
+        """),
+    Case("L4", :refused, 0, "f, (UInt8,)", [:intrinsic], "`sdiv_int` by 0xff: as a signed number this is -1", raw"""
+        const divide = Core.Intrinsics.sdiv_int
+        @borrowck f(x::UInt8) = divide(x, 0xff)
+        """),
+    Case("L4b", :refused, 0, "f, (UInt64,)", [:intrinsic], "the same for `srem_int`", raw"""
+        const remainder = Core.Intrinsics.srem_int
+        @borrowck f(x::UInt64) = remainder(x, 0xffffffffffffffff)
+        """),
+    Case("L5", :refused, 0, "f, (S,)", [:field], "`a.s` of an `@atomic` field that holds a reference is a load without an order", raw"""
+        mutable struct S; @atomic s::Vector{Int}; end
+        @borrowck f(a::S) = a.s[1]
+        """),
+    Case("L6", :elsewhere, 0, "", Symbol[], "the checker runs in the world of the image, where bindings and methods of the user do not exist. history.jl runs programs like that", ""),
 ]

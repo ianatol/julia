@@ -2,7 +2,8 @@
 # that can run, and every statement, in the ledger?
 #
 # It was written from the plan and from interface.md, without looking at gate.jl or tables.jl, and shares with them only the types of
-# interface.jl, inference and method lookup. So it has its own lists, its own kinds of types, and its own way to take a call apart.
+# interface.jl, inference and method lookup. (Only A10, and what A3 and A8 say about trusted methods, are by an author who knew them.)
+# So it has its own lists, its own kinds of types, and its own way to take a call apart.
 # Keep it like this: what looks like a double here is the reason why this file exists. A failure is a bug of the checker, and never the
 # fault of the program. The rules, by the codes that failures start with:
 #
@@ -15,9 +16,10 @@
 # A7    the fields of the objects of Base are left alone
 # A8    a body that is read has no promise in its source
 # A9    each statement has the operations that it should have
+# A10   what can happen after an operation in the code, can happen after it in the blocks of the solver too
 
 using Base: has_free_typevars, isType, type_parameter
-using ..Compiler: MethodLookupResult, NUM_EFFECTS_OVERRIDES, NUM_IR_FLAGS, PartialStruct, findall, is_return_type
+using ..Compiler: compute_trycatch, gethandler, MethodLookupResult, NUM_EFFECTS_OVERRIDES, NUM_IR_FLAGS, PartialStruct, findall, is_return_type
 
 ##############
 # Own lists  #
@@ -76,7 +78,7 @@ function account_in(@nospecialize(x), list::Vector)
 end
 
 # Is this the code of Julia itself? Libraries that come with Julia do not count
-account_in_base(mod::Module) = (r = moduleroot(mod); r === Base || r === Core)
+account_in_base(mod::Module) = (r = moduleroot(mod); r === Base || r === Core || r === moduleroot(Compiler))
 
 # All methods of Base and Core, as they were when Base was built. `account_freeze!` has to be called once, at the end of the build of Base.
 # If it was not, then no row passes. When this file is loaded into a complete Julia, it is called here.
@@ -216,6 +218,12 @@ function account_promise(m::Method)
     isdefined(m, :generator) && return "it is generated"
     isdefined(m, :ccallable) && return "it can be called from C"
     (isdefined(m, :source) && m.source !== nothing) || return "it has no source"
+    for flag in _uncompressed_ir(m).ssaflags
+        flag & IR_FLAG_INBOUNDS == 0 || return "it has `@inbounds`"
+    end
+    return account_effect_promise(m)
+end
+function account_effect_promise(m::Method)
     m.purity == 0 || return "it has a promise about its effects"
     src = _uncompressed_ir(m)
     src.purity == 0 || return "it has a promise about its effects"
@@ -224,7 +232,6 @@ function account_promise(m::Method)
     length(flags) == length(src.code) || return "its flags are not known"
     for i = 1:length(flags)
         flags[i] & mask == 0 || return "a statement in it has a promise about its effects"
-        flags[i] & IR_FLAG_INBOUNDS == 0 || return "it has `@inbounds`"
     end
     return ""
 end
@@ -269,6 +276,7 @@ function account_body!(w::AccountWalk, fn::KFn)
         claims = account_statement!(w, fn, ir, i, stmt, tickets[i])
         c === nothing || account_ops!(w, c, ir, i, stmt, claims, ops[i], i in used)
     end
+    c === nothing || account_flow!(w, c, ir)
     return nothing
 end
 
@@ -681,6 +689,10 @@ function account_claim!(w::AccountWalk, i::Int, t::Ticket, m::Method, key::FnKey
         t.callee === FnKey(key.mi) || account_fail!(w, i, "A2", "a trusted method with constant arguments", sig)
         meta = own_meta(m)
         (meta isa OwnMeta && meta.trusted !== nothing) || account_fail!(w, i, "A1", "the method does not say that it is trusted", sig)
+        account_in_base(m.module) && account_fail!(w, i, "A3", "a method of Julia that is trusted without a row", sig)
+        # what the source says about effects is not covered by that
+        promise = account_effect_promise(m)
+        isempty(promise) || account_fail!(w, i, "A8", str("a trusted method: ", promise), sig)
     else
         account_fail!(w, i, "A2", "a ticket for something else", sig)
     end
@@ -992,5 +1004,165 @@ function account_call_ops!(w::AccountWalk, i::Int, call::AccountCall, result::Bo
     end
     k = account_count(ops, OP_CALL)
     k == calls || isempty(call.claims) || account_fail!(w, i, "A9", str(k, " calls, not ", calls))
+    return nothing
+end
+
+################
+# Control flow #
+################
+
+# A10. The solver has blocks of its own, which nobody else compares with the code. An edge, a handler, or an order that got lost there would hide a use.
+# An *event* is a statement that has operations, or a `return`. The phi nodes of a basic block happen on the ways to it, all at once, so there is one event
+# for each way from another block. For each place where an event stands in the blocks: every event that can be the next one in the code has to be a
+# next one there. A statement in a `try` can always be followed by its handler.
+
+mutable struct AccountFlow
+    const ir::IRCode
+    const c::CFn
+    const events::BitSet            # numbers of statements, or of ways
+    const phis::Vector{Int}         # for each statement that is a phi node: its basic block, else 0
+    const ways::Vector{Int}         # for each basic block: the number of the way from its first predecessor. The others follow
+    const active::BitSet            # the basic blocks with phi nodes that have operations
+    const block::Vector{Int}        # for each statement: its basic block
+    const handlers::Vector{Int}     # for each statement: the basic block of its handler, or 0
+end
+
+function account_flow!(w::AccountWalk, c::CFn, ir::IRCode)
+    n, nb = length(ir.stmts), length(ir.cfg.blocks)
+    f = AccountFlow(ir, c, BitSet(), zeros(Int, n), zeros(Int, nb), BitSet(), zeros(Int, n), zeros(Int, n))
+    tries = compute_trycatch(ir)
+    way = n + 1
+    for k = 1:nb
+        bb = ir.cfg.blocks[k]
+        f.ways[k] = way
+        way += length(bb.preds)
+        for i in bb.stmts
+            f.block[i] = k
+            ir.stmts.stmt[i] isa PhiNode && (f.phis[i] = k)
+            h = tries === nothing ? nothing : gethandler(tries, i)
+            h === nothing || (f.handlers[i] = (ir.stmts.stmt[h.enter_idx]::EnterNode).catch_dest)
+        end
+    end
+    isempty(c.blocks) && return account_fail!(w, 0, "A10", "no blocks")
+    for b in c.blocks
+        for op in b.ops
+            1 <= op.idx <= n || return account_fail!(w, op.idx, "A10", "an operation without a statement")
+            e = account_event(f, op)
+            e == 0 && return account_fail!(w, op.idx, "A10", "an operation of a phi node for a way that does not exist")
+            push!(f.events, e)
+            f.phis[op.idx] == 0 || push!(f.active, f.phis[op.idx])
+        end
+        1 <= b.retidx <= n && ir.stmts.stmt[b.retidx] isa ReturnNode && push!(f.events, b.retidx)
+    end
+    account_after!(w, f, 0, account_next_in_code(f, 0, 0), 1, 0)
+    cache = IdDict{Int,BitSet}()
+    for k = 1:length(c.blocks)
+        b = c.blocks[k]
+        for j = 1:length(b.ops)
+            op = b.ops[j]
+            e = account_event(f, op)
+            j < length(b.ops) && account_event(f, b.ops[j+1]) == e && continue
+            next = get(cache, e, nothing)
+            next === nothing && (next = cache[e] = account_next_in_code(f, e, f.phis[op.idx]))
+            account_after!(w, f, e, next, k, j)
+            # phi nodes stand in another block than their own, and cannot throw
+            f.phis[op.idx] == 0 && (f.handlers[e] != 0) != (b.handler != 0) && account_fail!(w, e, "A10", "another handler")
+        end
+        1 <= b.retidx <= n && (f.handlers[b.retidx] != 0) != (b.handler != 0) && account_fail!(w, b.retidx, "A10", "another handler")
+    end
+    return nothing
+end
+
+# The number of the way from one basic block to another one, or 0
+function account_way(f::AccountFlow, from::Int, to::Int)
+    preds = f.ir.cfg.blocks[to].preds
+    for k = 1:length(preds)
+        preds[k] == from && return f.ways[to] + k - 1
+    end
+    return 0
+end
+account_event(f::AccountFlow, op::Op) = f.phis[op.idx] == 0 ? op.idx : account_way(f, op.n, f.phis[op.idx])
+
+# The events that can come next in the code after the event `e`, or after the start if `e` is 0. `phis`: the basic block, if `e` is a way
+function account_next_in_code(f::AccountFlow, e::Int, phis::Int)
+    n = length(f.ir.stmts)
+    next, seen, todo = BitSet(), BitSet(), Int[]
+    if e == 0
+        push!(todo, 1)
+    elseif phis != 0
+        push!(todo, first(f.ir.cfg.blocks[phis].stmts))
+    else
+        account_steps!(f, e, next, todo)
+    end
+    while !isempty(todo)
+        i = pop!(todo)
+        (i in seen || i > n) && continue
+        push!(seen, i)
+        if i in f.events
+            push!(next, i)
+        else
+            account_steps!(f, i, next, todo)
+        end
+    end
+    return next
+end
+
+# Where control can go from the statement `i`
+function account_steps!(f::AccountFlow, i::Int, next::BitSet, todo::Vector{Int})
+    stmt = f.ir.stmts.stmt[i]
+    from = f.block[i]
+    if stmt isa GotoNode
+        account_enter!(f, from, stmt.label, next, todo)
+    elseif stmt isa GotoIfNot
+        account_enter!(f, from, stmt.dest, next, todo)
+        account_enter!(f, from, from + 1, next, todo)
+    elseif stmt isa ReturnNode
+    elseif i < last(f.ir.cfg.blocks[from].stmts)
+        push!(todo, i + 1)
+    else
+        account_enter!(f, from, from + 1, next, todo)
+    end
+    f.handlers[i] == 0 || account_enter!(f, 0, f.handlers[i], next, todo)
+    return nothing
+end
+function account_enter!(f::AccountFlow, from::Int, to::Int, next::BitSet, todo::Vector{Int})
+    to <= length(f.ir.cfg.blocks) || return nothing
+    if to in f.active
+        push!(next, account_way(f, from, to))       # 0 is never found
+    else
+        push!(todo, first(f.ir.cfg.blocks[to].stmts))
+    end
+    return nothing
+end
+
+# Is each of `next` an event that can follow the operation `j` of the block `k`?
+function account_after!(w::AccountWalk, f::AccountFlow, e::Int, next::BitSet, k::Int, j::Int)
+    found, seen, todo = BitSet(), BitSet(), Int[]
+    account_rest!(f, k, j, found, todo)
+    while !isempty(todo)
+        k = pop!(todo)
+        (k in seen || !(1 <= k <= length(f.c.blocks))) && continue
+        push!(seen, k)
+        account_rest!(f, k, 0, found, todo)
+    end
+    n = length(f.ir.stmts)
+    for i in next
+        i in found || account_fail!(w, i <= n ? i : 0, "A10", str("in the code, ", i <= n ? str("statement ", i) : "a phi node", " can come after ",
+            e == 0 ? "the start" : e <= n ? str("statement ", e) : "a phi node", ", but not in the blocks"))
+    end
+    return nothing
+end
+
+# What comes after the operation `j` of a block: an event of its own, or the blocks where it leads to
+function account_rest!(f::AccountFlow, k::Int, j::Int, found::BitSet, todo::Vector{Int})
+    b = f.c.blocks[k]
+    b.handler == 0 || push!(todo, b.handler)
+    if j < length(b.ops)
+        push!(found, account_event(f, b.ops[j+1]))
+    elseif b.term === TERM_GOTO
+        append!(todo, b.succs)
+    elseif b.retidx >= 1
+        push!(found, b.retidx)
+    end
     return nothing
 end
