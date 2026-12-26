@@ -342,9 +342,12 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
 
 ## Tests
 
-Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `mutants.jl` (slow), `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl`, `records.jl`, `types.jl` (types as values, native code, what is compared at each check, and what was found late), `evidence.jl`, and
+Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl` (with `account_parts.jl`), `records.jl`, `stale.jl` (a changed program gets a new answer, and its old code is not used any more), `types.jl` (types as values, native code, what is compared at each check, and what was found late), `evidence.jl`, and
 
 `julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
+
+Do the tests notice a mistake in the core? `mutants.sh` tries each change that `mutants.jl` lists for the files that are given (hours), and `row_mutants.jl` errors in the fields of the rows (a minute). `mutants_known.txt` has the changes that no test can notice, each with the
+reason. After a change of the core, run it for the changed file. A survivor needs a test, or an entry there.
 
 `T7`, `T8`, `joined.jl` and `evidence.jl` use the audited records. `--table=rows1` takes the test data instead, and `--table=PATH` another file of records (or `BORROWCK_CORE_TABLE` in the environment, which is how the processes that these tests start get it). The other tests are about
 single parts of the core, and always use the test data. `evidence.jl rows` compares what each method does with its row, also with errors in the rows; `UNTESTED_ROWS` in `rows.jl` has the rows for which no error can be found in this way.

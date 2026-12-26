@@ -40,6 +40,7 @@ const PA = Parts
     # which code is that of Julia itself
     @test BC.account_in_base(Base.Iterators) && BC.account_in_base(Core) && BC.account_in_base(BC) && !BC.account_in_base(Main) && !BC.account_in_base(PA) && !BC.account_in_base(Test)
     @test_throws ArgumentError BC.account_freeze!()
+    @test length(BC.ACCOUNT_METHODS) > 10000 && all(m -> BC.account_in_base(m.module), BC.ACCOUNT_METHODS) && which(getindex, (VI, Int)) in BC.ACCOUNT_METHODS
 end
 
 @testset "account: promises of a source" begin
@@ -781,6 +782,15 @@ end
     new = M.order[1] = BC.KFn(old.key, 1, old.ir); append!(new.tickets, old.tickets); new.cfn = old.cfn
     @test said(M) == ["A2 program: body 1 is not in both lists of bodies"]
     M.fns[old.key] = new; @test said(M) == []
+    # the entry point is there, but it is not the first one
+    P = make_ledger(MM.calls, Tuple{Int})
+    M = BC.Ledger(P.world, P.entry, P.table)
+    for k in 2:-1:1
+        f = BC.KFn(P.order[k].key, 3 - k, P.order[k].ir); append!(f.tickets, P.order[k].tickets); f.cfn = P.order[k].cfn
+        push!(M.order, f); push!(M.cfns, f.cfn); M.fns[f.key] = f
+    end
+    @test length(P.order) == 2
+    @test said(M, P.entry.mi) == ["A2 program: the first body is not the entry point"]
     # what is wrong with a body is said with its name, if it has one
     M = copy_ledger(L); M.cfns[1] = M.order[1].cfn = BC.CFn(1, "another_name", :checked, L.entry)
     @test "A10 another_name: no blocks" in said(M)

@@ -352,6 +352,8 @@ using Base: @borrowck, @own
 @noinline rest(x, xs...) = x[1] + length(xs)
 @borrowck calls(x::Vector{Int}) = one_arg(x) + two_args(x, 1)
 @borrowck varargs(x::Vector{Int}) = rest(x, x, x) + rest(x)
+@borrowck throws(x::Int) = throw(1)
+@borrowck asks(x::Vector{Int}) = length(x)
 @borrowck counts(n::Int) = (s = 0; for i in 1:n; s += i; end; s)
 struct Pair2; a::Int; b::Vector{Int}; end
 @borrowck makes(x::Int) = Pair2(x, [x]).a
@@ -377,7 +379,7 @@ function rekey!(BC, L, i, mi; row=L.cfns[i].row, argtypes=L.cfns[i].argtypes)
     return replace_cfn!(BC, L, i; key, row, argtypes)
 end
 const KERNEL_CASES = Any[(KP.group, (Vector{Vector{Int}}, Vector{Int})), (KP.mutates, (Vector{Int},)), (KP.several, (Vector{Int},)), (KP.gives, (Vector{Int},)),
-    (KP.element, (Vector{Int},)), (KP.narrow, (Int, Bool)), (KP.static, (Vector{Int},)), (KP.calls, (Vector{Int},)), (KP.varargs, (Vector{Int},)), (KP.makes, (Int,)), (KP.counts, (Int,)),
+    (KP.element, (Vector{Int},)), (KP.narrow, (Int, Bool)), (KP.static, (Vector{Int},)), (KP.calls, (Vector{Int},)), (KP.varargs, (Vector{Int},)), (KP.makes, (Int,)), (KP.counts, (Int,)), (KP.throws, (Int,)), (KP.asks, (Vector{Int},)),
     (KP.captures, (Vector{Int}, Vector{Int}, Int)), (KP.nullable, (Vector{Int},))]
 const KERNEL_CHANGES = Any[
     ("another entry point, and nothing else", KP.calls, "C1", (BC, L) -> BC.Ledger(L.world, L.order[2].key, L.table, L.fns, L.order, L.evidence, L.refusals, L.cfns)),
@@ -419,6 +421,13 @@ const KERNEL_CHANGES = Any[
         ts[i] = move_ticket!(BC, ts[i]; callee=two.key)
         for b in L.cfns[1].blocks, (j, op) in enumerate(b.ops)
             op.kind === BC.OP_CALL && op.fn == one.number && (b.ops[j] = BC.Op(op.kind, op.idx, op.dst, [op.args; 0]; n=op.n, fn=two.number))
+        end
+        L
+    end),
+    ("a ticket for a row that reads and does not exist", KP.asks, "C3", (BC, L) -> (ts = L.order[1].tickets; i = findfirst(t -> t.id == 2, ts); ts[i] = move_ticket!(BC, ts[i]; id=1000); L)),
+    ("an exception counts as a return", KP.throws, "C6", function (BC, L)
+        for b in L.cfns[1].blocks
+            b.term === BC.TERM_THROW && (b.term = BC.TERM_RET)
         end
         L
     end),
@@ -783,8 +792,17 @@ function all_answers(BC)
     for (name, make, code, change) in BODY_CHANGES
         add(() -> (L = make(); invokelatest(change, BC, L); invokelatest(BC.verify, L)))
     end
+    for (name, f, code, change) in KERNEL_CHANGES
+        add(() -> invokelatest(BC.verify, invokelatest(change, BC, kernel_ledger(f, only(ts for (g, ts) in KERNEL_CASES if g === f)))))
+    end
     return r
 end
+# Places that no test can notice, because another one refuses the same
+const LINES_KNOWN = [
+    "\"unknown operation\"" => "S7 is tested before, by `verify_shape`",
+    "\"there is no method\"" => "`own_meta` raises an error for a module, which is refused with C0",
+    "\"an argument is given by its parts\"" => "the signature has one group for each argument, so `verify_expects` refuses each other number",
+    "operands === nothing" => "the loop over the operands raises an error, which is refused with C0"]
 if "--lines" in ARGS
     file = joinpath(BorrowCoreTest.COREDIR, "verify.jl")
     text = read(file, String)
@@ -808,5 +826,7 @@ verify_none!(rs::Vector{Refusal}, args...) = rs
     end
     load_core()
     println("places that refuse something: ", length(places), ", not noticed without them: ", length(survivors))
-    foreach(s -> println("  ", s), survivors)
+    why(s) = (i = findfirst(k -> contains(s, k.first), LINES_KNOWN); i === nothing ? "NO REASON" : LINES_KNOWN[i].second)
+    foreach(s -> println("  ", s, "\n      ", why(s)), survivors)
+    any(s -> why(s) == "NO REASON", survivors) && exit(1)
 end

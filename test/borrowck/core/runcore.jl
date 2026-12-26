@@ -30,6 +30,8 @@ wants(t) = isempty(TESTS) || t in TESTS
     wants("solutions") && include("solutions.jl")
     wants("ledgers") && include("ledgers.jl")
     wants("T1") && include("default_no.jl")
-    wants("T7") && include("history.jl")
+    # before T7, whose programs add methods to functions of Base: R4.8 has a `getindex` for a tuple with a type of its own, and with it the code of rows
+    # for all types can reach more, which is refused for `s_matrix` (as it should be)
     wants("T8") && include("safe.jl")
+    wants("T7") && include("history.jl")
 end

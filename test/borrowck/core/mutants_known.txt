@@ -147,3 +147,163 @@ verify.jl verify_operands!: cases !== nothing -> true
     `length(nothing)` raises an error, which `verify` refuses with C0.
 verify.jl verify_operands!: p <= na -> false
     It would only refuse more: nothing that is refused now would be accepted.
+account.jl account_freeze!: m isa Method -> true
+    The method table has nothing but methods.
+account.jl account_tracked: t === Union{} -> false
+    Implied: `Union{} <: Type` holds, so a later line gives the same answer.
+account.jl account_tracked: t isa DataType -> true
+    Implied by `isconcretetype(t)`.
+account.jl account_tracked: isprimitivetype(t) -> false
+    Implied: a primitive type has no fields, so the last line gives the same answer.
+account.jl account_tracked: t <: Builtin -> false
+    Implied: the type of a builtin function has no fields, or is primitive.
+account.jl account_tracked: account_in_base(t.name.module) -> true
+    Implied: a module whose root is `Core` is one of Julia itself.
+account.jl account_tracked: isfieldatomic(t, i) -> false
+    Implied: only a field that is not `const` can be atomic, and an object with such a field is found before.
+account.jl account_tracked_value: !(x isa Type) -> true
+    Implied: the type of a type is a subtype of `Type`, for which `account_tracked` is `false`.
+account.jl account_changing_value: isfieldatomic(T, i) -> false
+    Implied: only a mutable type has atomic fields, and the line above handles these.
+account.jl account_whole: t isa DataType -> true
+    Implied by `isconcretetype(t)`.
+account.jl account_whole: isconcretetype(t) -> true
+    Implied: only a concrete type counts as mutable, and `Vector` without its parameter is no `DataType`.
+account.jl account: rethrow() -> true
+    Only for Ctrl-C: the audit then says that it ended with an exception (A2), so nothing is accepted because of this change.
+account.jl account_promise: isdefined(m, :source) -> true
+    `m.source` raises an error if it is not defined, and an error in the walk is a refusal (A2).
+account.jl account_body!: m isa Method -> true
+    For a module instead of a method, the next line raises an error, and an error in the walk is a refusal (A2).
+account.jl account_body!: ir === nothing -> false
+    `account_compare` raises an error for `nothing`, and an error in the walk is a refusal (A2).
+account.jl account_body!: fn.ir isa IRCode -> true
+    As the last one.
+account.jl account_body!: [1 <= t.idx <= n] -> true
+    There is no list 0 or `n + 1`, and the error in the walk is a refusal (A2).
+account.jl account_body!: c === nothing -> false
+    Implied: `nothing` is not the function in `cfns` either.
+account.jl account_body!: !(1 <= fn.number <= length(w.ledger.cfns)) -> false
+    `cfns` has no such element, and the error in the walk is a refusal (A2).
+account.jl account_body!: 1 <= op.idx <= n -> true
+    There is no list for this statement, and the error in the walk is a refusal (A2). Without the error, `account_flow!` refuses it (A10).
+account.jl account_same_type: t === u -> false
+    It only saves time: the lines below give the same answer.
+account.jl account_same_type: t isa Type -> true
+    Implied: `widenconst` gives a type or raises an error.
+account.jl account_same_type: u isa Type -> true
+    Implied, as the last one.
+account.jl account_same: a isa Type -> true
+    Implied: `a` and `b` have the same type here, so one of them is a type if the other one is.
+account.jl account_same: b isa Type -> true
+    Implied, as the last one.
+account.jl account_constants!: k == 1 -> false
+    Implied: a name is a `Symbol`, which cannot change.
+account.jl account_constants!: stmt isa GotoNode -> false
+    Implied: a `GotoNode` cannot change, so it can be looked at like a literal.
+account.jl account_new!: t.id != 0 -> true
+    Implied: no maker has the number 0, so the loop below finds none.
+account.jl account_new_type: T isa DataType -> true
+    Implied by `isconcretetype(T)`.
+account.jl account_operands: T <: Tuple -> true
+    Implied: only a `Tuple` has the name of `Tuple`.
+account.jl account_operands: T.name === Tuple.name -> true
+    Implied: a `DataType` that is a subtype of `Tuple` has this name.
+account.jl account_operands: length(t.fields) == np -> true
+    Implied: a `PartialStruct` of a tuple without `Vararg` has all fields.
+account.jl account_unsure: t isa Const -> false
+    Implied: `widenconst` gives an exact type for a constant that is a type.
+account.jl account_unsure: [isvarargtype(f)] -> true
+    Implied: `unwrapva` gives back what is no `Vararg`.
+account.jl account_unsure: u === Union{} -> false
+    Implied: `isdispatchelem(Union{})` holds, so the next line gives the same answer.
+account.jl account_unsure: u === Core.TypeofBottom -> false
+    Implied: `isdispatchelem(Core.TypeofBottom)` holds.
+account.jl account_unsure: v isa DataType -> true
+    Implied: without its variables, a subtype of `Tuple` is a `DataType`.
+account.jl account_unsure: [isvarargtype(p)] -> true
+    Implied, as for the fields of a `PartialStruct`.
+account.jl account_unsure: p isa Type -> true
+    Implied: a parameter of a `Tuple` is a type, a variable or a `Vararg`, and the lines above handle the last two.
+account.jl account_call!: ms !== nothing -> true
+    For the fields of modules, the types are `getproperty`, `Module` and `Symbol`, for which there cannot be too many methods. For `!==` and `>:`
+    there are never more than the limit in this Julia, and the error would be a refusal (A2).
+account.jl account_call!: length(ms) == 1 -> true
+    For the fields of modules, the types are concrete, so there is exactly one method. For `!==` and `>:`, a method of the user is more special than that of
+    `Core`, so it is the first one, and `account_stored` refuses it.
+account.jl account_call!: ms[1].method === ACCOUNT_MODULE_FIELD -> true
+    Implied for a method of the user: `account_stored` refuses it too. Base has only one method for these types.
+account.jl account_call!: length(ops) == 3 -> true
+    Implied: with another number of operands no method is found.
+account.jl account_call!: ms[1].method.module === Core -> true
+    Implied for a method of the user: `account_stored` refuses it too. Base has no methods of these functions.
+account.jl account_methods!: ms === nothing -> false
+    All types are concrete here, for which there are never too many methods. An error would be a refusal (A2).
+account.jl account_methods!: !ms[1].fully_covers -> false
+    Implied: a method that is found for concrete types is right for all of their values.
+account.jl account_methods!: account_fail!(w, i, "A1", "a further method can be called", match.spec_types) -> false
+    Implied: the cases together are the whole type, so each method that is found for it is found for one of them. It is a second look.
+account.jl account_field!: T isa DataType -> true
+    Implied by `isconcretetype(T)`.
+account.jl account_row_method!: r.method === m -> true
+    Implied: the types of a row belong to its method, and lookup finds no other method of Base for them.
+account.jl account_binding: isdefined(ref.mod, ref.name) -> true
+    Implied: `isconst` is `false` for a global that is not defined. If it were not, the error would be a refusal (A2).
+account.jl account_row_names: ref === nothing -> false
+    Implied: `account_row_names` says yes to `nothing`.
+account.jl account_native: haskey(seen, y) -> false
+    It only saves time: this happens once, for the first instance.
+account.jl account_native: !isempty(what) -> false
+    The loop would go on, and could only say something else that is wrong.
+account.jl account_native: (what = str("no code for ", x); break) -> true
+    The next line raises an error, which is a refusal (A2).
+account.jl account_native: isempty(what) -> true
+    The loop would go on, and could only say something else that is wrong.
+account.jl account_recursion!: [w.calls[j][1] !== from] -> true
+    It only saves time: the same body is looked at again.
+account.jl account_recursion!: first -> true
+    As the last one.
+account.jl account_recursion!: to.mi !== from.mi -> true
+    Implied: the same types are never replaced by larger ones.
+account.jl account_step: op.dst != 0 -> true
+    Implied: this function matters only for an operation with a result, and the callers test that.
+account.jl account_about!: [x > 0] -> true
+    Only the text of the refusal.
+account.jl account_about!: [x > 0] -> false
+    Only the text of the refusal.
+account.jl account_about!: [x < 0] -> true
+    Only the text of the refusal.
+account.jl account_about!: [x < 0] -> false
+    Only the text of the refusal.
+account.jl account_values!: [!(isempty(ops) || used)] -> false
+    Implied: the other branch does nothing in this case, as `ops` is not empty.
+account.jl account_values!: used -> false
+    Implied, as the last one.
+account.jl account_operand_name!: n == 0 -> false
+    Implied: 0 is never accepted as a name (`x != 0` in `account_about!`), and a literal that can change is refused (A5).
+account.jl account_covers!: [x > 0] -> true
+    Only the text of the refusal.
+account.jl account_covers!: [x > 0] -> false
+    Only the text of the refusal.
+account.jl account_call_values!: t.kind === T_ROW -> true
+    Implied: a ticket for a body or a trusted method has the number 0, which no row has.
+account.jl account_call_values!: row_mode(row, k) === MODE_V -> true
+    Implied for the only row with this lowering: it takes its only operand.
+account.jl account_arguments!: rest -> true
+    Implied: without varargs, the last argument is also the last operand.
+account.jl account_flow!: [tries === nothing] -> false
+    Implied: `gethandler` accepts `nothing`.
+account.jl account_flow!: f.phis[op.idx] == 0 -> false
+    It would add 0, which is not the number of a basic block.
+account.jl account_flow!: next === nothing -> true
+    It only saves time.
+account.jl account_next_in_code: i > n -> false
+    Implied: only statements that exist are put on the list.
+account.jl account_after!: [i <= n] -> true
+    Only the text of the refusal.
+account.jl account_after!: [i <= n] -> false
+    Only the text of the refusal.
+account.jl account_rest!: b.handler == 0 -> false
+    It would add block 0, which `account_after!` ignores.
+account.jl account_rest!: [b.retidx >= 1] -> true
+    It would add 0, which is not the number of a statement.
