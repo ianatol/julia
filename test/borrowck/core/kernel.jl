@@ -13,11 +13,14 @@ if !@isdefined(BorrowCoreTest)
     include("corpus/rows1.jl")
     include("corpus/corpus.jl")
     include("corpus/history.jl")
-include("corpus/progs.jl")
+    include("corpus/progs.jl")
     include("corpus/examples.jl")
     load_core()
 end
 include("default_no.jl")
+# mutants.jl runs this file hundreds of times in one process. It leaves out the few tests after which nearly everything has to be compiled again, or that make thousands of
+# methods; a change that survives is tried with the whole file, in a process of its own
+const FOR_MUTANTS = haskey(ENV, "KERNEL_MUTANTS")
 
 @testset "T1 with rows" begin
     # nothing changes if there are rows
@@ -291,10 +294,14 @@ end
 end
 
 struct UserEither{A,B}; p::Union{A,B}; end
+struct UserLoop; next::Union{UserLoop,Nothing}; end
+mutable struct UserLoopFixed; const next::Union{UserLoopFixed,Nothing}; end
+struct UserNever{T}; x::T; end
+struct UserFlag; b::Bool; end
 
 @testset "--check-bounds=no" begin
     # a process of its own. mutants.jl changes only this one
-    if !haskey(ENV, "KERNEL_MUTANTS")
+    if !FOR_MUTANTS
         script = """
             include($(repr(joinpath(@__DIR__, "core.jl"))))
             BorrowCoreTest.load_core()
@@ -338,6 +345,18 @@ end
         @test kind(T) === k
     end
     @test phrase_of(ask(Any[Expr(:new, foreign)], Any[Any], Any[FNTYPE])) === :new
+    # mutable types of Julia: without fields, and with one that never changes
+    @test kind(Core.eval(Base, :(mutable struct KernelNoField end; KernelNoField))) === BC.K_TRACKED && kind(Core.eval(Base, :(mutable struct KernelConst; const n::Int; end; KernelConst))) === BC.K_SHARED
+    # mutable types of Core
+    core = unique(t for t in (getglobal(Core, n) for n in names(Core; all=true) if isdefinedglobal(Core, n)) if t isa Type && isconcretetype(t) && ismutabletype(t) && !(t <: Type) && t !== String && t !== Symbol && t !== Module)
+    @test length(core) > 10 && all(t -> kind(t) === BC.K_TRACKED, core)
+    @test all(t -> any(i -> !isconst(t, i) || kind(fieldtype(t, i)) === BC.K_TRACKED, 1:fieldcount(t)) || fieldcount(t) == 0, core)
+    # the types of a field that go on forever, and one without a value
+    @test kind(UserLoop) === BC.K_TRACKED && kind(UserLoopFixed) === BC.K_TRACKED && invokelatest(BC.has_pointer, UserLoop) && !invokelatest(BC.has_pointer, UserNever{Union{}})
+    nested(n) = foldl((T, _) -> Tuple{T}, 1:n; init=Int)
+    @test any_bits(nested(8)) && !any_bits(nested(9)) && !any_bits(1)
+    # a `Bool` with other bits than 0 and 1
+    @test invokelatest(BC.literal_ok, reinterpret(UserFlag, 0x01)) && !invokelatest(BC.literal_ok, reinterpret(UserFlag, 0x02))
     # wide and deep types end soon
     deep = foldl((T, _) -> NTuple{8,T}, 1:7; init=Int)
     mixed = foldl((T, _) -> Tuple{T,Int,T,Int}, 1:12; init=Int)
@@ -395,6 +414,7 @@ remove_comparisons() = foreach(m -> m.module in (Core, Base) || Base.delete_meth
 @testset "T2: programs" begin
     remove_comparisons()
     for (what, phrase, right, wrong, call) in PROGRAM_PAIRS
+        FOR_MUTANTS && what == "a comparison of the user" && continue
         calls = !occursin("ARG", call) ? (call, call) : what == "types of a row" ? ("f, (Vector{Int},)", "f, (Array{Int,3},)") : ("f, (Vector{Int},)", "f, (Vector{T},)")
         startswith(call, "f, (S") && (calls = (call, call))
         @testset "$what" begin
@@ -403,7 +423,7 @@ remove_comparisons() = foreach(m -> m.module in (Core, Base) || Base.delete_meth
         end
     end
     remove_comparisons()
-    @testset "another method for the fields of modules" begin
+    FOR_MUTANTS || @testset "another method for the fields of modules" begin
         program = "const X = 1\nf(x::Int) = (Base.identity; x)"
         @test verdict(program, "f, (Int,)") == []
         # it does the same as that of Base
@@ -567,8 +587,10 @@ remove_comparisons() = foreach(m -> m.module in (Core, Base) || Base.delete_meth
         @test verdict(types(201), "f, ()") == [:too_large]
         r = gate(types(201), "f, ()")
         @test any(x -> x.phrase === :too_large, r.ledger.refusals)
-        many_methods = join(("h$i(x::Int) = x" for i in 1:3001), "\n") * "\nf(x::Int) = (" * join(("h$i(x)" for i in 1:3001), "; ") * "; x)"
-        @test verdict(many_methods, "f, (Int,)") == [:too_large]
+        if !FOR_MUTANTS
+            many_methods = join(("h$i(x::Int) = x" for i in 1:3001), "\n") * "\nf(x::Int) = (" * join(("h$i(x)" for i in 1:3001), "; ") * "; x)"
+            @test verdict(many_methods, "f, (Int,)") == [:too_large]
+        end
     end
 end
 
@@ -709,8 +731,10 @@ end
     trusts(source, body) = gate("$source\n@own trusted=because g(x::Int) = ($body; nothing)\nf(x::Int) = (g(x); x)", "f, (Int,)")
     many(n) = join(("h$i(x::Int) = x" for i in 1:n), "\n"), join(("h$i(x)" for i in 1:n), "; ")
     @test trusts(many(20)...).status === :gate
-    r = trusts(many(3001)...)
-    @test BorrowCoreTest.phrases(r) == [:not_readable] && occursin("too much code", only(r.refusals)[3].text)
+    if !FOR_MUTANTS
+        r = trusts(many(3001)...)
+        @test BorrowCoreTest.phrases(r) == [:not_readable] && occursin("too much code", only(r.refusals)[3].text)
+    end
     r = trusts("@generated h(x::Int) = error(\"no code\")", "h(x)")
     @test BorrowCoreTest.phrases(r) == [:not_readable] && occursin("has no code", only(r.refusals)[3].text)
 end
@@ -718,6 +742,214 @@ end
 @testset "`@inbounds` that is never reached" begin
     r = run_check(load_case(Case("dead", :refused, 1, "f, (Vector{Int},)", Symbol[], "", "@borrowck f(v::Vector{Int}) = (throw(1); @inbounds v[1])")), kernel_table(); upto=:gate)
     @test r.status === :refused && BorrowCoreTest.phrases(r) == [:bounds]
+end
+
+##########################
+# Found by mutants.jl    #
+##########################
+
+@testset "why a method cannot be read" begin
+    BC = BorrowCoreTest.CORE[]
+    mod = Module(:KernelReasons)
+    Base.include_string(mod, """
+        using Base: @own, @borrowck
+        @generated generated(x::Int) = :(x)
+        Base.@ccallable kernel_reason_c(x::Int)::Int = x
+        Base.@assume_effects :nothrow promise(x::Int) = x
+        at_call(x::Int) = Base.@assume_effects :nothrow promise(x)
+        nosource(x::Int) = x
+        fine(x::Int) = x
+        """)
+    m(name) = only(invokelatest(methods, invokelatest(getglobal, mod, name)))
+    m(:nosource).source = nothing
+    text(m) = (r = invokelatest(BC.readable, m); r === nothing ? nothing : (r.phrase, last(split(r.text, "audited: "))))
+    @test text(m(:fine)) === nothing
+    @test text(m(:generated)) == (:not_readable, BC.NOT_READABLE_GENERATED)
+    @test text(m(:nosource)) == (:not_readable, BC.NOT_READABLE_NO_SOURCE)
+    @test text(only(methods(isa))) == (:not_readable, BC.NOT_READABLE_NO_SOURCE)     # here there is no field `source`
+    @test text(m(:kernel_reason_c)) == (:not_readable, BC.NOT_READABLE_CCALLABLE)
+    @test text(m(:promise)) == (:not_readable, BC.NOT_READABLE_PROMISE)
+    @test text(m(:at_call)) == (:not_readable, BC.NOT_READABLE_CALL_PROMISE)
+    # below a trusted method, the question is only if there is a promise. Without a source there is none that the compiler could use
+    @test invokelatest(BC.promise_of, m(:nosource)) === nothing && invokelatest(BC.promise_of, only(methods(isa))) === nothing
+    # a method of Julia cannot say that it is to be trusted
+    Core.eval(Base, :(@own trusted=because kernel_test_trusted(x::Int) = x))
+    how(m) = invokelatest(() -> BC.how_to_read(BC.Kernel(Base.get_world_counter()), m))
+    @test endswith(how(only(methods(Base.kernel_test_trusted))).text, BC.NOT_READABLE_TRUSTED)
+    Base.delete_method(only(methods(Base.kernel_test_trusted)))
+    # a statement with `@inbounds` is the fault of the program, but not if it stands in a method of Julia
+    inbounds(m, types) = invokelatest(() -> BC.refusal_inbounds(BC.KFn(BC.FnKey(C.specialize_method(m, types, Core.svec())), 1, nothing), 1)).phrase
+    @test inbounds(m(:fine), m(:fine).sig) === :bounds && inbounds(which(sin, (Float64,)), Tuple{typeof(sin),Float64}) === :form
+end
+
+@testset "statements that are nearly right" begin
+    W, V = Base.Some{Nothing}, UserEmpty
+    # an object of Julia with a field, also if there is only one of this type
+    @test phrase_of(ask(Any[Expr(:new, W, nothing)], Any[W], Any[FNTYPE])) === :new
+    # an object of another kind than a type
+    @test phrase_of(ask(Any[Expr(:new, 1)], Any[Any], Any[FNTYPE])) === :new
+    # the parts of a tuple with a pointer can be read. The pointer itself is tracked
+    @test !is_refused(ask(Any[Expr(:call, getfield, A(2), 1)], Any[Int], Any[FNTYPE, Tuple{Int,Ptr{Int}}]))
+    # only the first operand of `getglobal` can be a module
+    @test phrase_of(ask(Any[Expr(:call, getglobal, KernelModule, KernelModule)], Any[Any], Any[FNTYPE])) === :operand
+    @test ask(Any[Core.GotoNode(1), Core.NewvarNode(Core.SlotNumber(1))], Any[Any, Any], Any[FNTYPE]; idx=2).text |> endswith("NewvarNode")
+    @test ask(Any[Expr(:gc_preserve_begin)], Any[Any], Any[FNTYPE]).text |> endswith("gc_preserve_begin")
+    # the size of a constant that is not a type and not plain
+    @test phrase_of(ask_call(Core.sizeof, Any[K("text")])) === :builtin && !is_refused(ask_call(Core.sizeof, Any[K(Int)]))
+    # the exception as the operand of `isa` without a type
+    @test :builtin in verdict("f(n::Int) = try; n == 5 && throw(n); 1; catch e; isa(e); 2; end", "f, (Int,)")
+end
+
+@testset "audited code" begin
+    BC = BorrowCoreTest.CORE[]
+    get1, call = "f(v::Vector{Int}) = v[1]", "f, (Vector{Int},)"
+    # the globals of a row
+    for (value, known, phrases) in ((sin, true, []), (cos, true, [:closure]), (sin, false, [:closure]))
+        table = change_row(3; globals=[BC.RowGlobal(GlobalRef(Base, :sin), known, value)])
+        r = gate(get1, call; table)
+        @test BorrowCoreTest.phrases(r) == phrases
+        @test (phrases == []) == any(e -> e isa BC.BindingUse && e.ref == GlobalRef(Base, :sin), r.ledger.evidence)
+    end
+    r = gate(get1, call; table=change_row(3; globals=[BC.RowGlobal(GlobalRef(Base, :no_such_name), false, nothing)]))
+    @test BorrowCoreTest.phrases(r) == [] && !(nothing in r.ledger.evidence)
+    @test verdict(get1, call; table=change_row(3; globals=[BC.RowGlobal(GlobalRef(Base, :no_such_name), true, nothing)])) == [:closure]
+    # premises: for the value of an array, for a type that is no concrete one, and for one that nobody knows, also in a handler
+    @test verdict(get1, call; table=change_row(3; premises=Tuple{UInt8,Int}[(BC.P_ANY_BITS, 2)])) == []
+    @test verdict("f(v::Vector{Bool}) = v[1]", "f, (Vector{Bool},)"; table=change_row(3; premises=Tuple{UInt8,Int}[(BC.P_ANY_BITS, 2)])) == [:premise]
+    @test !BC.premise_ok(small_fn(Any[], Any[]), 1, Any[Core.TypeEgal{Vector}], BC.P_ANY_BITS, 1)
+    again = "f(n::Int) = try; n == 5 && throw(n); n; catch; rethrow(); end"
+    @test verdict(again, "f, (Int,)"; table=change_row(15; premises=Tuple{UInt8,Int}[(0x77, 1)])) == [:premise]
+    # Methods of a test with a row for `g`, and `h` below it
+    function below(source)
+        mod = Module(:KernelBelow)
+        Base.include_string(mod, "$source\nf(x::Int) = g(x)")
+        ms(name) = isdefinedglobal(mod, name) ? collect(Method, invokelatest(methods, invokelatest(getglobal, mod, name))) : Method[]
+        g = only(ms(:g))
+        row = invokelatest(BC.mkrow, 1, g, Tuple{g.sig.parameters[1],Any}, BC.L_READ, (:borrow,), :static; below=[ms(:h); ms(:k); which(getproperty, (Module, Symbol))])
+        r = run_check(Base.method_instance(invokelatest(getglobal, mod, :f), (Int,)), BC.RowTable([row], BC.Maker[], BC.Need[]); upto=:gate)
+        r.status === :error && error(r.text)
+        return r
+    end
+    reasons(source) = (r = below(source); Any[(x[3].phrase, last(split(x[3].text, ": "; limit=2))) for x in r.refusals])
+    @test reasons("h(x) = 1\ng(x) = h(x)") == []
+    @test reasons("g(x) = (Core.Intrinsics.have_fma(Float64); 1)") == []
+    @test only(reasons("@generated h(x::Int) = error(\"no code\")\ng(x) = h(x)"))[2] |> startswith("no code for h")
+    # one of two functions, and more combinations of types than there are cases
+    @test reasons("h(x) = 1\nk(x) = 2\ng(x) = (x === 1 ? h : k)(x)") == []
+    @test reasons("h(a, b, c, d, e) = 1\ng(x) = (u = x === 1 ? 0x01 : x; h(u, u, u, u, u))") == []
+    if !FOR_MUTANTS
+        values = ("1", "0x01", "1.0", "'c'", "nothing")
+        calls = vec(["h($(join(xs, ", ")))" for xs in Iterators.product(values, values, values, values, values)])
+        @test reasons("h(a, b, c, d, e) = 1\ng(x) = (" * join(calls[1:2900], "; ") * "; 1)") == []
+        @test only(reasons("h(a, b, c, d, e) = 1\ng(x) = (" * join(calls, "; ") * "; 1)"))[2] |> startswith("too much code")
+    end
+    # a method that calls itself is only looked at once
+    @test reasons("h(x) = x === 1 ? 1 : h(x)\ng(x) = h(x)") == []
+    # the names of C functions
+    named(x, name) = BC.is_foreign_name(x, name)
+    T(xs...) = Expr(:tuple, xs...)
+    @test named(T(QuoteNode(:f)), "f") && named(T(QuoteNode(:f)), "(:f,)") && named(T(QuoteNode(:f), "lib"), BC.str(T(QuoteNode(:f), "lib")))
+    @test !named(T(QuoteNode(:f), "lib"), "f") && !named(T("f"), "f") && !named(T(:f), "f") && !named(T(), "f")
+    @test !named(S(1), "%1") && !named(QuoteNode(:f), ":f") && !named(Expr(:call, QuoteNode(:f)), "f") && !named(T(S(1)), BC.str(T(S(1)))) && !named(A(2), BC.str(A(2)))
+    # the code that the compiler makes for all types, and an operand that is a type
+    @test only(reasons("h(x::Type) = 1\nk(x::Int) = 1\nk(x) = h(Union{})\ng(@nospecialize(x)) = k(x)"))[2] |> startswith("an argument is `Union{}`")
+    vague = "Core.compilerbarrier(:type, Int)::Some"
+    @test only(reasons("const Some = Type{<:Integer}\nh(x) = 1\ng(x) = h($vague)"))[2] |> startswith("a call with a type of which it is not known which one it is")
+    @test only(reasons("const Some = Type{<:Integer}\nh(x) = 1\nk(x::Int) = 1\nk(x) = h($vague)\ng(@nospecialize(x)) = k(x)"))[2] |> contains("does not know the type of what is called in it")
+    # what a call can reach
+    row = only(r for r in kernel_table().rows if r.id == 3)
+    function follow(types...)
+        K = BC.Kernel(Base.get_world_counter())
+        K.ledger = BC.Ledger(K.world, BorrowCoreTest.dummy_key(BC), BC.RowTable())
+        why = BC.follow_case!(K, Tuple{BC.Row,Core.MethodInstance}[], row, Any[types...])
+        return why, K.ledger.evidence
+    end
+    mod = Module(:KernelReached)
+    Base.include_string(mod, "abstract type Callable end\nstruct One <: Callable; end\n(::Callable)(x) = 1\nno_method(x::String) = 1")
+    abstract_, no_method = invokelatest(getglobal, mod, :Callable), typeof(invokelatest(getglobal, mod, :no_method))
+    for F in Any[abstract_, Function, Any, typeof(isa), Core.OpaqueClosure{Tuple{Int},Int}]
+        why, evidence = follow(F, Int)
+        @test startswith(why, "a call of something that is not known") && isempty(evidence)
+    end
+    @test startswith(follow(typeof(+), Any, Any)[1], "a call that can reach more than")
+    @test follow(typeof(+), Union{}) == (nothing, [])
+    # it matters for the answer that there is no method, and that there is one
+    @test [(e.method, e.sig) for e in follow(no_method, Int)[2]] == [(nothing, Tuple{no_method,Int})]
+    @test [e.method for e in follow(typeof(length), Vector{Int})[2]] == [which(length, (Vector{Int},))]
+end
+
+@testset "the code of the compiler" begin
+    # `g` has one code for all types
+    said(source) = [(x[3].phrase, x[3].text) for x in gate("$source\nf(x::Int) = (g(x); 1)", "f, (Int,)").refusals]
+    @test said("h(x) = 1\ng(@nospecialize(x)) = h(1)") == []
+    (phrase, text) = first(said("@generated h(x::Int) = error(\"no code\")\ng(@nospecialize(x)) = h(1)"))
+    @test phrase === :native && occursin("there is no code for h", text)
+    # a method that calls itself is only looked at once
+    @test said("h(x) = x === 1 ? 1 : h(x)\ng(@nospecialize(x)) = h(1)") == []
+    # two instances of a method that call each other
+    @test said("g(x) = x === 1 ? g(1.0) : x === 2.0 ? 1 : g(3)") == []
+    # `Union{}` as an argument, below, only below in the code for all types, and as one of many
+    for g in ("h(x::Type) = 1\nk(x::Int) = 1\nk(x) = h(Union{})\ng(@nospecialize(x)) = k(x)", "h(x::Type) = 1\ng(@nospecialize(x)) = h(Union{})", "h(xs...) = 1\ng(x) = h(1, 2, 3, 4, 5, 6, 7, 8, Union{})")
+        phrase, text = only(said(g))
+        @test phrase === :native && occursin("an argument is `Union{}`", text)
+    end
+    bottom = [(x[3].phrase, x[3].text) for x in gate("g(x::Type) = 1\nf() = (g(Union{}); 1)", "f, ()").refusals]
+    @test length(bottom) == 1 && bottom[1][1] === :native && occursin("an argument is `Union{}`", bottom[1][2])
+    if !FOR_MUTANTS
+        values = ("1", "0x01", "1.0", "'c'", "nothing")
+        calls = vec(["h($(join(xs, ", ")))" for xs in Iterators.product(values, values, values, values, values)])
+        phrase, text = first(said("h(a, b, c, d, e) = 1\ng(@nospecialize(x)) = (" * join(calls, "; ") * "; 1)"))
+        @test phrase === :native && occursin("too much code to look at", text)
+    end
+end
+
+@testset "code that inference cannot read" begin
+    for x in (Expr(:call), Core.GotoNode(99))
+        broken = "g(x::Int) = 1\nlet m = only(methods(g)), s = Base.uncompressed_ir(m); s.code[end] = $(x isa Expr ? "Expr(:call)" : "Core.GotoNode(99)"); m.source = s; end"
+        @test verdict("$broken\nf(x::Int) = (g(x); 1)", "f, (Int,)") == [:inference]
+    end
+end
+
+# A trusted method does not speak for a promise about effects of what it calls, however it calls it
+@testset "promises below a trusted method" begin
+    said(source, g) = verdict("$source\n@own trusted=because g(x::Int) = ($g; nothing)\nf(x::Int) = (g(x); x)", "f, (Int,)")
+    for (promise, phrases) in (("", []), ("Base.@assume_effects :total ", [:not_readable]))
+        # with elements of `f(x...)` that are not known
+        @test said("$(promise)h(xs::Int...) = 1", "h(Main.VECTOR...)") == phrases
+        # with a builtin function that has the function as an operand
+        @test said("$(promise)h(x::Int) = 1", "invokelatest(h, x)") == phrases
+        # inference looks at more methods than usually, if a function says so
+        many = "abstract type A end\n" * join(("struct T$i <: A; end\n$(i == 20 ? promise : "")h(::T$i; k=1) = 1" for i in 1:20), "\n") * "\nconst TS = A[T20()]"
+        @test said("Base.Experimental.@max_methods 30 function h end\n$many", "h(TS[x])") == phrases
+        P = "struct P; n::Int; end\n$(promise)(p::P)(x::Int) = 1\nconst M = which(P(1), (Int,))"
+        if promise == ""
+            @test said(P, "invoke(P(x), M, 1)") == phrases && said("Base.Experimental.@max_methods 30 function h end\n$many", "h(TS[x]; k=2)") == phrases
+        else
+            # FAULTS of the kernel: `called_methods` leaves out a function that is an object with plain fields, and it asks for the number of methods of `Core.kwcall`,
+            # where inference takes that of the function
+            @test_broken said(P, "invoke(P(x), M, 1)") == phrases
+            @test_broken said(P, "invokelatest(P(x), 1)") == phrases
+            @test_broken said("Base.Experimental.@max_methods 30 function h end\n$many", "h(TS[x]; k=2)") == phrases
+        end
+    end
+    @test said("", "Core._apply_iterate(iterate)") == []
+end
+
+@testset "the entry point" begin
+    BC = BorrowCoreTest.CORE[]
+    # the types of the entry point have to be known
+    @test verdict("f(x) = 1", "f, (Type{<:Integer},)") == [:not_concrete] && verdict("f(x) = 1", "f, (Type,)") == []
+    # the code of a module is no method
+    thunk = ccall(:jl_new_method_instance_uninit, Ref{Core.MethodInstance}, ())
+    thunk.def, thunk.specTypes = @__MODULE__, Tuple{}
+    L = BC.check(Base.get_world_counter(), thunk, BC.RowTable())
+    @test only(only(L.order).refusals).phrase === :not_readable
+end
+
+@testset "the largest number of bodies" begin
+    # the body that is the last one can be called again
+    calls = join(("g(W{$i}())" for i in 1:200), "; ")
+    @test verdict("struct W{N}; end\ng(::W) = 1\nf() = ($calls; g(W{1}()); 1)", "f, ()") == []
 end
 
 @testset "size and words" begin

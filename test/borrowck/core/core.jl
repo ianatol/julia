@@ -18,9 +18,12 @@ const CORE = Ref{Module}()
 Evaluate the core as the module `Base.Compiler.BorrowCore`. `with` replaces files, for example `"gate.jl" => "/tmp/mygate.jl"`.
 It can be called again. Each time it makes a new module with new types, and `CORE[]` is the last one. Functions that use the core
 must run in the latest world, so call them at top level, or with `invokelatest`.
+
+Without an argument, `BORROWCK_CORE_WITH=gate.jl=/tmp/mygate.jl,solve.jl=...` in the environment does the same, to see whether an error in the core is found.
 """
 function load_core(with::Pair{String,String}...)
     dir = COREDIR
+    isempty(with) && (with = core_parts())
     if !isempty(with)
         for (f, _) in with
             f in COREFILES || throw(ArgumentError("load_core: `$f` is not a file of the core"))
@@ -36,6 +39,8 @@ function load_core(with::Pair{String,String}...)
     end
     return CORE[] = invokelatest(getglobal, C, :BorrowCore)::Module
 end
+
+core_parts() = (Pair{String,String}[(p = split(x, '='); String(p[1]) => String(p[2])) for x in eachsplit(get(ENV, "BORROWCK_CORE_WITH", ""), ','; keepempty=false)]...,)
 
 ################
 # Run programs #

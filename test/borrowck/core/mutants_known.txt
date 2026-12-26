@@ -1,0 +1,93 @@
+# Changes of the core that no test can notice, for mutants.jl: the file, the definition, the change, and in the next lines why.
+#
+# "Implied" means that the condition says again what another one makes sure of. It is not needed today, and it is no hole if it is missing. It stays as a second
+# safeguard, or because it makes the next line easier to read.
+
+gate.jl only_accessed: n == 1 -> true
+    Implied: `n` counts how often the statement uses the value. A statement for which `module_access` holds has the module as argument 2, a function as argument 1 and a symbol as argument 3, so it uses a module exactly once.
+gate.jl only_accessed: stmt.args[2] === value -> true
+    Implied by `n == 1` and `module_access`: a module can only be argument 2 there. For a value that is no module, the result of `only_accessed` is not used.
+gate.jl only_inspected: stmt.args[2] === value -> true
+    Implied: the value is an operand of `isa` or `typeof`. If it is not argument 2, it is argument 3 of `isa`, which the next line refuses, or there are too many arguments, which `builtin` refuses.
+gate.jl only_inspected: f === isa -> true
+    Implied: a call of `typeof` with a third argument is refused by `builtin`.
+gate.jl constant_field: x isa Int -> true
+    Implied: `field_ok` has tested with `is_index` that a constant is an `Int` or a `Symbol`.
+gate.jl field_ok: t isa DataType -> true
+    Implied by `isconcretetype(t)`, which only holds for a `DataType`.
+gate.jl field_ok: !is_julia_type(t) -> false
+    Implied: no concrete type of a user is a subtype of `Type`, `SubArray` or `SubString`.
+gate.jl is_checked: o.elt == 0 -> true
+    Implied: an operand with `elt != 0` is an element of a tuple, and `x` is then the tuple. A statement `:boundscheck` is no tuple.
+gate.jl authorize_new: t isa DataType -> true
+    Implied by `isconcretetype(t)`, which only holds for a `DataType`.
+gate.jl authorize_new: T isa DataType -> true
+    Implied by `isconcretetype(T)`, which only holds for a `DataType`.
+gate.jl authorize_call!: match !== nothing -> true
+    Julia has a method for exactly these types, so a match is always found, unless somebody deletes that method. Then the next condition throws an error, which is no yes.
+gate.jl authorize_call!: [length(ops) == 3] -> true
+    Implied: `only_match` looks for a method for all operands, and the method `m` only takes two.
+gate.jl intrinsic_ok: nargs >= 1 -> true
+    Implied: each rule has its own number of arguments, which is tested before an argument is used.
+gate.jl intrinsic_ok: to !== nothing -> true
+    Implied by `isconcretetype(to)`.
+gate.jl only_match: !r.ambig -> true
+    Implied for types that are known exactly, which all callers test: if there is one method that is better than all others, then an ambiguity between the others does not count, and if there is none, `findall` does not return exactly one method. (`the ambiguous methods` in kernel.jl)
+gate.jl only_match: match.fully_covers -> true
+    Implied for types that are known exactly: a method takes a value of such a type always or never. The two other callers compare the method with one that takes everything.
+gate.jl all_concrete: t !== Union{} -> true
+    Implied: `Tuple{types...}` throws an error for `Union{}` before this is asked, so the program is not accepted. No program is known in which inference leaves such a statement.
+gate.jl add_widened!: has_instance(todo, wide) -> false
+    It only saves time: an instance that is there twice is looked at twice.
+gate.jl growing_recursion: i == j -> false
+    It only saves time: bodies of a method that has only one body are looked at too.
+gate.jl growing_recursion: L.order[j].key.mi.def !== m -> false
+    It only saves time, as the last one.
+gate.jl growing_recursion: alone -> false
+    It only saves time, as the last one.
+gate.jl is_larger: from === to -> false
+    Implied: `limit_type_size` gives a type back that is not larger than the one it is compared with.
+gate.jl called_methods: length(ops) >= 2 -> true
+    Implied: the loop over the operands from the second one on does nothing if there is none.
+gate.jl inferred_matches: [f === nothing] -> false
+    Implied: with `nothing` for the function, `get_max_methods` gives the same as without a function.
+gate.jl check: [r === nothing] -> true
+    It only looks for a further refusal in a program that is refused already.
+gate.jl check: [isempty(fn.refusals)] -> true
+    It only looks for a further refusal in a body that is refused already.
+gate.jl check: [!refused(L)] -> true
+    It only looks for a further refusal in a program that is refused already.
+kinds.jl kind: t isa Type -> false
+    Implied: `widenconst` gives a type back as it is.
+kinds.jl kind: t isa DataType -> true
+    Implied by `isconcretetype(t)`, which only holds for a `DataType`.
+kinds.jl kind: t <: Union{Builtin,IntrinsicFunction} -> false
+    Implied: `IntrinsicFunction` is a primitive type, which the line above handles, and the type of a builtin function has no fields, so it is `K_SHARED` by a later line.
+kinds.jl kind: moduleroot(t.name.module) === Core -> false
+    Implied for this Julia: all mutable types of `Core` have a field that can change, one that is tracked, or no fields. `mutable types of Core` in kernel.jl tests this.
+kinds.jl kind: ismutabletype(t) -> true
+    Implied: `isconst` is true for each field of an immutable type.
+kinds.jl kind: isfieldatomic(t, i) -> false
+    Implied: only fields that are not `const` can be atomic, and the line above handles them.
+kinds.jl kind: fieldtype(t, i) === fieldtype(t, i - 1) -> false
+    It only saves time: the same type is looked at again.
+kinds.jl kind: k === K_TRACKED -> false
+    It only saves time: nothing is larger than `K_TRACKED`.
+kinds.jl has_pointer: fieldtype(t, i) === fieldtype(t, i - 1) -> false
+    It only saves time, as in `kind`.
+kinds.jl any_bits: fieldtype(t, i) === fieldtype(t, i - 1) -> false
+    It only saves time, as in `kind`.
+kinds.jl is_pointer: t isa DataType -> true
+    Implied by `isconcretetype(t)`.
+kinds.jl any_bits: t isa DataType -> true
+    Implied: `allocatedinline(t)` holds, and `Union` is handled, so it is a concrete `DataType`.
+kinds.jl any_bits: isconcretetype(t) -> true
+    Implied, as the last one.
+kinds.jl literal_ok: !ismutabletype(t) -> true
+    Implied by the last line: a new object of a mutable type is never `===` to another one.
+tables.jl named: Base.isdefined(m, name) -> true
+    This Julia has all names of the lists.
+tables.jl CONVERSIONS: ConversionRule(Core.Intrinsics.bitcast, Char, UInt32, S_EQUAL): S_EQUAL -> S_ANY
+    Implied: `Char` and `UInt32` have the same size.
+tables.jl CONVERSIONS: ConversionRule(Core.Intrinsics.bitcast, UInt32, Char, S_EQUAL): S_EQUAL -> S_ANY
+    Implied, as the last one.

@@ -191,12 +191,14 @@ for a in ARGS
     startswith(a, "--table=") && (ENV["BORROWCK_CORE_TABLE"] = a[9:end])
 end
 table_name() = get(ENV, "BORROWCK_CORE_TABLE", "audit")
+# Records that have to be stale here, because the setup of the test has another method: `BORROWCK_STALE=14`. No others may be, and these have to be
+const STALE_RECORDS = parse.(Int, split(get(ENV, "BORROWCK_STALE", ""), ','; keepempty=false))
 const CORE_TABLES = IdDict{Module,Any}()
 function make_core_table(BC::Module)
     name, why = table_name(), Any[]
     path = name == "audit" ? joinpath(BorrowCoreTest.TREE, "base", "borrowck_audit.jl") : abspath(name)
     table = BC.row_table(BC.read_records(path), Base.get_world_counter(), why)
-    isempty(why) || error("records without a row in $path:\n", join(why, "\n"))
+    sort!(Int[first(w) for w in why]) == STALE_RECORDS || error("records without a row in $path:\n", join(why, "\n"))
     isempty(table.rows) && error("no records in $path")
     return table
 end

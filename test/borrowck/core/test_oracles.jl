@@ -21,13 +21,21 @@
         broken = Int[]
         n = 0
         for k in 1:20
-            d = Dict{Int,Int}()
-            threw, _ = with_failure(k, sizehint!, d, 100)
+            s = C.InstructionStream(2)
+            threw, _ = with_failure(k, resize!, s, 100)
             threw || (n = k - 1; break)
-            what = improper(d)
-            what === nothing || (push!(broken, k); println("  sizehint!(::Dict, 100), allocation $k failed: ", what))
+            what = improper(s)
+            what === nothing || (push!(broken, k); println("  resize!(::InstructionStream, 100), allocation $k failed: ", what))
         end
-        @test n > 0 && !isempty(broken)     # `rehash!`
+        # it makes one list after the other larger. If the first one fails, nothing has happened yet
+        @test n >= 5 && !(1 in broken) && !isempty(broken)
+        # `rehash!` had this error too, and must not get it back
+        for k in 1:20
+            d = Dict{Int,Int}(1 => 1)
+            threw, _ = with_failure(k, sizehint!, d, 100)
+            @test improper(d) === nothing
+            threw || break
+        end
         # and an ordinary function
         @test with_failure(1, vcat, [1], [2])[1]
         @test !with_failure(100, vcat, [1], [2])[1]
@@ -83,8 +91,8 @@
         @test :not_new in kinds(claim(push!, P, [:mut, :mut], [1, 1], :new))
         U = Tuple{typeof(first_unchecked),Vector{Int},Int}
         @test :unchecked in kinds(claim(first_unchecked, U, [:borrow, :value], [1, 0], :none))
-        S = Tuple{typeof(sizehint!),Dict{Int,Int},Int}
-        @test :broken_by_failure in kinds(claim(sizehint!, S, [:mut, :value], [1, 0], 1))
+        S = Tuple{typeof(resize!),C.InstructionStream,Int}
+        @test :broken_by_failure in kinds(claim(resize!, S, [:mut, :value], [1, 0], 1))
         O = Tuple{typeof(Base.unchecked_oneto),Int}
         @test :improper in kinds(claim(Base.unchecked_oneto, O, [:value], [0], :none))
     end

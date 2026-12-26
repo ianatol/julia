@@ -1,7 +1,7 @@
 # The evidence that does not rest on the checker itself: oracles, conformance of rows, and fuzzers.
 #
-#     julia test/borrowck/core/evidence.jl [oracles] [rows] [calls] [overloads] [signatures] [programs] [behaviour] [methods] [setups]
-#         [--checker=new|old] [--seed=N] [--n=N] [--quick] [--verbose] [--all-bodies] [--table=audit|rows1|PATH]
+#     julia test/borrowck/core/evidence.jl [oracles] [rows] [calls] [overloads] [forms] [signatures] [programs] [behaviour] [methods] [setups]
+#         [--checker=new|old] [--seed=N] [--n=N] [--quick] [--verbose] [--all-bodies] [--image=PATH] [--table=audit|rows1|PATH]
 #
 # With `--checker=new`, the default, nothing may be found. With `--checker=old` the checker of the running Julia is asked, and the test is that each fuzzer finds the
 # bugs that this checker is known to have (`KNOWN_OLD`). This only makes sense with a Julia that has the old checker. What an oracle can see is tested by planted cases in
@@ -9,7 +9,7 @@
 
 using Test
 include("load.jl")
-load_core(core_parts()...)
+load_core()
 
 const TESTS = filter(!startswith("--"), ARGS)
 const VERBOSE = "--verbose" in ARGS
@@ -105,6 +105,16 @@ const KNOWN_OLD = (
         println("overloads: ", stats)
         judge(findings, QUICK ? KNOWN_OLD.overloads[1:7] : KNOWN_OLD.overloads)
     end
+    wants("forms") && !OLD && @testset "T6: ways to call" begin
+        table = EVIDENCE_TABLE[]
+        @test sort!([c.id for c in ROW_CALLS]) == sort!(vcat([r.id for r in table.rows], [m.id for m in table.makers]))
+        findings, accepted, stats = test_forms(table; seed=SEED, rows=[c.id for c in ROW_CALLS if !QUICK || c.id % 8 == 3], io=LOG)
+        for (form, _) in FORMS
+            println("  ", rpad(form, 10), " accepted for ", count(yes -> form in yes, values(accepted)), " of ", length(accepted), " rows")
+        end
+        println("forms: ", stats)
+        judge(findings, [])
+    end
     wants("signatures") && @testset "T10: signatures" begin
         findings, accepted, refused, unsupported = fuzz_signatures(number(1000); seed=SEED)
         println("signatures: $accepted accepted, $refused refused, of these $unsupported as unsupported")
@@ -130,6 +140,6 @@ const KNOWN_OLD = (
         judge(findings, KNOWN_OLD.methods)
     end
     wants("setups") && @testset "T11: setups" begin
-        judge(test_setups(; cases=QUICK ? HISTORY[1:20] : HISTORY), [])
+        judge(test_setups(; cases=QUICK ? HISTORY[1:20] : HISTORY, image=option("--image=", "")), [])
     end
 end

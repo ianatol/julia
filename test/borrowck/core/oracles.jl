@@ -331,6 +331,13 @@ function invariant(d::Dict)
     return nothing
 end
 
+# The statements of the compiler, five lists for the same positions
+function invariant(s::C.InstructionStream)
+    n = length(s.stmt)
+    length(s.type) == length(s.info) == length(s.flag) == n && length(s.line) == 3n ? nothing :
+        "an InstructionStream with $n statements, $(length(s.type)) types, $(length(s.info)) infos, $(length(s.flag)) flags and $(length(s.line)) numbers of lines"
+end
+
 ############
 # O-method #
 ############

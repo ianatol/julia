@@ -6,11 +6,11 @@ using Serialization
 const JOBS = Dict{Symbol,Function}()        # name => function of an item, which returns a `Dict{Symbol,Any}` of plain values
 
 """
-    run_jobs(job, items; timeout=60, flags=``) -> Vector{Dict{Symbol,Any}}
+    run_jobs(job, items; timeout=60, flags=``, env=()) -> Vector{Dict{Symbol,Any}}
 
 `:died` in a result says how the process ended (`"timeout"` or the signal), and `:stderr` has what was written there for this item.
 """
-function run_jobs(job::Symbol, items::Vector; timeout::Real=60, flags::Cmd=``, julia::Cmd=Base.julia_cmd())
+function run_jobs(job::Symbol, items::Vector; timeout::Real=60, flags::Cmd=``, julia::Cmd=Base.julia_cmd(), env=())
     dir = mktempdir()
     results = Dict{Symbol,Any}[]
     serialize(joinpath(dir, "items"), (job, items, CHECKER[]))
@@ -18,7 +18,7 @@ function run_jobs(job::Symbol, items::Vector; timeout::Real=60, flags::Cmd=``, j
     while length(results) < length(items)
         k = length(results) + 1
         err = joinpath(dir, "stderr$k")
-        p = run(pipeline(`$exe --startup-file=no $flags $(joinpath(@__DIR__, "child.jl")) $dir $k`; stdin=devnull, stdout=devnull, stderr=err); wait=false)
+        p = run(pipeline(addenv(`$exe --startup-file=no $flags $(joinpath(@__DIR__, "child.jl")) $dir $k`, env...); stdin=devnull, stdout=devnull, stderr=err); wait=false)
         started, read_until = false, 0
         since = time()
         while true
