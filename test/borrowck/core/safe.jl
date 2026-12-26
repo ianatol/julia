@@ -6,7 +6,7 @@ using Test
     @test allunique([c.id for c in cases])
     failed = run_cases(cases, TABLE, STAGE; upto=UPTO, io=VERBOSE)
     UPTO === :all && for (c, why) in failed
-        haskey(KNOWN_REFUSALS, c.id) && println("known refusal: ", c.id, ": ", KNOWN_REFUSALS[c.id][2])
+        haskey(known_refusals(), c.id) && println("known refusal: ", c.id, ": ", known_refusals()[c.id][2])
     end
-    @test [c.id => why for (c, why) in failed if !(UPTO === :all && haskey(KNOWN_REFUSALS, c.id) && (startswith(why, "not accepted: Report: refused") || startswith(why, "not accepted: Report: violations")))] == []
+    @test [c.id => why for (c, why) in failed if !(UPTO === :all && haskey(known_refusals(), c.id) && (startswith(why, "not accepted: Report: refused") || startswith(why, "not accepted: Report: violations")))] == []
 end

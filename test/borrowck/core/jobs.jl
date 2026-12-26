@@ -58,7 +58,7 @@ end
 function child_main(dir::String, from::Int)
     job, items, checker = deserialize(joinpath(dir, "items"))
     CHECKER[] = checker
-    checker === :new && (EVIDENCE_TABLE[] = stage1_table())
+    checker === :new && (EVIDENCE_TABLE[] = core_table())
     touch(joinpath(dir, "started"))
     for k in from:length(items)
         r = try

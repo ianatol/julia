@@ -186,3 +186,21 @@ end
 
 "The rows and makers of stage 1 for the module of the core that was loaded last"
 stage1_table() = (BC = BorrowCoreTest.CORE[]; get!(() -> invokelatest(make_stage1_table, BC), STAGE1_TABLES, BC))
+
+# `core_table()` is what programs are checked with: the audited records in base/borrowck_audit.jl. `--table=rows1`, or `BORROWCK_CORE_TABLE=rows1` in the environment, takes
+# the test data instead, and `--table=PATH` another file of records. The environment is how the processes of jobs.jl get it.
+for a in ARGS
+    startswith(a, "--table=") && (ENV["BORROWCK_CORE_TABLE"] = a[9:end])
+end
+table_name() = get(ENV, "BORROWCK_CORE_TABLE", "audit")
+const CORE_TABLES = IdDict{Module,Any}()
+function make_core_table(BC::Module)
+    name, why = table_name(), Any[]
+    path = name == "audit" ? joinpath(BorrowCoreTest.TREE, "base", "borrowck_audit.jl") : abspath(name)
+    table = BC.row_table(BC.read_records(path), Base.get_world_counter(), why)
+    isempty(why) || error("records without a row in $path:\n", join(why, "\n"))
+    isempty(table.rows) && error("no records in $path")
+    return table
+end
+"The rows and makers that programs are checked with, for the module of the core that was loaded last"
+core_table() = table_name() == "rows1" ? stage1_table() : (BC = BorrowCoreTest.CORE[]; get!(() -> invokelatest(make_core_table, BC), CORE_TABLES, BC))

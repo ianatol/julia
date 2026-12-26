@@ -312,3 +312,7 @@ const PROGS = Case[
 # Not accepted, although the plan counts them for stage 1: the phrase of the refusal, and the cause. See interface.md, "Known refusals"
 const KNOWN_REFUSALS = Dict(
     "s_zip" => (:signature, "`zip(v, w)` puts both arrays into one object that is the result of a call, so `v` and `w` are linked"))
+# The same for the audited records only. With the test data of rows1.jl these programs are accepted
+const AUDIT_REFUSALS = Dict(
+    "s_some" => (:types, "`pairs(v)` calls `axes` for a `OneTo{Int}`, and record 9 is only for arrays, as nobody has audited more"))
+known_refusals() = table_name() == "rows1" ? KNOWN_REFUSALS : merge(KNOWN_REFUSALS, AUDIT_REFUSALS)

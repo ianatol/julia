@@ -475,6 +475,9 @@ row_findings(results) = [(c.name, kind, detail, call) for (c, f) in results for 
 
 Errors that a reader of a row could make: `mut` written as `borrow`, `into` forgotten, a result that is called new, a premise that is forgotten. Each has to be found by `test_claim`,
 or has to be in the list of what is not tested.
+
+A row that says that nothing changes, or that the result has no reference, cannot be made stronger. For these the claim stays, and the method is replaced by one that does the
+same and then breaks it: this is the claim of a reader who has overlooked a store or a result.
 """
 function planted_claims(c::Claim)
     r = Tuple{String,Claim}[]
@@ -486,8 +489,53 @@ function planted_claims(c::Claim)
         if c.groups[i] > 0 && c.groups[i] != i
             push!(r, ("argument $i without into", with(; groups=Int[j == i ? i : c.groups[j] for j in eachindex(c.groups)])))
         end
+        c.modes[i] === :move && c.ret === :new && push!(r, ("argument $i as borrow", with(; modes=Symbol[j == i ? :borrow : c.modes[j] for j in eachindex(c.modes)])))
     end
     c.ret isa Int && push!(r, ("result as new", with(; ret=:new)))
     isempty(c.any_bits) || push!(r, ("without ANY_BITS", with(; any_bits=Int[])))
+    if c.ret === :static && c.method !== nothing
+        spoiled(what, g) = for ts in Any[planted_types(c, g)]
+            ts === nothing || push!(r, (what, Claim(c.name, g, nothing, ts, c.modes, c.groups, c.ret, c.any_bits)))
+        end
+        for i in eachindex(c.modes)
+            c.modes[i] === :borrow || continue
+            spoiled("a method that returns argument $i", ReturnsArgument{i}())
+            spoiled("a method that changes argument $i", ChangesArgument{i}())
+        end
+        any(==(:borrow), c.modes) || spoiled("a method that returns an array", ReturnsArray())
+        c.types <: Tuple{Type{StepRange{Int,Int}},Vararg{Any}} && spoiled("a method that makes an improper object", MakesImproper())
+    end
     return r
 end
+
+# The argument `i` of a row is argument `i` of these too. They do not call the method of the row: what it does is known to be right, and only the error matters
+struct ReturnsArgument{i}; end
+@noinline (::ReturnsArgument{i})(args...) where i = getfield(args, i)
+struct ChangesArgument{i}; end
+@noinline (::ChangesArgument{i})(args...) where i = (a = getfield(args, i); a isa Array && setfield!(a, :size, map(zero, size(a))); nothing)
+struct ReturnsArray; end
+@noinline (::ReturnsArray)(args...) = [length(args)]
+struct MakesImproper; end
+@eval @noinline (::MakesImproper)(start::Int, step::Int, stop::Int) = $(Expr(:new, StepRange{Int,Int}, :start, 0, :stop))
+
+# The types of the row, for `g` in place of its method
+function planted_types(c::Claim, g)
+    us = Any[]
+    for U in Base.uniontypes(c.types)
+        vars, S = TypeVar[], U
+        while S isa UnionAll
+            push!(vars, S.var)
+            S = S.body
+        end
+        S = Tuple{typeof(g),S.parameters[2:end]...}
+        push!(us, foldr(UnionAll, vars; init=S))
+    end
+    return Union{us...}
+end
+
+# Rows for which no planted error can be found, and why
+const UNTESTED_ROWS = Dict(
+    "15 rethrow" => "it has no argument and does not return, so there is nothing to see",
+    "17 drop!" => "it does nothing with its argument and returns `nothing`. That the argument is given up is only a rule for the caller",
+    "20 _borrowck_guard" => "only with `--table=rows1`: it has no argument, and there the result is `:none`",
+    "21 _borrowck_unchecked" => "it has no argument and does not return, so there is nothing to see")

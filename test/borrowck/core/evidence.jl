@@ -1,7 +1,7 @@
 # The evidence that does not rest on the checker itself: oracles, conformance of rows, and fuzzers.
 #
 #     julia test/borrowck/core/evidence.jl [oracles] [rows] [calls] [overloads] [signatures] [programs] [behaviour] [methods] [setups]
-#         [--checker=new|old] [--seed=N] [--n=N] [--quick] [--verbose] [--all-bodies]
+#         [--checker=new|old] [--seed=N] [--n=N] [--quick] [--verbose] [--all-bodies] [--table=audit|rows1|PATH]
 #
 # With `--checker=new`, the default, nothing may be found. With `--checker=old` the checker of the running Julia is asked, and the test is that each fuzzer finds the
 # bugs that this checker is known to have (`KNOWN_OLD`). This only makes sense with a Julia that has the old checker. What an oracle can see is tested by planted cases in
@@ -18,7 +18,7 @@ option(key, default) = (i = findlast(startswith(key), ARGS); i === nothing ? def
 const SEED = parse(Int, option("--seed=", "1"))
 CHECKER[] = Symbol(option("--checker=", "new"))
 const OLD = CHECKER[] === :old
-OLD || (EVIDENCE_TABLE[] = stage1_table())
+OLD || (EVIDENCE_TABLE[] = core_table())
 const LOG = VERBOSE ? stdout : nothing
 wants(t) = isempty(TESTS) || t in TESTS
 number(default) = parse(Int, option("--n=", string(QUICK ? default ÷ 10 : default)))
@@ -77,13 +77,20 @@ const KNOWN_OLD = (
         judge(row_findings(results), [])
         # and with errors in the rows. Not each of them can be seen, but the ones that cannot have to be known
         planted = OLD ? [] : [(c, what, bad) for (c, _) in results for (what, bad) in planted_claims(c)]
-        n = 0
+        n, tested = 0, Set{String}()
         for (c, what, bad) in planted
             f = in_fixed_world(test_claim, bad)
-            isempty(f.findings) ? println("  planted error NOT found: ", c.name, ": ", what) : (n += 1)
+            LOG === nothing || println("  ", c.name, ": ", what, ": ", join(unique(first.(keys(f.findings))), ", "))
+            isempty(f.findings) ? println("  planted error NOT found: ", c.name, ": ", what) : (n += 1; push!(tested, c.name))
         end
-        isempty(planted) || println("rows: $n of $(length(planted)) planted errors found")
-        @test isempty(planted) || n > 0
+        if !OLD
+            println("rows: $n of $(length(planted)) planted errors found, $(length(tested)) of $(length(cs)) rows have one")
+            # each row has an error that would be found, or it is known that there is none
+            for c in cs
+                c.name in tested || println("  untested: ", c.name, ": ", get(UNTESTED_ROWS, c.name, "NOT KNOWN WHY"))
+            end
+            @test setdiff(Set(c.name for c in cs), tested, keys(UNTESTED_ROWS)) == Set{String}()
+        end
     end
     wants("calls") && @testset "calls by themselves" begin
         items = OLD ? old_calls("get!") : Any[r.method.name in (:getindex, :setindex!, :iterate) ? getglobal(Base, r.method.name) : Base.unwrap_unionall(first(Base.uniontypes(r.types))).parameters[1] |>

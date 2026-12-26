@@ -1,6 +1,6 @@
 # All parts of the core together:
 #
-#     julia test/borrowck/core/joined.jl [--measure]
+#     julia test/borrowck/core/joined.jl [--measure] [--table=audit|rows1|PATH]
 #
 # 1. How far each safe program of stage 1 gets: the gate, the solver, `verify` and the accounting audit. A measurement, not a condition: the programs that are
 #    refused are listed here with their cause. What must hold is that no program is an internal error, and that the first and the second looks agree.
@@ -23,7 +23,7 @@ function measure(io::IO, title::String, cases)
     count_ = Dict(s => 0 for s in STEPS)
     println(io, "\n", title)
     for c in cases
-        r = run_check(load_case(c), stage1_table())
+        r = run_check(load_case(c), core_table())
         count_[r.status] += 1
         r.status === :accepted && continue
         why = r.status === :refused ? unique(string(x[1] isa Method ? "$(x[1].name) at $(basename(string(x[1].file))):$(x[1].line): " : "", first(x[3].text, 150)) for x in r.refusals) :
@@ -50,11 +50,11 @@ end
 @testset "all parts together" begin
     for c in vcat(PROGS, EXAMPLES, HISTORY)
         c.expect === :elsewhere && continue
-        r = run_check(load_case(c), stage1_table())
+        r = run_check(load_case(c), core_table())
         @test (c.id, r.status) == (c.id, r.status in (:error, :unsolved, :accounting) ? :never : r.status)
         c.stage == 1 && c.expect === :accepted || continue
-        if haskey(KNOWN_REFUSALS, c.id)
-            @test (c.id, [BorrowCoreTest.phrases(r); BorrowCoreTest.rules(r)]) == (c.id, [KNOWN_REFUSALS[c.id][1]])
+        if haskey(known_refusals(), c.id)
+            @test (c.id, [BorrowCoreTest.phrases(r); BorrowCoreTest.rules(r)]) == (c.id, [known_refusals()[c.id][1]])
         else
             @test (c.id, r.status) == (c.id, :accepted)
         end
@@ -63,13 +63,13 @@ end
 
 # A type that contains itself has no parts, and the checker does not look for them forever
 @testset "types that contain themselves" begin
-    r = run_check(load_case(Case("recursive", :accepted, 1, "f, (Base.ImmutableDict{Any,Any},)", Symbol[], "", "@borrowck f(d::Base.ImmutableDict{Any,Any}) = isdefined(d, :parent) ? 1 : 2")), stage1_table())
+    r = run_check(load_case(Case("recursive", :accepted, 1, "f, (Base.ImmutableDict{Any,Any},)", Symbol[], "", "@borrowck f(d::Base.ImmutableDict{Any,Any}) = isdefined(d, :parent) ? 1 : 2")), core_table())
     @test r.status === :accepted
 end
 
 # What `M.x` and `@isdefined(T)` mean, from the program to the answer
 @testset "globals of modules, and type parameters" begin
-    ask(source, call="f, (Int,)") = (r = run_check(load_case(Case("joined", :may, 1, call, Symbol[], "", source)), stage1_table()); (r.status, [BorrowCoreTest.phrases(r); BorrowCoreTest.rules(r)]))
+    ask(source, call="f, (Int,)") = (r = run_check(load_case(Case("joined", :may, 1, call, Symbol[], "", source)), core_table()); (r.status, [BorrowCoreTest.phrases(r); BorrowCoreTest.rules(r)]))
     head = "module Data; const n, list, inner = 2, [1], (1, [2]); variable = 1; end\n"
     @test ask(head * "@borrowck f(i::Int) = i + Data.n") == (:accepted, [])
     @test ask(head * "@borrowck f(i::Int) = i + getglobal(Data, :n)") == (:accepted, [])
@@ -118,7 +118,7 @@ const ERRORS = [
 
 with_field(r, field::Symbol, value) = typeof(r)((k === field ? value : getfield(r, k) for k in fieldnames(typeof(r)))...)
 function with_rows(change)
-    BC, t = BorrowCoreTest.CORE[], stage1_table()
+    BC, t = BorrowCoreTest.CORE[], core_table()
     return change === identity ? t : BC.RowTable(map(change, t.rows), t.makers, t.needs)
 end
 
@@ -159,7 +159,7 @@ end
     @test count(test, text) == 1
     path = joinpath(mktempdir(), "gate.jl")
     write(path, replace(text, test => "true || return"))
-    check_all() = invokelatest(looks, source, "f, (Int,)", stage1_table())
+    check_all() = invokelatest(looks, source, "f, (Int,)", core_table())
     for wrong in (false, true)
         wrong ? load_core("gate.jl" => path) : load_core()
         @test check_all() == (:solved, [], [])

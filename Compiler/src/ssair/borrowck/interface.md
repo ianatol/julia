@@ -107,7 +107,7 @@ t = RowTable([r], Maker[], Need[])
 ```
 
 `mkrow` takes the notation of the records, in which argument 1 is the first one after the called object. In a `Row`, position 1 is the called object. `test/borrowck/core/corpus/rows1.jl` has the rows and makers of
-stage 1 as test data (`stage1_table()`). They are not audited.
+stage 1 as test data (`stage1_table()`). They are not audited. `core_table()` in the same file is the table of the audited records in `base/borrowck_audit.jl`, see Tests.
 
 * `row_mode(r, i)`, `row_group(r, i)`: for operand `i`, also for varargs.
 * `L_READ` needs `ret` `RET_STATIC` or `RET_NONE`, and `L_RELEASE` needs `RET_NONE`. `L_MOVE` has one argument with `MODE_V`, and `ret` is `RET_NEW`.
@@ -328,6 +328,18 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
 
 * `s_zip`: `zip(v, w)` returns one object that refers to both arrays, and a call returns at most one region. So `v` and `w` get into one region, which is the violation `signature` for `@borrowck f(v, w)`. With `w=into(v)` in the signature the program is
   accepted.
+* `s_some`: `pairs(v)` calls `axes` for a `OneTo{Int}`. Record 9 is only for arrays, as only these were audited, and a method with a row is not read for other types.
+
+## Known holes
+
+Found by the second readers of the records of stage 1. They are in the kernel, and a record cannot close them. **As long as they are open, `accepted` is no proof for a program in which a type is an argument.**
+
+* `dispatch_type` says `Type{X}` for a constant type `X`, but dispatch uses `Core.TypeEgal{X}`. For `f(x::T) where T`, the kernel reads `f(X)` with `T = Type{X}`, and what runs has `T = DataType`. So a branch on `T` is read on the wrong side.
+* For an operand that is not constant and has the inferred type `Type{X}`, for example a field, inference itself makes the same mistake, and the type of the result is wrong. `all_concrete`, `is_exact_call` and `account_known` accept such an operand. A program without
+  `unsafe` code that crashes is accepted. (In the records, `vect` and `Enumerate` are limited to types that are not a type of a type for this reason.)
+
+`closed` does not look for methods at a call that is `listed` as `:dynamic`. Only the audit (A4) finds a method of a user there, for example `getproperty(::Type{UInt64}, ::Symbol)` below `reinterpret`. And the audit refuses `has_free_typevars`, so a closure that captures a type is refused,
+although record 14 is for it.
 
 ## Tests
 
@@ -335,13 +347,16 @@ Each of these is run by itself: `joined.jl` (all parts together, and an error fo
 
 `julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
 
+`T7`, `T8`, `joined.jl` and `evidence.jl` use the audited records. `--table=rows1` takes the test data instead, and `--table=PATH` another file of records (or `BORROWCK_CORE_TABLE` in the environment, which is how the processes that these tests start get it). The other tests are about
+single parts of the core, and always use the test data. `evidence.jl rows` compares what each method does with its row, also with errors in the rows; `UNTESTED_ROWS` in `rows.jl` has the rows for which no error can be found in this way.
+
 | author of | uses |
 |:--|:--|
 | the gate | `small_fn(stmts, types; argtypes)` and `authorize!` for one statement; `T1`; `TICKET_LEDGERS` has the tickets of small programs; `T7` and `T8` with `--upto=gate` |
 | lowering and solver | `ticket_ledger(e)` is the input, `expected_solution(e)` what has to come out; `op_ledger(e)` is an input for `solve!` alone; `T8` with `--upto=solve` |
 | `verify.jl` | `solutions`: a right and a wrong solution for each rule; `solved_ledger(e)` is a whole input |
 | `account.jl` | `solved_ledger(e)`, where all operations have their statement |
-| records | `rows1.jl` shows what has to come out |
+| records | `rows1.jl` has the same methods as test data |
 
 Solutions are written as text there. This is a notation for tests, that of `../borrowck_format.md` without its header, region 0, tokens and pointers:
 
