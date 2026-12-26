@@ -2990,7 +2990,12 @@ end
 
 Compiler.load_irshow!()
 
-function show(io::IO, src::CodeInfo; debuginfo::Symbol=:source)
+function show(io::IO, src::CodeInfo; debuginfo::Union{Nothing,Symbol}=nothing)
+    if IRShow.irformat(io) === :explicit
+        IRShow.show_ir_explicit(io, src; debuginfo=something(debuginfo, get(io, :debuginfo, :source)::Symbol))
+        return
+    end
+    debuginfo = something(debuginfo, :source)
     # Fix slot names and types in function body
     print(io, "CodeInfo(")
     lambda_io::IOContext = io

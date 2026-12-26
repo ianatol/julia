@@ -9,8 +9,12 @@ using Base, Core.IR
 import Base: show
 using Base: isexpr, prec_decl, show_tuple_as_call, show_unquoted, with_output_color
 using .Compiler: ALWAYS_FALSE, ALWAYS_TRUE, BasicBlock, CFG, CachedMethodTable,
-    DebugInfoStream, EMPTY_SPTYPES, Effects, IRCode, IncrementalCompact, InferenceResult,
-    InferenceState, InvalidIRError, LimitedAccuracy, NativeInterpreter, Refined, StmtRange,
+    DebugInfoStream, EMPTY_SPTYPES, Effects, IRCode, IR_FLAG_CONSISTENT, IR_FLAG_EFFECT_FREE,
+    IR_FLAG_EFIIMO, IR_FLAG_INACCESSIBLEMEM_OR_ARGMEM, IR_FLAG_INBOUNDS, IR_FLAG_INLINE, IR_FLAG_NOINLINE,
+    IR_FLAG_NORTCALL, IR_FLAG_NOTHROW, IR_FLAG_NOUB, IR_FLAG_REFINED, IR_FLAG_RESET_SAFE, IR_FLAG_RSIIMO,
+    IR_FLAG_TERMINATES, IR_FLAG_UNUSED, IncrementalCompact, InferenceResult,
+    InferenceState, InstructionStream, InvalidIRError, LimitedAccuracy, NativeInterpreter,
+    NewNodeInfo, NewNodeStream, NewSSAValue, OldSSAValue, Refined, StmtRange,
     Timings, VarState, argextype, block_for_inst, compute_basic_blocks, edge_debuginfo,
     get_ci_abi, get_ci_mi, has_prev_debuginfo, prev_debuginfo, scan_ssa_use!,
     singleton_type, source_location, sptypes_from_meth_instance, widenconst
@@ -38,6 +42,8 @@ function maybe_argextype(
     src::Union{IRCode,IncrementalCompact,CodeInfo},
     sptypes::Vector{VarState},
 )
+    # `argextype` prints an error for any other expression, which are not valid as an argument
+    isa(x, Expr) && !(x.head in (:static_parameter, :boundscheck, :copyast)) && return nothing
     return try
         argextype(x, src, sptypes)
     catch err
@@ -87,6 +93,26 @@ function builtin_call_has_dispatch(
         return true
     end
     return false
+end
+
+# Classify what is statically known about the callee of a `:call` expression
+function call_kind(stmt::Expr, code::Union{IRCode,CodeInfo,IncrementalCompact}, sptypes::Vector{VarState})
+    ft = maybe_argextype(stmt.args[1], code, sptypes)
+    f = singleton_type(ft)
+    if isa(f, Core.IntrinsicFunction)
+        return :intrinsic
+    elseif isa(f, Core.Builtin)
+        return builtin_call_has_dispatch(f, stmt.args, code, sptypes) ? :dynamic_builtin : :builtin
+    elseif ft === nothing
+        # This should only happen when, e.g., printing a call that targets
+        # an out-of-bounds SSAValue or similar
+        # (i.e. under normal circumstances, dead code)
+        return :unknown
+    elseif widenconst(ft) <: Core.Builtin
+        return :dynamic_builtin
+    else
+        return :dynamic
+    end
 end
 
 function print_stmt(io::IO, idx::Int, @nospecialize(stmt), code::Union{IRCode,CodeInfo,IncrementalCompact},
@@ -161,23 +187,15 @@ function print_stmt(io::IO, idx::Int, @nospecialize(stmt), code::Union{IRCode,Co
         print(io, ")")
         # TODO: if we have a CodeInstance, should we print that rettype info here, which may differ (wider or narrower than the ssavaluetypes)
     elseif isexpr(stmt, :call) && length(stmt.args) >= 1 && label_dynamic_calls
-        ft = maybe_argextype(stmt.args[1], code, sptypes)
-        f = singleton_type(ft)
-        if isa(f, Core.IntrinsicFunction)
+        kind = call_kind(stmt, code, sptypes)
+        if kind === :intrinsic
             printstyled(io, "intrinsic "; color = :light_black)
-        elseif isa(f, Core.Builtin)
-            if builtin_call_has_dispatch(f, stmt.args, code, sptypes)
-                printstyled(io, "dynamic builtin "; color = :yellow)
-            else
-                printstyled(io, "  builtin "; color = :light_black)
-            end
-        elseif ft === nothing
-            # This should only happen when, e.g., printing a call that targets
-            # an out-of-bounds SSAValue or similar
-            # (i.e. under normal circumstances, dead code)
-            printstyled(io, "  unknown "; color = :light_black)
-        elseif widenconst(ft) <: Core.Builtin
+        elseif kind === :builtin
+            printstyled(io, "  builtin "; color = :light_black)
+        elseif kind === :dynamic_builtin
             printstyled(io, "dynamic builtin "; color = :yellow)
+        elseif kind === :unknown
+            printstyled(io, "  unknown "; color = :light_black)
         else
             printstyled(io, "  dynamic "; color = :yellow)
         end
@@ -379,7 +397,13 @@ function compute_ir_line_annotations(code::Union{IRCode,CodeInfo})
     return (loc_annotations, loc_methods, loc_lineno)
 end
 
-Base.show(io::IO, code::Union{IRCode, IncrementalCompact}) = show_ir(io, code)
+function Base.show(io::IO, code::Union{IRCode, IncrementalCompact})
+    if irformat(io) === :explicit
+        show_ir_explicit(io, code)
+    else
+        show_ir(io, code)
+    end
+end
 
 # A line_info_preprinter for disabling line info printing
 lineinfo_disabled(::IO, _linestart::String, _idx::Int) = ""
@@ -1144,6 +1168,971 @@ function show_ir(io::IO, compact::IncrementalCompact, config::IRShowConfig=defau
     end
 
     finish_show_ir(io, uncompacted_cfg, config)
+end
+
+## Explicit IR format ##
+
+# The default (`:pretty`) format relies on alignment, box-drawing characters and color to
+# convey information, which makes it hard to consume for anything but a human looking at a
+# terminal. The `:explicit` format instead spells out everything as plain text, with one
+# self-contained line per statement. See "Printing IR in an explicit format" in
+# `doc/src/devdocs/ssair.md` for a description.
+
+const irformat_modes = [:pretty, :explicit]
+const default_irformat = Ref{Symbol}(:pretty)
+
+function irformat(io::IO)
+    format = get(io, :irformat, :default)
+    format === :default && (format = default_irformat[])
+    format in irformat_modes && return format::Symbol
+    throw(ArgumentError("`irformat` must be one of the following: $(join([repr(mode) for mode in irformat_modes], ", "))"))
+end
+
+# The printer is used to debug the compiler, so it has to cope with IR that is broken: It must
+# neither throw nor leave out anything, and point out what is invalid instead.
+
+# Evaluate `f`, or describe the error if it throws
+function explicit_guard(f, what)
+    try
+        return f()
+    catch err
+        err isa InterruptException && rethrow()
+        return string("<", what, " failed: ", nameof(typeof(err)), ">")
+    end
+end
+
+# The maximum length of a single value in the output, unless `:limit => false` is set
+const EXPLICIT_VALUE_LIMIT = 1000
+
+function print_explicit_text(io::IO, str::String)
+    len = length(str)
+    if get(io, :limit, false)::Bool && len > EXPLICIT_VALUE_LIMIT
+        print(io, first(str, EXPLICIT_VALUE_LIMIT), "<+", len - EXPLICIT_VALUE_LIMIT, " characters>")
+    else
+        print(io, str)
+    end
+end
+
+# Environment variables are not part of the code, and often contain secrets. Any object that contains
+# `ENV` shows all of them, with one per line.
+function explicit_sprint(f, io::IO, @nospecialize(x))
+    str = sprint(f, x; context=io)
+    '=' in str && '\n' in str && !isempty(Base.ENV) || return str
+    return replace(str, sprint(show, Base.ENV) => "<Base.EnvDict>")
+end
+
+explicit_error(@nospecialize(x)) = "showing a $(nameof(typeof(x)))"
+
+# How a value is shown is up to its type, so make sure that it can neither break the structure
+# of the output nor terminate it.
+function explicit_value(f, io::IO, @nospecialize(x))
+    str = explicit_guard(() -> explicit_sprint(f, io, x), explicit_error(x))
+    all(isprint, str) && return str
+    # control characters, line separators, invalid characters, etc.
+    return sprint() do io
+        for c in str
+            isprint(c) ? print(io, c) : escape_string(io, string(c))
+        end
+    end
+end
+
+print_explicit_value(f, io::IO, @nospecialize(x)) = print_explicit_text(io, explicit_value(f, io, x))
+print_explicit_const(io::IO, @nospecialize(x)) =
+    print_explicit_text(io, sprint(show_explicit_const, x, Any[]; context=io))
+print_explicit_type(io::IO, @nospecialize(x)) =
+    print_explicit_text(io, sprint(show_explicit_type, x, Any[]; context=io))
+
+# Whether the output `str` for `x` identifies its type, unlike e.g. that of a `BigInt`
+function has_identifying_show(@nospecialize(x), str::String)
+    isa(x, Union{Module,Method,MethodInstance,CodeInstance,LineNumberNode,GlobalRef,Array,Memory}) && return true
+    m = which(show, Tuple{IO, typeof(x)})
+    return (Base.unwrap_unionall(m.sig)::DataType).parameters[3] === Any ||
+        (m.module === Base && (isa(x, Function) ||
+            (isempty(typeof(x).parameters) && startswith(str, string(nameof(typeof(x)), "(")))))
+end
+
+# Print a constant such that it can neither be mistaken for a constant of another type, nor for
+# a reference or any other part of the output.
+function show_explicit_const(io::IO, @nospecialize(x), ancestors::Vector{Any})
+    if isa(x, Union{Int8,Int16,Int32,Int64,Int128}) && !isa(x, Int)
+        print(io, typeof(x), "(", x, ")")
+    elseif isa(x, Union{Float16,Float32,Float64}) && isnan(x) && x !== typeof(x)(NaN)
+        bits = reinterpret(Base.uinttype(typeof(x)), x)
+        print(io, "reinterpret(", typeof(x), ", ", repr(bits), ")")
+    elseif isa(x, Union{Nothing,Missing,Bool,Int,UInt8,UInt16,UInt32,UInt64,UInt128,Float16,Float32,Float64,Char,String,Symbol})
+        print(io, explicit_value(show, io, x))
+    elseif isa(x, Union{Type,Core.TypeofVararg,Core.Const,Core.PartialStruct})
+        # inference replaces unreachable statements by a `Core.Const` of the statement
+        show_explicit_type(io, x, ancestors)
+    elseif isa(x, Union{SSAValue,SlotNumber,Argument})
+        print(io, "Core.", nameof(typeof(x)), "(", getfield(x, 1), ")")
+    elseif isa(x, QuoteNode)
+        print(io, "QuoteNode(")
+        show_explicit_const(io, x.value, ancestors)
+        print(io, ")")
+    elseif isa(x, Union{GotoNode,GotoIfNot,ReturnNode,EnterNode,PhiNode,PhiCNode,PiNode,UpsilonNode,NewvarNode})
+        # as a constant, this does not refer to the statements and basic blocks of the surrounding code
+        enter_explicit(io, x, ancestors) || return nothing
+        print(io, "Core.", nameof(typeof(x)), "(")
+        for i = 1:nfields(x)
+            i == 1 || print(io, ", ")
+            if !isdefined(x, i)
+                print(io, "undef")
+                continue
+            end
+            val = getfield(x, i)
+            if isa(val, Vector{Any})
+                print(io, "Any[")
+                for j = 1:length(val)
+                    j == 1 || print(io, ", ")
+                    isassigned(val, j) ? show_explicit_const(io, val[j], ancestors) : print(io, "undef")
+                end
+                print(io, "]")
+            else
+                show_explicit_const(io, val, ancestors)
+            end
+        end
+        print(io, ")")
+        pop!(ancestors)
+    elseif isa(x, Base.EnvDict)
+        print(io, "<Base.EnvDict>") # see `explicit_sprint`
+    elseif isa(x, Expr)
+        print_explicit_expr((io, x) -> show_explicit_const(io, x, ancestors), io, x, ancestors)
+    elseif isa(x, Tuple)
+        print(io, "(")
+        for i = 1:length(x)
+            i == 1 || print(io, ", ")
+            show_explicit_const(io, x[i], ancestors)
+        end
+        print(io, length(x) == 1 ? ",)" : ")")
+    elseif isa(x, Core.SimpleVector)
+        print(io, "svec(")
+        for i = 1:length(x)
+            i == 1 || print(io, ", ")
+            isassigned(x, i) ? show_explicit_const(io, x[i], ancestors) : print(io, "undef")
+        end
+        print(io, ")")
+    else
+        shown = true
+        str = try
+            explicit_sprint(show, io, x)
+        catch err
+            err isa InterruptException && rethrow()
+            shown = false
+            string("<", explicit_error(x), " failed: ", nameof(typeof(err)), ">")
+        end
+        if !shown || (all(isprint, str) && !occursin(r"%-?\d| ; ", str) &&
+                      explicit_guard(() -> has_identifying_show(x, str), "") === true)
+            print(io, str)
+        else
+            print(io, "<")
+            show_explicit_type(io, typeof(x), ancestors)
+            print(io, " ", repr(str), ">")
+        end
+    end
+    nothing
+end
+
+# This is limited to not overflow the stack
+const EXPLICIT_MAX_DEPTH = 1000
+
+# Whether `x` can be visited. If so, it is added to `ancestors`.
+function enter_explicit(io::Union{IO,Nothing}, @nospecialize(x), ancestors::Vector{Any})
+    msg = any(y -> y === x, ancestors) ? "<cyclic expression>" :
+          length(ancestors) >= EXPLICIT_MAX_DEPTH ? "<expression nested too deeply>" : nothing
+    msg === nothing && return (push!(ancestors, x); true)
+    io === nothing || print(io, msg)
+    return false
+end
+
+function print_explicit_expr(print_arg, io::IO, ex::Expr, ancestors::Vector{Any})
+    enter_explicit(io, ex, ancestors) || return nothing
+    print(io, "Expr(")
+    print(io, explicit_value(show, io, ex.head))
+    for i = 1:length(ex.args)
+        print(io, ", ")
+        isassigned(ex.args, i) ? print_arg(io, ex.args[i]) : print(io, "undef")
+    end
+    print(io, ")")
+    pop!(ancestors)
+    nothing
+end
+
+function show_explicit_type(io::IO, @nospecialize(type), ancestors::Vector{Any})
+    if type === UNDEF
+        print(io, "undef")
+    elseif isa(type, Core.Const)
+        print(io, "Core.Const(")
+        show_explicit_const(io, type.val, ancestors)
+        print(io, ")")
+    elseif isa(type, Core.PartialStruct) && !any(x -> x === type, ancestors)
+        push!(ancestors, type)
+        print(io, "Core.PartialStruct(")
+        show_explicit_type(io, type.typ, ancestors)
+        print(io, ", ", explicit_value(show, io, type.undefs), ", Any[")
+        for i = 1:length(type.fields)
+            i == 1 || print(io, ", ")
+            show_explicit_type(io, isassigned(type.fields, i) ? type.fields[i] : UNDEF, ancestors)
+        end
+        print(io, "])")
+        pop!(ancestors)
+    elseif isa(type, Union{Type,TypeVar,Core.TypeofVararg,Core.PartialStruct,Core.PartialOpaque,Core.InterConditional}) ||
+           typeof(type).name.module === parentmodule(IRCode)
+        print(io, explicit_value(print, io, type))
+    else # not a valid type
+        show_explicit_const(io, type, ancestors)
+    end
+    nothing
+end
+
+# These are printed even if they are not defined
+const UNDEF_BLOCK = BasicBlock(StmtRange(1, 0))
+
+function explicit_cfg(blocks::Vector{BasicBlock}, index::Vector{Int}=Int[])
+    all(i -> isassigned(blocks, i), 1:length(blocks)) && return CFG(blocks, index)
+    return CFG(BasicBlock[isassigned(blocks, i) ? blocks[i] : UNDEF_BLOCK for i in 1:length(blocks)], index)
+end
+
+struct ExplicitNewNode
+    idx::Int                    # the number of the node
+    info::NewNodeInfo
+    stream::InstructionStream   # `stream[stream_idx]` is the node itself
+    stream_idx::Int
+    pending::Bool               # whether this is from `compact.pending_nodes`
+end
+
+# Append the nodes `inds` of `nodes`, which are numbered starting from `offset + 1`
+function add_explicit_new_nodes!(list::Vector{ExplicitNewNode}, nodes::NewNodeStream, inds, offset::Int, pending::Bool=false)
+    for i in inds
+        push!(list, ExplicitNewNode(offset + i, nodes.info[i], nodes.stmts, i, pending))
+    end
+    # N.B.: this is stable, so the nodes at the same position are kept in order
+    return sort!(list, by = node -> (node.info.pos, node.info.attach_after))
+end
+
+mutable struct ExplicitIRPrinter
+    const code::Union{IRCode,CodeInfo,IncrementalCompact}
+    # An `IncrementalCompact` has two sections, `:compacted` and `:uncompacted`, which number their
+    # statements and basic blocks independently. Otherwise, there only is a `:main` section.
+    const section::Symbol
+    const cfg::CFG
+    const sptypes::Vector{VarState}
+    const nvars::Int
+    const new_nodes::Vector{ExplicitNewNode}
+    const codelocs # ::Union{Nothing,DebugInfo,DebugInfoStream}
+    const label_dynamic_calls::Bool
+    const warntype::Bool
+    const used::BitSet
+    const files::Vector{Pair{Symbol,String}} # the paths in locations and how these are shortened
+    # the statement that is currently printed
+    pending::Bool
+    const invalid::Vector{String}
+    const ancestors::Vector{Any}
+end
+function ExplicitIRPrinter(code, section::Symbol, cfg::CFG, sptypes::Vector{VarState}, nvars::Int,
+                           new_nodes::Vector{ExplicitNewNode}, codelocs;
+                           label_dynamic_calls::Bool=true, warntype::Bool=false,
+                           files::Vector{Pair{Symbol,String}}=Pair{Symbol,String}[])
+    return ExplicitIRPrinter(code, section, cfg, sptypes, nvars, new_nodes, codelocs,
+                             label_dynamic_calls, warntype, BitSet(), files, false, String[], Any[])
+end
+
+# Determine the section and number that a reference refers to. If it refers to a statement that
+# has been compacted into something else, return the replacement instead.
+function resolve_explicit_ref(p::ExplicitIRPrinter, @nospecialize(ref::Union{SSAValue,OldSSAValue,NewSSAValue}))
+    compact = p.code
+    if !isa(compact, IncrementalCompact)
+        return isa(ref, SSAValue) ? (:main, ref.id) : (:unknown, ref.id)
+    end
+    if isa(ref, NewSSAValue)
+        return (:compacted, ref.id < 0 ? length(compact.result) - ref.id : ref.id)
+    elseif isa(ref, SSAValue) && (p.section === :compacted || p.pending)
+        # N.B.: The nodes in `compact.pending_nodes` already use the new numbering
+        return (:compacted, ref.id)
+    end
+    is_compacted(compact, ref.id) || return (:uncompacted, ref.id)
+    val = renamed_value(compact, ref.id)
+    if isa(val, SSAValue)
+        return (:compacted, val.id)
+    elseif isa(val, NewSSAValue)
+        return resolve_explicit_ref(p, val)
+    elseif isa(val, OldSSAValue) || val === UNDEF
+        return (:uncompacted, ref.id)
+    end
+    return Some{Any}(val)
+end
+
+function is_valid_explicit_ref(p::ExplicitIRPrinter, section::Symbol, id::Int)
+    code = p.code
+    if section === :main
+        return 1 <= id <= _nstmts(code) + length(p.new_nodes)
+    elseif section === :compacted
+        nresult = length(code.result)
+        return 1 <= id < code.result_idx || nresult < id <= nresult + length(code.new_new_nodes)
+    elseif section === :uncompacted
+        return !is_compacted(code, id) &&
+            1 <= id <= length(code.ir.stmts) + length(code.ir.new_nodes) + length(code.pending_nodes)
+    end
+    return false
+end
+
+function print_explicit_ref(io::IO, p::ExplicitIRPrinter, valid::Bool, ref::String)
+    valid || ref in p.invalid || push!(p.invalid, ref)
+    print(io, ref)
+end
+
+# This follows the Julia syntax: In a call, `:x` is a symbol, which is a `QuoteNode` in the IR,
+# while an `Expr` is written like a call to its constructor, where `:x` is a plain `Symbol`.
+function print_explicit_operand(io::IO, p::ExplicitIRPrinter, @nospecialize(x), in_expr::Bool=false)
+    if isa(x, Expr)
+        print_explicit_expr((io, x) -> print_explicit_operand(io, p, x, true), io, x, p.ancestors)
+        if isexpr(x, :static_parameter, 1) && isassigned(x.args, 1) && has_sptypes(p.code)
+            i = x.args[1]
+            i isa Int && 1 <= i <= length(p.sptypes) || push!(p.invalid, i isa Int ? "static_parameter $i" : "static_parameter")
+        end
+    elseif isa(x, Union{SSAValue,OldSSAValue,NewSSAValue})
+        ref = resolve_explicit_ref(p, x)
+        if ref isa Some
+            print_explicit_operand(io, p, ref.value, in_expr)
+        else
+            section, id = ref
+            str = section === p.section ? "%$id" : "$section.%$id"
+            print_explicit_ref(io, p, is_valid_explicit_ref(p, section, id), str)
+        end
+    elseif isa(x, SlotNumber)
+        print_explicit_ref(io, p, 1 <= x.id <= p.nvars, "_$(x.id)")
+    elseif isa(x, Argument)
+        print_explicit_ref(io, p, 1 <= x.n <= p.nvars, "_$(x.n)")
+    elseif isa(x, Core.BindingPartition) || (isa(x, GlobalRef) && all(isprint, string(x.name)))
+        # a `BindingPartition` is what a `GlobalRef` is resolved to
+        print_explicit_value((io, x) -> show_unquoted(io, x, 0, 0), io, x)
+    elseif isa(x, Symbol) && !in_expr
+        print(io, "var", repr(string(x)))
+    elseif isa(x, QuoteNode) && isa(x.value, Symbol) && !in_expr
+        print_explicit_const(io, x.value)
+    else
+        print_explicit_const(io, x)
+    end
+    nothing
+end
+
+# There are no static parameters to refer to in lowered code
+has_sptypes(code::CodeInfo) = code.parent isa MethodInstance
+has_sptypes(::Union{IRCode,IncrementalCompact}) = true
+
+function print_explicit_operands(io::IO, p::ExplicitIRPrinter, args::Vector{Any}, start::Int=1)
+    for i = start:length(args)
+        i == start || print(io, ", ")
+        isassigned(args, i) ? print_explicit_operand(io, p, args[i]) : print(io, "undef")
+    end
+end
+
+# `dest` is the index of a statement in a `CodeInfo`, and that of a basic block otherwise.
+# It has to be one of the `edges` of the current block, otherwise the CFG is inconsistent.
+function print_explicit_target(io::IO, p::ExplicitIRPrinter, dest::Int, edges::Vector{Int})
+    if p.code isa CodeInfo
+        # There is no basic block to refer to if the target does not exist
+        1 <= dest <= _nstmts(p.code) || return print_explicit_ref(io, p, false, "%$dest")
+        dest = block_for_inst(p.cfg, dest)
+    end
+    print_explicit_block_ref(io, p, dest, edges)
+end
+
+function print_explicit_edge(io::IO, p::ExplicitIRPrinter, edge::Int, preds::Vector{Int})
+    if p.code isa CodeInfo
+        # This is the index of the statement that ends the basic block
+        bb_idx = 1 <= edge <= _nstmts(p.code) ? block_for_inst(p.cfg, edge) : 0
+        if bb_idx == 0 || edge != last(p.cfg.blocks[bb_idx].stmts)
+            return print_explicit_ref(io, p, false, "%$edge")
+        end
+    end
+    print_explicit_target(io, p, edge, preds)
+end
+
+function print_explicit_block_ref(io::IO, p::ExplicitIRPrinter, dest::Int, edges::Vector{Int})
+    exists = 1 <= dest <= length(p.cfg.blocks)
+    # Edges get removed ahead of time while compacting, the statements only follow later
+    is_edge = dest in edges || (p.section === :uncompacted && p.code.cfg_transform.cfg_transforms_enabled)
+    print_explicit_ref(io, p, exists && is_edge, "#$dest")
+end
+
+function explicit_call_kind(p::ExplicitIRPrinter, call::Expr)
+    # The numbering of the arguments has to match what the type is looked up in
+    code = p.section === :uncompacted && !p.pending ? p.code.ir : p.code
+    isassigned(call.args, 1) || return "unknown"
+    kind = explicit_guard(() -> call_kind(call, code, p.sptypes), "call_kind")
+    kind isa Symbol || return "unknown"
+    p.label_dynamic_calls || kind === :intrinsic || kind === :builtin || return "call"
+    return kind === :dynamic_builtin ? "dynamic builtin" : string(kind)
+end
+
+function print_explicit_stmt(io::IO, p::ExplicitIRPrinter, @nospecialize(stmt), bb_idx::Int)
+    blocks = p.cfg.blocks
+    preds, succs = checkbounds(Bool, blocks, bb_idx) ? (blocks[bb_idx].preds, blocks[bb_idx].succs) : (Int[], Int[])
+    if isa(stmt, GotoNode)
+        print(io, "goto ")
+        print_explicit_target(io, p, stmt.label, succs)
+    elseif isa(stmt, GotoIfNot)
+        print(io, "goto ")
+        print_explicit_target(io, p, stmt.dest, succs)
+        print(io, " if not ")
+        print_explicit_operand(io, p, stmt.cond)
+        print(io, " else ")
+        # N.B.: this always is a basic block, even in a `CodeInfo`
+        print_explicit_block_ref(io, p, bb_idx + 1, succs)
+    elseif isa(stmt, ReturnNode)
+        if isdefined(stmt, :val)
+            print(io, "return ")
+            print_explicit_operand(io, p, stmt.val)
+        else
+            print(io, "unreachable")
+        end
+    elseif isa(stmt, EnterNode)
+        print(io, "enter catch=")
+        stmt.catch_dest == 0 ? print(io, "none") : print_explicit_target(io, p, stmt.catch_dest, succs)
+        if isdefined(stmt, :scope)
+            print(io, " scope=")
+            print_explicit_operand(io, p, stmt.scope)
+        end
+    elseif isa(stmt, PhiNode)
+        print(io, "phi(")
+        # These should have the same length
+        for i = 1:max(length(stmt.edges), length(stmt.values))
+            i == 1 || print(io, ", ")
+            edge = i <= length(stmt.edges) ? Int(stmt.edges[i]) : nothing
+            edge === nothing ? print_explicit_ref(io, p, false, "missing edge") :
+            edge == 0 ? print(io, "entry") : print_explicit_edge(io, p, edge, preds)
+            print(io, " => ")
+            i <= length(stmt.values) || print_explicit_ref(io, p, false, "missing value")
+            i <= length(stmt.values) || continue
+            isassigned(stmt.values, i) ? print_explicit_operand(io, p, stmt.values[i]) : print(io, "undef")
+        end
+        print(io, ")")
+    elseif isa(stmt, PhiCNode)
+        print(io, "phic(")
+        print_explicit_operands(io, p, stmt.values)
+        print(io, ")")
+    elseif isa(stmt, UpsilonNode)
+        print(io, "upsilon(")
+        isdefined(stmt, :val) ? print_explicit_operand(io, p, stmt.val) : print(io, "undef")
+        print(io, ")")
+    elseif isa(stmt, PiNode)
+        print(io, "pi(")
+        print_explicit_operand(io, p, stmt.val)
+        print(io, ", ")
+        print_explicit_type(io, stmt.typ)
+        print(io, ")")
+    elseif isexpr(stmt, :(=), 2) && isassigned(stmt.args, 1) && isassigned(stmt.args, 2)
+        print(io, "assign ")
+        print_explicit_operand(io, p, stmt.args[1])
+        print(io, " = ")
+        rhs = stmt.args[2]
+        # there is no control flow and only a single assignment within a statement
+        isa(rhs, Expr) && !isexpr(rhs, :(=)) ? print_explicit_stmt(io, p, rhs, bb_idx) :
+                                               print_explicit_operand(io, p, rhs)
+    elseif isexpr(stmt, :call) && length(stmt.args) >= 1
+        print(io, explicit_call_kind(p, stmt), " ")
+        isassigned(stmt.args, 1) ? print_explicit_operand(io, p, stmt.args[1]) : print(io, "undef")
+        print(io, "(")
+        print_explicit_operands(io, p, stmt.args, 2)
+        print(io, ")")
+    elseif explicit_invokee(stmt) !== nothing && length(stmt.args) >= 2 && isassigned(stmt.args, 2)
+        print(io, isa(stmt.args[1], CodeInstance) ? "invoke " : "dynamic invoke ")
+        print_explicit_operand(io, p, stmt.args[2])
+        print(io, "(")
+        print_explicit_operands(io, p, stmt.args, 3)
+        print(io, ")")
+    else
+        print_explicit_operand(io, p, stmt)
+    end
+    nothing
+end
+
+function explicit_invokee(@nospecialize(stmt))
+    isexpr(stmt, :invoke) && isassigned(stmt.args, 1) || return nothing
+    callee = stmt.args[1]
+    return isa(callee, Union{MethodInstance,CodeInstance}) ? callee : nothing
+end
+
+# Whether the statement can be used as a value, i.e. whether its type is of any interest
+function has_ssa_value(@nospecialize stmt)
+    if isa(stmt, Expr)
+        return !(stmt.head in (:gc_preserve_end, :meta, :leave, :pop_exception, :latestworld))
+    end
+    return !isa(stmt, Union{GotoNode, GotoIfNot, ReturnNode, EnterNode})
+end
+
+# Call `f` on every reference to a statement. Other than `userefs`, this tolerates any malformed
+# statement, and considers all expressions since all of them are printed.
+function foreach_explicit_ref(f, @nospecialize(stmt))
+    if isa(stmt, Union{PhiNode,PhiCNode})
+        foreach_explicit_operands(f, stmt.values)
+    elseif isa(stmt, GotoIfNot)
+        foreach_explicit_operand(f, stmt.cond)
+    elseif isa(stmt, EnterNode)
+        isdefined(stmt, :scope) && foreach_explicit_operand(f, stmt.scope)
+    elseif isa(stmt, Union{ReturnNode,UpsilonNode,PiNode})
+        isdefined(stmt, :val) && foreach_explicit_operand(f, stmt.val)
+    else
+        foreach_explicit_operand(f, stmt)
+    end
+    nothing
+end
+# N.B.: Any of the above are constants if they are an operand, see `show_explicit_const`
+function foreach_explicit_operand(f, @nospecialize(x), ancestors::Vector{Any}=Any[])
+    if isa(x, Union{SSAValue,OldSSAValue,NewSSAValue})
+        f(x)
+    elseif isa(x, Expr)
+        enter_explicit(nothing, x, ancestors) || return nothing
+        foreach_explicit_operands(f, x.args, ancestors)
+        pop!(ancestors)
+    end
+    nothing
+end
+function foreach_explicit_operands(f, args::Vector{Any}, ancestors::Vector{Any}=Any[])
+    for i = 1:length(args)
+        isassigned(args, i) && foreach_explicit_operand(f, args[i], ancestors)
+    end
+end
+
+# Record what is used by the statements in `inds` and the new nodes of `p` in the printers for
+# the sections that these uses refer to.
+function record_explicit_uses!(printers, p::ExplicitIRPrinter, inds::UnitRange{Int})
+    function record(@nospecialize ref)
+        target = resolve_explicit_ref(p, ref)
+        target isa Some && return
+        section, id = target
+        for q in printers
+            q.section === section && is_valid_explicit_ref(q, section, id) && push!(q.used, id)
+        end
+    end
+    code = p.section === :uncompacted ? p.code.ir : p.code
+    p.pending = false
+    for idx in inds
+        foreach_explicit_ref(record, _stmt(code, idx))
+    end
+    for node in p.new_nodes
+        p.pending = node.pending
+        isassigned(node.stream.stmt, node.stream_idx) &&
+            foreach_explicit_ref(record, node.stream.stmt[node.stream_idx])
+    end
+    p.pending = false
+    nothing
+end
+
+function explicit_warntype_note(@nospecialize(type))
+    cls = warntype_type_class(type)
+    return cls === SSA_WARN_TYPE_STRONG ? "unstable" :
+           cls === SSA_WARN_TYPE_MILD ? "small-union" : nothing
+end
+
+# Absolute paths are long and the same for most statements, so only print the last part of them,
+# and list the whole paths at the end. This has to remain unique.
+function explicit_file_name!(files::Vector{Pair{Symbol,String}}, file::Symbol)
+    for (path, name) in files
+        path === file && return name
+    end
+    path = string(file)
+    is_unique(name) = !any(((_, other),) -> other == name, files)
+    dir, name = isabspath(path) ? splitdir(path) : ("", path)
+    isempty(name) && (name = path)
+    while !is_unique(name)
+        parent, last_dir = splitdir(dir)
+        (isempty(last_dir) || parent == dir) && break
+        dir, name = parent, joinpath(last_dir, name)
+    end
+    unique_name, n = name, 1
+    while !is_unique(unique_name)
+        n += 1
+        unique_name = "$name<$n>"
+    end
+    push!(files, file => unique_name)
+    return unique_name
+end
+
+function explicit_location(p::ExplicitIRPrinter, @nospecialize(debuginfo), pc::Int)
+    scopes = buildLineInfoNode(debuginfo, :var"unknown scope", pc)
+    isempty(scopes) && return nothing
+    return "loc=" * join(("$(normalize_method_name(s))@$(explicit_file_name!(p.files, s.file)):$(s.line)" for s in scopes), " -> ")
+end
+
+function print_explicit_files(io::IO, p::ExplicitIRPrinter)
+    for (path, name) in p.files
+        string(path) == name && continue
+        print_explicit_value(print, io, string("file ", repr(name), " = ", repr(string(path))))
+        println(io)
+    end
+end
+
+const EXPLICIT_EFFECT_FLAG_NAMES = Pair{UInt32,String}[
+    IR_FLAG_CONSISTENT  => "consistent",
+    IR_FLAG_EFFECT_FREE => "effect_free",
+    IR_FLAG_NOTHROW     => "nothrow",
+    IR_FLAG_TERMINATES  => "terminates",
+    IR_FLAG_NOUB        => "noub",
+    IR_FLAG_NORTCALL    => "nortcall",
+    IR_FLAG_RESET_SAFE  => "reset_safe"]
+
+const EXPLICIT_FLAG_NAMES = Pair{UInt32,String}[
+    IR_FLAG_INBOUNDS    => "inbounds",
+    IR_FLAG_INLINE      => "inline",
+    IR_FLAG_NOINLINE    => "noinline",
+    IR_FLAG_REFINED     => "refined",
+    # N.B.: This can be out of date, so do not confuse it with the note `unused`
+    IR_FLAG_UNUSED      => "marked_unused",
+    IR_FLAG_EFIIMO      => "effect_free_if_inaccessiblememonly",
+    IR_FLAG_INACCESSIBLEMEM_OR_ARGMEM => "inaccessiblemem_or_argmemonly",
+    IR_FLAG_RSIIMO      => "reset_safe_if_inaccessiblememonly"]
+
+# Most statements have most of the effects, and those they do not have are what prevents an
+# optimization. So list these, but any other flag only if it is set.
+function print_explicit_flags(io::IO, @nospecialize(stmt), flag::Union{Nothing,UInt32})
+    flag === nothing && return print(io, " ; flags=undef")
+    if isa(stmt, Union{GotoNode,GotoIfNot,ReturnNode,EnterNode})
+        # The optimizer only determines these for control flow, see `stmt_effect_flags`
+        relevant = IR_FLAG_CONSISTENT | IR_FLAG_NOTHROW | IR_FLAG_NOUB
+        flag &= ~IR_FLAG_UNUSED # there is no value
+    else
+        relevant = typemax(UInt32)
+    end
+    unproven = String[]
+    for (bit, name) in EXPLICIT_EFFECT_FLAG_NAMES
+        iszero(flag & bit) && !iszero(relevant & bit) && push!(unproven, name)
+        flag &= ~bit
+    end
+    if length(unproven) == length(EXPLICIT_EFFECT_FLAG_NAMES)
+        print(io, " ; unproven=all")
+    elseif !isempty(unproven)
+        print(io, " ; unproven=[", join(unproven, ", "), "]")
+    end
+    names = String[]
+    for (bit, name) in EXPLICIT_FLAG_NAMES
+        iszero(flag & bit) || push!(names, name)
+        flag &= ~bit
+    end
+    iszero(flag) || push!(names, repr(flag))
+    isempty(names) || print(io, " ; flags=[", join(names, ", "), "]")
+    return nothing
+end
+
+function print_explicit_line(io::IO, p::ExplicitIRPrinter, idx::Int, @nospecialize(stmt), @nospecialize(type),
+                             bb_idx::Int, note::Union{Nothing,String}, @nospecialize(debuginfo), pc::Int,
+                             flag::Union{Nothing,UInt32})
+    print(io, "  %", idx)
+    if stmt === UNDEF
+        print(io, " = undef")
+        note === nothing || print(io, " ; ", note)
+        println(io)
+        return nothing
+    end
+    has_value = has_ssa_value(stmt)
+    is_used = idx in p.used
+    if type !== nothing && has_value # there are no types in pre-inference code
+        print(io, " :: ")
+        print_explicit_type(io, type)
+    end
+    empty!(p.invalid)
+    empty!(p.ancestors)
+    # N.B.: This is not expected to fail, but losing a single statement is better than losing all
+    print(io, " = ", explicit_guard("printing this statement") do
+        sprint((io, stmt) -> print_explicit_stmt(io, p, stmt, bb_idx), stmt; context=io)
+    end)
+
+    if p.warntype && is_used && type !== nothing && has_value
+        warning = explicit_warntype_note(type)
+        warning === nothing || print(io, " ; ", warning)
+    end
+    if isa(stmt, Core.Const) && type === Union{}
+        # inference replaces the statements it never reaches
+        print(io, " ; unreached")
+    elseif has_value && !is_used && !isexpr(stmt, :(=))
+        print(io, " ; unused")
+        # see `widen_call_result`
+        type === Any && isexpr(stmt, (:call, :invoke)) && print(io, " ; type may be widened")
+    end
+    note === nothing || print(io, " ; ", note)
+    isempty(p.invalid) || print(io, " ; invalid=[", join(p.invalid, ", "), "]")
+    callee = explicit_invokee(isexpr(stmt, :(=), 2) && isassigned(stmt.args, 2) ? stmt.args[2] : stmt)
+    if callee !== nothing
+        print(io, " ; sig=")
+        print_explicit_type(io, callee isa CodeInstance ? get_ci_abi(callee) : callee.specTypes)
+    end
+    get(io, :irflags, false)::Bool && print_explicit_flags(io, stmt, flag)
+    if debuginfo !== nothing
+        loc = explicit_guard(() -> explicit_location(p, debuginfo, pc), "looking up the location")
+        if loc !== nothing
+            print(io, " ; ")
+            print_explicit_value(print, io, loc)
+        end
+    end
+    println(io)
+    return nothing
+end
+
+_nstmts(code::IRCode) = length(code.stmts)
+_nstmts(code::IncrementalCompact) = length(code.result)
+_nstmts(code::CodeInfo) = length(code.code)
+
+function print_explicit_new_node(io::IO, p::ExplicitIRPrinter, node::ExplicitNewNode, bb_idx::Int)
+    (; stream, stream_idx, info) = node
+    stmt = isassigned(stream.stmt, stream_idx) ? stream.stmt[stream_idx] : UNDEF
+    type = isassigned(stream.type, stream_idx) ? stream.type[stream_idx] : UNDEF
+    p.pending = node.pending
+    print_explicit_line(io, p, node.idx, stmt, type, bb_idx,
+                        string("new=", info.attach_after ? "after" : "before", " %", info.pos),
+                        explicit_codelocs(p.codelocs, stream), stream_idx, get(stream.flag, stream_idx, nothing))
+    p.pending = false
+    nothing
+end
+
+# An `IRCode` stores the locations of its statements separately from what they refer to.
+# N.B.: `ir.debuginfo.codelocs` is only correct for `ir.stmts` if it is not being compacted
+explicit_codelocs(debuginfo, ::InstructionStream) = debuginfo
+function explicit_codelocs(debuginfo::DebugInfoStream, stream::InstructionStream)
+    debuginfo = copy(debuginfo)
+    debuginfo.codelocs = stream.line
+    return debuginfo
+end
+
+function print_explicit_block(io::IO, p::ExplicitIRPrinter, bb_idx::Int)
+    blocks = p.cfg.blocks
+    bb = blocks[bb_idx]
+    bb === UNDEF_BLOCK && return println(io, "#", bb_idx, ": undef")
+    # Predecessor 0 is a virtual edge from outside of the function
+    pred(i) = i == 0 ? (bb_idx == 1 ? "entry" : "exception") : "#$i"
+    print(io, "#", bb_idx, ": preds=[", join((pred(i) for i in bb.preds), ", "),
+              "] succs=[", join(("#$i" for i in bb.succs), ", "), "]")
+    # Every edge has to be stored in both blocks
+    invalid = String[]
+    for i in bb.preds
+        i == 0 || (checkbounds(Bool, blocks, i) && bb_idx in blocks[i].succs) || push!(invalid, "#$i")
+    end
+    for i in bb.succs
+        (checkbounds(Bool, blocks, i) && bb_idx in blocks[i].preds) || push!(invalid, "#$i")
+    end
+    isempty(invalid) || print(io, " ; invalid=[", join(unique!(invalid), ", "), "]")
+    # The blocks have to cover all statements in order. This is only restored after compaction.
+    if p.section === :main
+        start = bb_idx == 1 ? 1 : last(blocks[bb_idx-1].stmts) + 1
+        stop = bb_idx == length(blocks) ? _nstmts(p.code) : max(start, last(bb.stmts))
+        (first(bb.stmts), last(bb.stmts)) == (start, stop) ||
+            print(io, " ; invalid range=%", first(bb.stmts), ":%", last(bb.stmts))
+    end
+    println(io)
+end
+
+# Print the statements `inds` and all new nodes, starting with the basic block `first_bb`.
+# There are no statements in the blocks after `last_bb` yet.
+function print_explicit_stmts(io::IO, p::ExplicitIRPrinter, inds::UnitRange{Int}, first_bb::Int, last_bb::Int)
+    (; cfg, new_nodes) = p
+    nblocks = min(last_bb, length(cfg.blocks))
+    bb_idx = first_bb - 1
+    # N.B.: While compacting, only the end of a block is reliable
+    ends_before(bb, idx) = bb < first_bb || idx > last(cfg.blocks[bb].stmts)
+    function enter_block(idx)
+        while bb_idx < nblocks && ends_before(bb_idx, idx)
+            bb_idx += 1
+            print_explicit_block(io, p, bb_idx)
+        end
+    end
+    code = p.section === :uncompacted ? p.code.ir : p.code
+    stream = code isa IRCode ? code.stmts : code isa IncrementalCompact ? code.result : nothing
+    debuginfo = stream === nothing ? p.codelocs : explicit_codelocs(p.codelocs, stream)
+    flags = stream === nothing ? code.ssaflags : stream.flag
+    next = 1
+    # Print all nodes up to those before resp. after `idx`, including any with an invalid position
+    function flush_new_nodes(idx, attach_after)
+        while next <= length(new_nodes)
+            node = new_nodes[next]
+            (node.info.pos, node.info.attach_after) <= (idx, attach_after) || break
+            enter_block(node.info.pos)
+            print_explicit_new_node(io, p, node, bb_idx)
+            next += 1
+        end
+    end
+    for idx in inds
+        flush_new_nodes(idx, false)
+        enter_block(idx)
+        outside = bb_idx < first_bb || (bb_idx < last_bb && ends_before(bb_idx, idx))
+        print_explicit_line(io, p, idx, _stmt(code, idx), _type(code, idx), bb_idx,
+                            outside ? "outside of any block" : nothing, debuginfo, idx, get(flags, idx, nothing))
+        flush_new_nodes(idx, true)
+    end
+    flush_new_nodes(typemax(Int), true)
+    if last_bb == typemax(Int)
+        while bb_idx < nblocks
+            bb_idx += 1
+            print_explicit_block(io, p, bb_idx)
+        end
+    end
+end
+
+function print_explicit_variable(io::IO, name::String, @nospecialize(type), warntype::Bool=false)
+    print(io, name)
+    if type !== nothing
+        print(io, " :: ")
+        print_explicit_type(io, type)
+        note = type === Union{} && contains(name, " local ") ? "never assigned" :
+               warntype ? explicit_warntype_note(type) : nothing
+        note === nothing || print(io, " ; ", note)
+    end
+    println(io)
+end
+
+function print_explicit_sptypes(io::IO, sptypes::Vector{VarState}, @nospecialize(sig=nothing))
+    for i = 1:length(sptypes)
+        name = "static_parameter $i"
+        if sig isa UnionAll
+            name = string(name, " ", repr(string(sig.var.name)))
+            sig = sig.body
+        end
+        print_explicit_variable(io, name, sptypes[i].typ)
+    end
+end
+
+# The output must not depend on where it is shown
+function explicit_iocontext(io::IO)
+    # N.B.: `:compact => false` is not the default, it also disables the use of type aliases
+    get(io, :compact, false)::Bool && (io = IOContext(io, :compact=>false))
+    # Constants can be arbitrarily large, so shorten them unless told otherwise
+    return IOContext(io, :limit=>get(io, :limit, true), :displaysize=>(24, 80), :color=>false, :SOURCE_SLOTNAMES=>false, :ssa_warn_levels=>nothing, :typeinfo=>Any)
+end
+
+function explicit_debuginfo(io::IO, code::Union{IRCode,CodeInfo}, mode::Symbol=get(io, :debuginfo, :source)::Symbol)
+    return expand_debuginfo_mode(mode) === :none ? nothing : code.debuginfo
+end
+
+function print_explicit_ir_header(io::IO, ir::IRCode)
+    for i = 1:length(ir.argtypes)
+        print_explicit_variable(io, "_$i arg", isassigned(ir.argtypes, i) ? ir.argtypes[i] : UNDEF)
+    end
+    print_explicit_sptypes(io, ir.sptypes)
+end
+
+function show_ir_explicit(io::IO, ir::IRCode)
+    debuginfo = explicit_debuginfo(io, ir)
+    io = explicit_iocontext(io)
+    println(io, "IRCode(")
+    print_explicit_ir_header(io, ir)
+    nodes = add_explicit_new_nodes!(ExplicitNewNode[], ir.new_nodes, 1:length(ir.new_nodes), length(ir.stmts))
+    p = ExplicitIRPrinter(ir, :main, explicit_cfg(ir.cfg.blocks), ir.sptypes, length(ir.argtypes), nodes, debuginfo)
+    inds = 1:length(ir.stmts)
+    record_explicit_uses!((p,), p, inds)
+    print_explicit_stmts(io, p, inds, 1, typemax(Int))
+    print_explicit_files(io, p)
+    print(io, ")")
+end
+
+# `compute_basic_blocks` requires that all statements are defined and all targets exist. Keep
+# the structure of the control flow, but without the edges to targets that do not.
+function explicit_basic_blocks(code::Vector{Any})
+    n = length(code)
+    exists(dest::Int) = 1 <= dest <= n
+    valid = Vector{Any}(undef, n)
+    for i = 1:n
+        stmt = isassigned(code, i) ? code[i] : nothing
+        if isa(stmt, GotoNode) && !exists(stmt.label)
+            stmt = ReturnNode()
+        elseif isa(stmt, GotoIfNot) && !exists(stmt.dest)
+            stmt = i < n ? GotoIfNot(stmt.cond, i + 1) : ReturnNode()
+        elseif isa(stmt, EnterNode) && stmt.catch_dest != 0 && !exists(stmt.catch_dest)
+            stmt = EnterNode(0)
+        end
+        valid[i] = stmt
+    end
+    # any `nothing` at the end is not part of a block otherwise, even if it is a target
+    n > 0 && valid[n] === nothing && (valid[n] = ReturnNode())
+    return compute_basic_blocks(valid)
+end
+
+function show_ir_explicit(io::IO, ci::CodeInfo;
+                          debuginfo::Symbol=get(io, :debuginfo, :source)::Symbol,
+                          rettype=ci.rettype,
+                          label_dynamic_calls::Bool=ci.ssavaluetypes isa Vector{Any},
+                          warntype::Bool=false)
+    di = explicit_debuginfo(io, ci, debuginfo)
+    io = explicit_iocontext(io)
+    parent = ci.parent
+    sptypes = parent isa MethodInstance ? sptypes_from_meth_instance(parent) : EMPTY_SPTYPES
+    println(io, "CodeInfo(")
+    if parent isa MethodInstance
+        print(io, "parent: ")
+        print_explicit_type(io, parent)
+        println(io)
+    end
+    slotnames, slottypes = ci.slotnames, ci.slottypes
+    for i = 1:length(slotnames)
+        name = isassigned(slotnames, i) ? repr(string(slotnames[i])) : "undef"
+        print_explicit_variable(io, string("_", i, i <= ci.nargs ? " arg " : " local ", name),
+                                slottypes isa Vector{Any} && isassigned(slottypes, i) ? slottypes[i] : nothing, warntype)
+    end
+    def = parent isa MethodInstance ? parent.def : nothing
+    print_explicit_sptypes(io, sptypes, def isa Method ? def.sig : nothing)
+    if ci.ssavaluetypes isa Vector{Any}
+        print_explicit_variable(io, "return", rettype, warntype)
+    end
+    p = ExplicitIRPrinter(ci, :main, explicit_basic_blocks(ci.code), sptypes, length(slotnames), ExplicitNewNode[], di;
+                          label_dynamic_calls, warntype)
+    inds = 1:length(ci.code)
+    record_explicit_uses!((p,), p, inds)
+    print_explicit_stmts(io, p, inds, 1, typemax(Int))
+    print_explicit_files(io, p)
+    print(io, ")")
+end
+
+# If CFG transforms are enabled, the edges between the blocks of `compact.ir` are renumbered in
+# place as soon as compaction starts, but its statements are not. Undo that.
+function uncompacted_cfg(compact::IncrementalCompact)
+    cfg = explicit_cfg(compact.ir.cfg.blocks)
+    (; cfg_transforms_enabled, bb_rename_succ, result_bbs) = compact.cfg_transform
+    cfg_transforms_enabled || return cfg
+    old_bb = Dict{Int,Int}(0 => 0)
+    for (old, new) in enumerate(bb_rename_succ)
+        new > 0 && (old_bb[new] = old)
+    end
+    blocks = map(enumerate(cfg.blocks)) do (i, bb)
+        new = get(bb_rename_succ, i, 0)
+        # blocks that are not reachable are not renumbered
+        isassigned(result_bbs, new) && result_bbs[new].succs === bb.succs || return bb
+        return BasicBlock(bb.stmts, Int[get(old_bb, pred, pred) for pred in bb.preds],
+                          Int[get(old_bb, succ, succ) for succ in bb.succs])
+    end
+    return CFG(blocks, cfg.index)
+end
+
+function show_ir_explicit(io::IO, compact::IncrementalCompact)
+    ir = compact.ir
+    debuginfo = explicit_debuginfo(io, ir)
+    io = explicit_iocontext(io)
+    println(io, "IncrementalCompact(")
+    print_explicit_ir_header(io, ir)
+
+    result_cfg = explicit_cfg(compact.cfg_transform.result_bbs)
+    nodes = add_explicit_new_nodes!(ExplicitNewNode[], compact.new_new_nodes, 1:length(compact.new_new_nodes),
+                                    length(compact.result))
+    compacted = ExplicitIRPrinter(compact, :compacted, result_cfg, ir.sptypes, length(ir.argtypes), nodes, debuginfo)
+    compacted_inds = 1:min(compact.result_idx-1, length(compact.result))
+
+    # Unlike the statements, the nodes that are not compacted yet are not in order
+    nodes = add_explicit_new_nodes!(ExplicitNewNode[], ir.new_nodes,
+                                    setdiff(1:length(ir.new_nodes), compacted_new_nodes(compact)), length(ir.stmts))
+    add_explicit_new_nodes!(nodes, compact.pending_nodes, sort(compact.pending_perm),
+                            length(ir.stmts) + length(ir.new_nodes), true)
+    uncompacted = ExplicitIRPrinter(compact, :uncompacted, uncompacted_cfg(compact), ir.sptypes, length(ir.argtypes), nodes, debuginfo;
+                                    files=compacted.files)
+    uncompacted_inds = compact.idx:length(ir.stmts)
+
+    sections = (compacted, uncompacted)
+    record_explicit_uses!(sections, compacted, compacted_inds)
+    record_explicit_uses!(sections, uncompacted, uncompacted_inds)
+
+    println(io, "compacted:")
+    # the end of the active block is not known yet
+    print_explicit_stmts(io, compacted, compacted_inds, 1, compact.active_result_bb)
+    println(io, "uncompacted:")
+    print_explicit_stmts(io, uncompacted, uncompacted_inds, compact.active_bb, typemax(Int))
+    print_explicit_files(io, uncompacted)
+    print(io, ")")
 end
 
 function effectbits_letter(effects::Effects, name::Symbol, suffix::Union{Char, String})

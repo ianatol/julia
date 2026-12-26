@@ -3189,6 +3189,417 @@ let ir = only(Base.code_ircode(x -> (x + 1) * 3, (Int,)))[1]
     @test !occursin(r"%\d+ = +dynamic Main.unused_node", str)
 end
 
+struct ExplicitShowForged end
+Base.show(io::IO, ::ExplicitShowForged) = print(io, "forged\n  %99 = \e[31m\r\u2028\0")
+struct ExplicitShowText
+    str::String
+end
+Base.show(io::IO, x::ExplicitShowText) = print(io, x.str)
+struct ExplicitShowThrows end
+Base.show(::IO, ::ExplicitShowThrows) = error()
+struct ExplicitShowInterrupts end
+Base.show(::IO, ::ExplicitShowInterrupts) = throw(InterruptException())
+
+@testset "explicit IR format" begin
+    explicit(x, args::Pair...) = sprint(show, x; context=IOContext(devnull, :irformat=>:explicit, args...))
+
+    # The structure of the IR has to be recoverable from the text alone
+    function verify_explicit(str, stmts, cfg)
+        lines = split(str, '\n')
+        stmt_lines = filter(startswith("  %"), lines)
+        @test [parse(Int, match(r"^  %(\d+) ", l)[1]) for l in stmt_lines] == 1:length(stmts)
+        headers = filter(startswith('#'), lines)
+        @test length(headers) == length(cfg.blocks)
+        for (i, (l, bb)) in enumerate(zip(headers, cfg.blocks))
+            m = match(r"^#(\d+): preds=\[(.*)\] succs=\[(.*)\]$", l)
+            @test m !== nothing
+            @test parse(Int, m[1]) == i
+            preds = [p == 0 ? (i == 1 ? "entry" : "exception") : "#$p" for p in bb.preds]
+            @test m[2] == join(preds, ", ")
+            @test m[3] == join(("#$s" for s in bb.succs), ", ")
+            # the statements of a block immediately follow its header
+            start = findfirst(==(l), lines)
+            for (n, idx) in enumerate(bb.stmts)
+                @test startswith(lines[start+n], "  %$idx ")
+            end
+        end
+    end
+    function f_explicit(x, n)
+        s = 0
+        for i in 1:n
+            try
+                s += x[i]
+            catch err
+                println("line1\nline2", err)
+            end
+        end
+        return s
+    end
+    for tt in ((Vector{Union{Int,Missing}}, Int), (Vector{Any}, Any))
+        for i = 1:length(Base.Compiler.ALL_PASS_NAMES)
+            ir = only(Base.code_ircode(f_explicit, tt; optimize_until=i))[1]
+            isempty(ir.new_nodes.stmts) || continue
+            verify_explicit(explicit(ir), ir.stmts, ir.cfg)
+        end
+        for optimize in (true, false)
+            src = only(code_typed(f_explicit, tt; optimize))[1]
+            str = explicit(src)
+            verify_explicit(str, src.code, Base.Compiler.compute_basic_blocks(src.code))
+            # color and unicode must not be used to convey any information
+            @test explicit(src, :color=>true) == str
+            @test isascii(str)
+        end
+    end
+    let src = only(code_lowered(f_explicit))
+        str = explicit(src)
+        verify_explicit(str, src.code, Base.Compiler.compute_basic_blocks(src.code))
+        @test occursin("\n_2 arg \"x\"\n", str)
+        @test occursin(r"\n_\d+ local \"s\"\n", str)
+        # calls cannot be classified as dynamic before inference
+        @test occursin(" = call ", str)
+        @test !occursin("dynamic", str)
+        @test occursin("exception]", str)
+    end
+
+    # individual statements
+    @noinline callee_explicit(x) = println(x)
+    function g_explicit(x::T, c) where {T}
+        callee_explicit(x)
+        c && return Base.inferencebarrier(sin)(x)
+        return "a\nb"
+    end
+    let src = only(code_typed(g_explicit, (Int, Bool)))[1]
+        str = explicit(src)
+        @test occursin("\nparent: MethodInstance for ", str)
+        @test occursin("\n_2 arg \"x\" :: $Int\n", str)
+        @test occursin("\nstatic_parameter 1 \"T\" :: Core.Const($Int)\n", str)
+        @test occursin("\nreturn :: Any\n", str)
+        @test occursin(r"\n  %1 :: .+ = invoke .*callee_explicit.*\(_2\) ; unused ; type may be widened ; sig=Tuple\{.*, Int\d+\}\n", str)
+        @test occursin(r"\n  %\d+ = goto #3 if not _3 else #2\n", str)
+        @test occursin(r"\n  %\d+ :: Any = dynamic %\d+\(_2\)\n", str)
+        @test occursin(raw"return \"a\nb\"", str)
+        @test !occursin("loc=", str)
+        # nested in a container
+        @test occursin(str, explicit(src => Any))
+    end
+    let src = only(code_typed(g_explicit, (Int, Bool); debuginfo=:source))[1]
+        @test occursin(r" ; loc=g_explicit@[^\n]*:\d+( -> [^\n]+@[^\n]+:\d+)*\n", explicit(src))
+    end
+
+    # new nodes and invalid references are only distinguished by color otherwise
+    let ir = only(Base.code_ircode(i -> i + 42 == 1 ? 1 : 2, (Int,)))[1]
+        newinst(i) = Core.Compiler.NewInstruction(Expr(:call, GlobalRef(Main, :identity), i), Int)
+        n = length(ir.stmts)
+        Core.Compiler.insert_node!(ir, 1, newinst(1))
+        Core.Compiler.insert_node!(ir, 2, newinst(2), #=attach_after=#true)
+        str = explicit(ir, :debuginfo=>:none)
+        @test occursin("\n  %$(n+1) :: $Int = dynamic Main.identity(1) ; unused ; new=before %1\n  %1 ", str)
+        @test occursin(r"\n  %2 .*\n  %\d+ :: Int\d+ = dynamic Main\.identity\(2\) ; unused ; new=after %2\n", str)
+        @test !occursin("invalid=", str)
+
+        # every node is shown exactly once at any point during compaction
+        nlines(x) = count(startswith("  %"), split(explicit(x), '\n'))
+        compact = Core.Compiler.IncrementalCompact(ir)
+        state = Core.Compiler.iterate(compact)
+        while state !== nothing
+            @test nlines(compact) == n + 2
+            str = explicit(compact)
+            @test occursin("\ncompacted:\n", str) && occursin("\nuncompacted:\n", str)
+            state = Core.Compiler.iterate(compact, state[2])
+        end
+        @test nlines(compact) == n + 2
+
+        ir = Core.Compiler.complete(compact)
+        Core.Compiler.setindex!(ir.stmts[1], Expr(:call, GlobalRef(Main, :identity), Core.SSAValue(999)), :stmt)
+        @test occursin("Main.identity(%999) ; unused ; invalid=[%999]\n", explicit(ir, :debuginfo=>:none))
+    end
+
+    # references between the sections of an `IncrementalCompact`, which are numbered independently
+    let ir = only(Base.code_ircode(x -> (a = x + 1; b = a * 3; b - x), (Int,)))[1]
+        newinst(name, args...) = Core.Compiler.NewInstruction(Expr(:call, GlobalRef(Main, name), args...), Int)
+        Core.Compiler.insert_node!(ir, 1, newinst(:first_node))
+        compact = Core.Compiler.IncrementalCompact(ir)
+        state = Core.Compiler.iterate(compact)
+        state = Core.Compiler.iterate(compact, state[2])
+        n = length(compact.result)
+        old = Core.Compiler.insert_node!(compact, Core.Compiler.OldSSAValue(3), newinst(:pending_node))
+        new = Core.Compiler.insert_node!(compact, Core.SSAValue(1), newinst(:new_node))
+        Core.Compiler.insert_node!(compact, Core.Compiler.OldSSAValue(3), newinst(:user_node, old, new, Core.SSAValue(2)))
+        compacted, uncompacted = split(explicit(compact), "\nuncompacted:\n")
+        @test occursin("\n  %$(n+1) :: $Int = dynamic Main.new_node() ; new=before %1", compacted)
+        @test occursin("\n  %1 :: $Int = dynamic Main.first_node() ; unused", compacted)
+        @test occursin("\n  %2 :: $Int = intrinsic Base.add_int(_2, 1) ; loc=", compacted)
+        @test occursin("  %2 :: $Int = intrinsic Base.mul_int(compacted.%2, 3) ; loc=", uncompacted)
+        @test occursin(r"mul_int.* -> \*@", uncompacted) # and not the location of `add_int`
+        @test occursin("\n  %$(old.id) :: $Int = dynamic Main.pending_node() ; new=before %3", uncompacted)
+        @test occursin("Main.user_node(%$(old.id), compacted.%$(n+1), compacted.%2) ; unused ; new=before %3", uncompacted)
+        @test !occursin("invalid=", compacted * uncompacted)
+    end
+    # the edges are renumbered by CFG transforms, but the statements are not
+    let ir = only(Base.code_ircode(c -> c ? 1 : 2, (Bool,)))[1]
+        # only blocks after an unreachable one are renumbered
+        Core.Compiler.kill_edge!(ir, 1, 2)
+        Core.Compiler.setindex!(ir.stmts[1], Core.GotoNode(3), :stmt)
+        compact = Core.Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+        @test only(compact.ir.cfg.blocks[1].succs) == 2
+        str = explicit(compact)
+        @test occursin("\n#1: preds=[entry] succs=[#3]\n  %1 = goto #3 ; loc=", str)
+        @test occursin("\n#3: preds=[#1] succs=[]\n", str)
+    end
+
+    # invalid IR must not prevent the rest of it from being shown
+    let src = only(code_lowered(f_explicit)), n = length(src.code)
+        function lines_with(changes::Pair...)
+            ci = copy(src)
+            for (i, stmt) in changes
+                stmt === undef ? Base.unsetindex!(ci.code, i) : (ci.code[i] = stmt)
+            end
+            lines = filter(startswith("  %"), split(explicit(ci), '\n'))
+            @test length(lines) == n
+            return lines
+        end
+        @test startswith(lines_with(2 => undef)[2], "  %2 = undef")
+        @test occursin(" = goto %999 ; invalid=[%999]", lines_with(2 => Core.GotoNode(999))[2])
+        @test occursin(r" = goto %0 if not _2 else #\d+ ; invalid=\[%0\]", lines_with(2 => Core.GotoIfNot(Core.SlotNumber(2), 0))[2])
+        @test occursin(" = enter catch=%-1 ; invalid=[%-1]", lines_with(2 => Core.EnterNode(-1))[2])
+        @test occursin("(_99) ; invalid=[_99]", lines_with(2 => Expr(:call, :f, Core.SlotNumber(99)))[2])
+        @test occursin("%999, %-1, missing value", lines_with(2 => Core.PhiNode(Int32[999, -1], Any[1]))[2])
+        @test occursin(" = phic(undef)", lines_with(2 => Core.PhiCNode(Vector{Any}(undef, 1)))[2])
+        @test occursin(" = Expr(:call)", lines_with(2 => Expr(:call))[2])
+        @test occursin(" = Expr(:invoke, nothing)", lines_with(2 => Expr(:invoke, nothing))[2])
+        lines_with(n => nothing)
+        lines_with(n => undef)
+        lines_with((i => undef for i in 1:n)...)
+    end
+    let ir = only(Base.code_ircode(x -> x > 1 ? 1 : 2, (Int,)))[1]
+        # the target exists, but does not agree with the CFG
+        i = findfirst(i -> ir.stmts[i][:stmt] isa Core.GotoIfNot, 1:length(ir.stmts))
+        Core.Compiler.setindex!(ir.stmts[i], Core.GotoIfNot(true, 1), :stmt)
+        @test occursin("goto #1 if not true else #2 ; invalid=[#1]", explicit(ir))
+        # neither do these lead to missing statements
+        Core.Compiler.insert_node!(ir, 1, Core.Compiler.NewInstruction(Expr(:call, :misplaced), Int))
+        ir.new_nodes.info[1] = Core.Compiler.NewNodeInfo(999, false)
+        @test occursin("var\"misplaced\"() ; unused ; new=before %999", explicit(ir))
+        empty!(ir.cfg.blocks)
+        @test count("outside of any block", explicit(ir)) == length(ir.stmts)
+        @test occursin("var\"misplaced\"()", explicit(ir))
+    end
+
+    # how values are shown must not affect the structure of the output
+    let src = copy(only(code_lowered(f_explicit)))
+        src.code[1] = Expr(:call, :f, ExplicitShowForged(), ExplicitShowThrows())
+        str = explicit(src)
+        @test occursin("ExplicitShowForged \"forged\\n  %99 = \\e[31m\\r\\u2028\\0\">, <showing a ExplicitShowThrows failed: ErrorException>)", str)
+        @test !any(c -> iscntrl(c) && c != '\n', str)
+        src.code[1] = Expr(:call, :f, ExplicitShowInterrupts())
+        @test_throws InterruptException explicit(src)
+        # nor may where the IR is shown affect how the values are
+        src.code[1] = Expr(:call, :f, 2.718281828459045, 1.0f0)
+        @test occursin("(2.718281828459045, 1.0f0)", explicit(src, :compact=>true, :typeinfo=>Float32))
+        src.code[1] = Expr(:call, :f, Vector{Any})
+        @test occursin("(Vector{Any})", explicit(src))
+        # long values are shortened unless requested otherwise, and say so
+        src.code[1] = Expr(:call, :f, "x"^5000)
+        @test occursin("x"^5000, explicit(src, :limit=>false))
+        @test occursin(r"\(\"x{999}<\+4002 characters>\)", explicit(src))
+    end
+
+    # statements that are not the same must not look the same
+    let src = copy(only(code_lowered(f_explicit)))
+        src.code[1] = nothing
+        function line(@nospecialize stmt)
+            src.code[2] = stmt
+            str = only(filter(startswith("  %2 "), split(explicit(src, :debuginfo=>:none), '\n')))
+            return replace(str, "  %2 = " => "", r" ; unused(?=$| ; invalid=\[[^\"]*\]$)" => "")
+        end
+        arg(@nospecialize x) = chopprefix(chopsuffix(line(Expr(:call, GlobalRef(Main, :f), x)), ")"), "call Main.f(")
+        # types of constants
+        @test arg(1) == "1"
+        @test arg(Int === Int64 ? Int32(1) : Int64(1)) == (Int === Int64 ? "Int32(1)" : "Int64(1)")
+        @test arg(big(1)) == "<BigInt \"1\">"
+        @test arg((Int8(1), 0x01, 1.0f0)) == "(Int8(1), 0x01, 1.0f0)"
+        @test arg(Core.svec(Int8(1), :x)) == "svec(Int8(1), :x)"
+        @test arg(-NaN) == "reinterpret(Float64, 0xfff8000000000000)"
+        @test arg(SubString("a", 1)) == "<SubString{String} \"\\\"a\\\"\">"
+        @test arg(UndefInitializer()) == "UndefInitializer()"
+        @test line(Core.PiNode(1, Core.Const(Int8(1)))) == "pi(1, Core.Const(Int8(1)))"
+        @test line(Core.Const(Expr(:a, Core.SSAValue(1)))) == "Core.Const(Expr(:a, Core.SSAValue(1)))"
+        let t = Core.PartialStruct(Core.Compiler.fallback_lattice, Tuple{Any,Int}, Any[Core.Const(Core.SSAValue(1)), Int])
+            @test endswith(line(Core.PiNode(1, t)), "[0, 0], Any[Core.Const(Core.SSAValue(1)), $Int]))")
+        end
+        @test line(Core.PiNode(1, Core.SSAValue(1))) == "pi(1, Core.SSAValue(1))"
+        @test arg(Some(Int8(1))) == "<Some{Int8} \"Some(1)\">"
+        @test arg(TypeVar(:T)) == "<TypeVar \"T\">"
+        @test arg(Vararg{Int}) == "Vararg{$Int}"
+        # long constants are only cut off as a whole
+        src.code[2] = Expr(:call, GlobalRef(Main, :f), ntuple(identity, 1000))
+        @test occursin(r"call Main.f\(\(1, 2, .*<\+\d+ characters>\)", explicit(src))
+        @test occursin("999, 1000))", explicit(src, :limit=>false))
+        # symbols and quoting, following the syntax of a call resp. that of the constructor of `Expr`
+        @test arg(QuoteNode(:x)) == ":x"
+        @test arg(:x) == "var\"x\""
+        @test arg(Expr(:a, :x, QuoteNode(:x))) == "Expr(:a, :x, QuoteNode(:x))"
+        @test arg(QuoteNode(Expr(:a, Core.SSAValue(1)))) == "QuoteNode(Expr(:a, Core.SSAValue(1)))"
+        # values that look like something else
+        for str in ("%1", "_2", "undef", "nothing", "1) ; unused ; invalid=[%7]")
+            @test endswith(arg(ExplicitShowText(str)), "ExplicitShowText $(repr(str))>")
+        end
+        for str in ("goto #1", "unreachable", "return 1")
+            @test endswith(line(ExplicitShowText(str)), "ExplicitShowText $(repr(str))>")
+        end
+        @test arg(["%1"]) == "<Vector{String} \"[\\\"%1\\\"]\">"
+        # a phi node has to refer to the end of a basic block
+        @test occursin("invalid=[%2]", line(Core.PhiNode(Int32[2], Any[1])))
+
+        # references in constants are not references of the statement
+        src.code[3] = Expr(:call, GlobalRef(Main, :f), Any[Core.SSAValue(1)])
+        @test occursin("\n  %1 = nothing ; unused", explicit(src))
+        src.code[3] = Core.ReturnNode(Any[Core.SSAValue(1)])
+        @test occursin("\n  %1 = nothing ; unused", explicit(src))
+        # expressions that contain themselves
+        ex = Expr(:a)
+        push!(ex.args, ex, 1)
+        @test arg(ex) == "Expr(:a, <cyclic expression>, 1)"
+        @test arg(QuoteNode(ex)) == "QuoteNode(Expr(:a, <cyclic expression>, 1))"
+        ex = Expr(:(=), Core.SlotNumber(2))
+        push!(ex.args, ex)
+        @test line(ex) == "assign _2 = Expr(:(=), _2, <cyclic expression>)"
+        phi = Core.PhiNode(Int32[1], Any[])
+        push!(phi.values, phi)
+        @test occursin(" => Core.PhiNode(Int32[1], Any[<cyclic expression>]))", line(phi))
+        @test occursin("<cyclic expression>", line(Core.Const(phi)))
+        ex = foldl((ex, _) -> Expr(:a, ex), 1:100_000; init=1)
+        @test occursin("<expression nested too deeply>", arg(ex))
+        # `argextype` prints an error for these
+        str = mktemp() do _, io
+            redirect_stdout(() -> line(Expr(:call, Expr(:a), 1)), io)
+            seekstart(io)
+            read(io, String)
+        end
+        @test isempty(str)
+        @test line(Expr(:call, Expr(:a), 1)) == "call Expr(:a)(1)"
+    end
+
+    # issue #57960
+    withenv("JULIA_TEST_SECRET" => "hunter2") do
+        env_explicit = (ENV, Any[ENV, 1], Some(ENV))
+        src = only(code_typed(() -> env_explicit, ()))[1]
+        src.code[1] = Expr(:call, GlobalRef(Main, :f), ENV, env_explicit, QuoteNode(env_explicit))
+        src.ssavaluetypes[1] = Core.Const(env_explicit)
+        for limit in (true, false)
+            str = explicit(src, :limit=>limit)
+            @test !occursin("hunter2", str)
+            @test occursin(" Main.f(<Base.EnvDict>, (<Base.EnvDict>, ", str)
+        end
+    end
+
+    # issue #31764
+    let src = only(code_typed(() -> (error(); 1), (); optimize=false))[1]
+        @test occursin(r"\n  %\d+ :: Union\{\} = Core.Const\(Core.ReturnNode\(1\)\) ; unreached\n", explicit(src, :debuginfo=>:none))
+    end
+
+    # issue #41793
+    let src = only(code_typed(x -> (@isdefined(z) && (z = 1); x), (Int,); optimize=false))[1]
+        @test occursin(r"\n_\d+ local \"z\" :: Union\{\} ; never assigned\n", explicit(src))
+    end
+
+    # issue #52772
+    let src = only(code_typed(g_explicit, (Int, Bool)))[1]
+        src.ssavaluetypes[1] = Nothing
+        @test occursin("; unused ; sig=", explicit(src))
+    end
+
+    # issue #50371
+    let ir = only(Base.code_ircode(x -> x + 1, (Int,)))[1]
+        add = only(i for i in 1:length(ir.stmts) if Meta.isexpr(ir.stmts[i][:stmt], :call))
+        line(io...) = only(filter(startswith("  %$add "), split(explicit(ir, io...), '\n')))
+        without_flags = line(:debuginfo=>:none)
+        with_flags() = line(:debuginfo=>:none, :irflags=>true)
+        @test !occursin(r"flags=|unproven=", without_flags)
+        effects = Core.Compiler.IR_FLAGS_EFFECTS
+        ir.stmts.flag[add] = effects
+        @test with_flags() == without_flags
+        ir.stmts.flag[add] = effects & ~Core.Compiler.IR_FLAG_NOTHROW
+        @test with_flags() == without_flags * " ; unproven=[nothrow]"
+        ir.stmts.flag[add] = effects & ~Core.Compiler.IR_FLAG_NOTHROW & ~Core.Compiler.IR_FLAG_CONSISTENT |
+            Core.Compiler.IR_FLAG_UNUSED | UInt32(1) << 31
+        @test with_flags() == without_flags * " ; unproven=[consistent, nothrow] ; flags=[marked_unused, 0x80000000]"
+        ir.stmts.flag[add] = 0
+        @test with_flags() == without_flags * " ; unproven=all"
+        # only some of the effects are known for control flow
+        ret = length(ir.stmts)
+        line_ret() = only(filter(startswith("  %$ret "), split(explicit(ir, :debuginfo=>:none, :irflags=>true), '\n')))
+        @test ir.stmts[ret][:stmt] isa Core.ReturnNode
+        @test line_ret() == "  %$ret = return %$add"
+        ir.stmts.flag[ret] = effects & ~Core.Compiler.IR_FLAG_NOTHROW
+        @test line_ret() == "  %$ret = return %$add ; unproven=[nothrow]"
+        # every effect has a name, and no flag has two of them
+        effect_names, flag_names = IRShow.EXPLICIT_EFFECT_FLAG_NAMES, IRShow.EXPLICIT_FLAG_NAMES
+        @test reduce(|, first.(effect_names)) == effects
+        @test allunique(first.([effect_names; flag_names]))
+        src = only(code_typed(x -> x + 1, (Int,)))[1]
+        empty!(src.ssaflags)
+        @test count(" ; flags=undef", explicit(src, :irflags=>true)) == length(src.code)
+    end
+
+    # absolute paths are shortened, but remain unique
+    let files = Pair{Symbol,String}[],
+        name(path...) = IRShow.explicit_file_name!(files, Symbol(joinpath(path...))),
+        root = abspath(first(splitpath(pwd())))
+        @test name("int.jl") == "int.jl"
+        @test name("strings", "util.jl") == joinpath("strings", "util.jl")
+        @test name(root, "a", "f.jl") == "f.jl"
+        @test name(root, "a", "f.jl") == "f.jl"
+        @test name(root, "b", "f.jl") == joinpath("b", "f.jl")
+        @test name(root, "c", "b", "f.jl") == joinpath("c", "b", "f.jl")
+        @test name(root, "int.jl") == "int.jl<2>"
+        @test name("f.jl") == "f.jl<2>"
+        @test name(root) == root
+        @test name("") == ""
+        @test allunique(first.(files)) && allunique(last.(files))
+    end
+    let path = abspath("dir", "explicit_file.jl")
+        f = include_string(@__MODULE__, "explicit_file(x) = x + 1", path)
+        src, ir = only(code_typed(f, (Int,); debuginfo=:source))[1], only(Base.code_ircode(f, (Int,)))[1]
+        for str in (explicit(src), explicit(ir), explicit(Core.Compiler.IncrementalCompact(ir)))
+            @test occursin("loc=explicit_file@explicit_file.jl:1", str)
+            @test endswith(str, "\nfile \"explicit_file.jl\" = $(repr(path))\n)")
+            @test count(repr(path), str) == 1
+        end
+        @test !occursin("explicit_file.jl", explicit(src, :debuginfo=>:none))
+    end
+
+    # inconsistent basic blocks
+    let ir() = only(Base.code_ircode(c -> c ? 1 : 2, (Bool,)))[1]
+        headers(ir) = filter(startswith('#'), split(explicit(ir), '\n'))
+        @test !any(contains("invalid"), headers(ir()))
+        x = ir(); push!(x.cfg.blocks[1].preds, -5); push!(x.cfg.blocks[1].succs, 99)
+        @test endswith(headers(x)[1], " ; invalid=[#-5, #99]")
+        x = ir(); empty!(x.cfg.blocks[1].succs)
+        @test endswith(headers(x)[2], " ; invalid=[#1]")
+        x = ir(); resize!(x.cfg.blocks, 4)
+        @test headers(x)[4] == "#4: undef"
+        x = ir(); x.cfg.blocks[1] = Core.Compiler.BasicBlock(x.cfg.blocks[1], Core.Compiler.StmtRange(3, 1))
+        @test endswith(headers(x)[1], " ; invalid range=%3:%1")
+        x = ir(); Core.Compiler.setindex!(x.stmts[1], Expr(:call, GlobalRef(Main, :f), Expr(:static_parameter, 1)), :stmt)
+        @test occursin("invalid=[static_parameter 1]", explicit(x))
+    end
+
+    # selecting the format
+    let src = only(code_lowered(f_explicit))
+        @test_throws "`irformat` must be one of the following" explicit(src, :irformat=>:foo)
+        default = sprint(show, src)
+        try
+            IRShow.default_irformat[] = :explicit
+            @test sprint(show, src) == explicit(src)
+            @test sprint(show, src; context=:irformat=>:pretty) == default
+        finally
+            IRShow.default_irformat[] = :pretty
+        end
+        @test sprint(show, src) == default
+    end
+end
+
 @testset "issue #46947: IncrementalCompact double display of just-compacted nodes" begin
     # get some IR
     foo(i) = i == 1 ? 1 : 2

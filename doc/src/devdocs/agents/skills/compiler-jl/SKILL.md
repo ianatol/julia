@@ -48,6 +48,20 @@ InteractiveUtils reflection utilities such as `code_typed`, `@code_typed`, and
 `code_warntype` will use the loaded stdlib `Compiler` module. This is useful for
 trying compiler changes without rebuilding the sysimage.
 
+### Reading IR
+
+The default IR printing conveys information through layout and color. Print IR in the explicit
+text format instead, where every statement is numbered and basic block edges are spelled out:
+
+```julia
+show(IOContext(stdout, :irformat => :explicit), @code_typed f(x)) # or an `IRCode`
+code_warntype(IOContext(stdout, :irformat => :explicit), f, (Int,))
+```
+
+Add `:debuginfo => :none` to leave out source locations, and `:irflags => true` to see which effects of a
+statement are `unproven`, e.g. what keeps a call from being `nothrow`. The normal format is called `:pretty`.
+The format is described in `doc/src/devdocs/ssair.md`.
+
 ### Native compilation backend
 
 If you specifically need to exercise the loaded stdlib `Compiler` as the native

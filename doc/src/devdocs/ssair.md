@@ -48,6 +48,92 @@ In this example, we can see all of these changes.
 2. The `if` statement is translated into `goto #3 if not %2` which goes to the 3rd basic block if `x>5` isn't met and otherwise goes to the second basic block.
 3. `%2` is an SSA value introduced to represent `x > 5`.
 
+## [Printing IR in an explicit format](@id ssair-explicit-format)
+
+By default, `CodeInfo`, `IRCode` and `IncrementalCompact` are printed for a human looking at a terminal:
+the extent of basic blocks is drawn on the left, unused statements are not numbered, and some information is only
+conveyed by color. Scripts and language models can easily misread that output. For these, set the
+`:irformat => :explicit` `IOContext` property, which spells out everything as plain text:
+
+```julia
+show(IOContext(stdout, :irformat => :explicit), @code_typed foo(1.0))
+```
+
+```
+CodeInfo(
+parent: MethodInstance for foo(::Float64)
+_1 arg "#self#" :: Core.Const(Main.foo)
+_2 arg "x" :: Float64
+return :: Float64
+#1: preds=[entry] succs=[#3, #2]
+  %1 :: Float64 = invoke Main.sin(_2) ; sig=Tuple{typeof(sin), Float64}
+  %2 :: Bool = intrinsic Base.lt_float(5.0, _2)
+  %3 = goto #3 if not %2 else #2
+#2: preds=[#1] succs=[#3]
+  %4 :: Float64 = invoke Main.cos(_2) ; sig=Tuple{typeof(cos), Float64}
+  %5 :: Float64 = intrinsic Base.add_float(%1, %4)
+#3: preds=[#1, #2] succs=[]
+  %6 :: Float64 = phi(#2 => %5, #1 => %1)
+  %7 :: Float64 = intrinsic Base.add_float(7.38905609893065, %6)
+  %8 = return %7
+) => Float64
+```
+
+`code_warntype(IOContext(stdout, :irformat => :explicit), foo, (Float64,))` uses the same format. To use it for all
+output of a session, set `Base.IRShow.default_irformat[] = :explicit`. The format that is shown above, and used unless
+set otherwise, is called `:pretty`. Use the `:irformat => :pretty` property to select it for some of the output of such a
+session. In contrast, `:irformat => :default` refers to the format that is set for the session.
+
+The format is not stable across Julia versions. It is structured as follows:
+
+- `%n` always refers to a statement, `#n` to a basic block, and `_n` to an argument or a local variable (slot).
+  The variables are listed at the top, with their name and, if known, their type.
+- Each basic block starts with a line that lists its predecessors and successors. The predecessor `entry` is the
+  entry of the function, and `exception` the virtual edge from outside of the function to a catch block.
+- Each statement takes up exactly one line of the form `%n :: type = statement ; note ; note`. All statements are
+  numbered. The type is left out if there is none, i.e. before inference and for statements without a value.
+- Calls are always written in the form `f(args...)`, prefixed by what is known about the callee: `intrinsic`,
+  `builtin`, `dynamic builtin`, `invoke` (a statically resolved method), `dynamic invoke`, `dynamic` or `unknown`.
+  The prefix is `call` if calls have not been resolved yet, i.e. in lowered code and in unoptimized `code_warntype`
+  output.
+- `assign _n = value` assigns to a variable. Phi, PhiC, Upsilon and Pi nodes are written `phi`, `phic`, `upsilon`
+  and `pi`, and any other expression as `Expr(:head, args...)`.
+- Constants are written such that their type is clear, e.g. `1` is an `Int` and `Int8(1)` is not. If the way a type
+  is shown does not make it clear, or could be mistaken for something else, the output is quoted: `<BigInt "1">`.
+  This does not extend to the contents of arrays and structs, which are shown as usual.
+- Symbols follow the Julia syntax. In a call, `:x` is a quoted symbol, i.e. a `QuoteNode`, and `var"x"` is a plain
+  `Symbol`. Within `Expr(...)`, which is written like a call to its constructor, these are `QuoteNode(:x)` and `:x`.
+
+- An `IncrementalCompact` has two sections, `compacted` and `uncompacted`. These number their statements and basic
+  blocks independently, so a reference to a statement in the other section is written as `compacted.%n` or
+  `uncompacted.%n`.
+
+The format is meant for debugging the compiler, so it also works for IR that is not valid. Every statement is shown
+in any case. Missing statements, types and operands are written `undef`, and a value whose `show` method throws is
+replaced by `<showing a T failed: ErrorType>`. An expression that contains itself is cut off with
+`<cyclic expression>`. Characters that are not printable are escaped. Long arrays are shortened with `…`, and any
+other long value or type is cut off and ends in `<+n characters>`. Set the `:limit => false` property to show them in
+full. `ENV` is always shown as `<Base.EnvDict>`, since environment variables often contain secrets. This does not apply
+to copies of it.
+
+The following notes may follow a statement:
+
+| Note                              | Meaning                                                                      |
+|:--------------------------------- |:---------------------------------------------------------------------------- |
+| `unused`                          | No other statement uses the value                                           |
+| `type may be widened`             | Inference uses `Any` for the result of a call that is not used. This does not mean that the call is not type-stable. |
+| `unreached`                       | Inference found that the statement is never reached, and replaced it by a constant. References in it are written `Core.SSAValue(n)`, since they may be out of date. |
+| `never assigned`                  | There is no assignment to the local variable that is ever reached            |
+| `unproven=[...]`                  | The effects that the statement is not known to have, e.g. `nothrow` if it may throw, or `all`. Set the `:irflags => true` property to show this and `flags`. A statement without this note has all effects. For control flow, only `consistent`, `nothrow` and `noub` are listed, since the optimizer does not keep track of the other ones. |
+| `flags=[...]`                     | Any other flags of the statement. `marked_unused` is the flag that the optimizer sets on a statement without uses. Unlike the note `unused`, it can be out of date. `undef` if there are no flags at all. |
+| `sig=Tuple{...}`                  | The signature that an `invoke` was compiled for                              |
+| `loc=f@file:line -> g@file:line`  | The source location, followed by those in functions inlined there. Absolute paths are shortened. A list of the form `file "name" = "path"` at the end contains the whole paths. Use the `:debuginfo => :none` property to omit both. |
+| `new=before %n`, `new=after %n`   | A pending node, which has not been compacted into the IR yet                 |
+| `invalid=[%n, #n, _n]`            | The statement refers to these, but they do not exist, or the basic blocks do not have that edge. For a basic block, these are edges that the other block does not have. |
+| `invalid range=%n:%n`             | The statements of this basic block do not directly follow those of the previous one |
+| `outside of any block`            | None of the basic blocks contains the statement                              |
+| `unstable`, `small-union`         | Types that `code_warntype` highlights in red and yellow, respectively        |
+
 ## Background
 
 Beginning in Julia 0.7, parts of the compiler use a new [SSA-form](https://en.wikipedia.org/wiki/Static_single_assignment_form)

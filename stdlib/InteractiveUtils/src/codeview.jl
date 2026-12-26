@@ -65,7 +65,12 @@ function warntype_type_printer(io::IO; @nospecialize(type), used::Bool, show_typ
     return nothing
 end
 
-function print_warntype_codeinfo(io::IO, src::Core.CodeInfo, @nospecialize(rettype), nargs::Int; lineprinter, label_dynamic_calls)
+function print_warntype_codeinfo(io::IO, src::Core.CodeInfo, @nospecialize(rettype), nargs::Int; lineprinter, label_dynamic_calls, debuginfo::Symbol=:source)
+    if Base.IRShow.irformat(io) === :explicit
+        Base.IRShow.show_ir_explicit(io, src; debuginfo, rettype, label_dynamic_calls, warntype=true)
+        println(io)
+        return nothing
+    end
     if src.slotnames !== nothing
         slotnames = Base.sourceinfo_slotnames(src)
         io = IOContext(io, :SOURCE_SLOTNAMES => slotnames)
@@ -91,6 +96,14 @@ function print_warntype_codeinfo(io::IO, src::Core.CodeInfo, @nospecialize(retty
 end
 
 function print_warntype_mi(io::IO, mi::Core.MethodInstance)
+    if Base.IRShow.irformat(io) === :explicit
+        # the static parameters are part of the code
+        Base.IRShow.print_explicit_value(print, io, mi)
+        print(io, "\n  from ")
+        Base.IRShow.print_explicit_value(print, io, mi.def)
+        println(io)
+        return nothing
+    end
     println(io, mi)
     print(io, "  from ")
     println(io, mi.def)
@@ -159,6 +172,9 @@ Keyword argument `optimize` controls whether additional optimizations, such as i
 applied (as for [`code_typed`](@ref)). It defaults to `false`, which is usually easier to relate to
 the source code.
 
+If `io` has the `:irformat => :explicit` property, the code is printed as plain text that does not rely on color,
+with variables and statements of a potentially problematic type marked as `unstable` or `small-union`.
+
 See the [`@code_warntype`](@ref man-code-warntype) section in the Performance Tips page of the manual for more information.
 
 See also: [`@code_warntype`](@ref), [`code_typed`](@ref), [`code_lowered`](@ref), [`code_llvm`](@ref), [`code_native`](@ref).
@@ -176,7 +192,7 @@ function code_warntype(io::IO, arginfo::ArgInfo;
         (; oc, tt) = arginfo
         isa(oc.source, Method) && (nargs = oc.source.nargs)
         print_warntype_codeinfo(io, Base.code_typed_opaque_closure(oc, tt; optimize, interp)[1]..., nargs;
-                                lineprinter, label_dynamic_calls = optimize)
+                                lineprinter, label_dynamic_calls = optimize, debuginfo)
         return nothing
     end
     tt = arginfo.tt
@@ -192,7 +208,7 @@ function code_warntype(io::IO, arginfo::ArgInfo;
         print_warntype_mi(io, mi)
         if src isa Core.CodeInfo
             print_warntype_codeinfo(io, src, src.rettype, nargs;
-                                    lineprinter, label_dynamic_calls = optimize)
+                                    lineprinter, label_dynamic_calls = optimize, debuginfo)
         else
             println(io, "  inference not successful")
         end
