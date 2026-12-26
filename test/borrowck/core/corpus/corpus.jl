@@ -67,7 +67,7 @@ end
 
 function entry_instance(mod::Module, call::String)
     f, types = Core.eval(mod, Meta.parse(string("(", call, ")")))
-    tt = Base.signature_type(f, Tuple{types...})
+    tt = exact_call(Base.signature_type(f, Tuple{types...}))
     match = Base.Compiler._findsup(tt, nothing, Base.get_world_counter())[1]
     match === nothing && error("no method for $tt")
     return Base.Compiler.specialize_method(match)

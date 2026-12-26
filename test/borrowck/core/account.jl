@@ -34,7 +34,7 @@ function make_ledger(mi::Core.MethodInstance; table=stage1_table(), parts::Bool=
         e isa Stop ? e.why : rethrow()
     end
 end
-make_ledger(@nospecialize(f), types::Type; kw...) = make_ledger(C.specialize_method(C._findsup(Base.signature_type(f, types), nothing, Base.get_world_counter())[1]); kw...)
+make_ledger(@nospecialize(f), types::Type; kw...) = make_ledger(C.specialize_method(C._findsup(exact_call(Base.signature_type(f, types)), nothing, Base.get_world_counter())[1]); kw...)
 function _make_ledger(BC::Module, mi, table, parts, lax)
     world = Base.get_world_counter()
     key = BC.FnKey(mi)
@@ -71,6 +71,7 @@ function make_tickets!(BC, L, interp, fn, lax)
             push!(fn.tickets, base ? BC.Ticket(i, 0, BC.T_MAKER, fn.maker, nothing) : BC.Ticket(i, BC.T_FORM))
         elseif Meta.isexpr(s, :call)
             ops = BC.call_operands(ir, s)
+            ops === nothing && lax && (push!(fn.tickets, BC.Ticket(i, BC.T_BUILTIN)); continue)
             ops === nothing && throw(Stop("operands of $s"))
             !lax && C.singleton_type(ops[1].type) === getglobal && !(ir.stmts[i][:type] isa Core.Const) && throw(Stop("a global that is not constant"))
             f = C.singleton_type(ops[1].type)
@@ -84,7 +85,9 @@ function make_tickets!(BC, L, interp, fn, lax)
                 cases = BC.split_cases(Any[BC.dispatch_type(o.type) for o in ops])
                 cases === nothing && throw(Stop("cases"))
                 for (n, c) in enumerate(cases)
-                    all(t -> Base.isdispatchelem(t) || Base.isType(t) && !Base.has_free_typevars(t), c) || throw(Stop("types $c"))
+                    exact = all(Base.isdispatchelem, c)
+                    exact || lax || throw(Stop("types $c"))
+                    exact || (push!(fn.tickets, BC.Ticket(i, BC.T_FORM)); continue)
                     match = C._findsup(Tuple{c...}, nothing, L.world)[1]
                     match === nothing && lax && (push!(fn.tickets, BC.Ticket(i, BC.T_FORM)); continue)
                     match === nothing && throw(Stop("no method for $c"))
@@ -176,6 +179,7 @@ function make_ops!(BC, L, fn, parts)
             ismutabletype(C.widenconst(t)) ? (D == 0 || op(:OP_ALLOC, D, Int[var(x) for x in s.args[2:end]])) : copy(s.args[2:end])
         elseif Meta.isexpr(s, :call)
             ops = BC.call_operands(ir, s)
+            ops === nothing && continue             # only with `lax`
             f = C.singleton_type(ops[1].type)
             ts = BC.tickets_at(fn, i)
             args = ops[2:end]
@@ -439,7 +443,7 @@ const OWN_PROGRAMS = Any[
     end
 end
 
-instance(@nospecialize(f), ts) = C.specialize_method(C._findsup(Base.signature_type(f, ts), nothing, Base.get_world_counter())[1])
+instance(@nospecialize(f), ts) = C.specialize_method(C._findsup(exact_call(Base.signature_type(f, ts)), nothing, Base.get_world_counter())[1])
 @testset "account: operations" begin
     BC = BorrowCoreTest.CORE[]
     kinds = Set{UInt8}()
@@ -534,6 +538,10 @@ substr(s::SubString{String}) = getfield(s, :offset)
 Base.@assume_effects :total promise(x::Int) = x + 1
 site(x::Int) = Base.@assume_effects :nothrow callee(x)
 callpromise(x::Int) = promise(x)
+type_of_type(x) = 1
+wide(@nospecialize(x::Integer)) = type_of_type(typeof(x))
+grows(x::Type{T}, y::Int) where T = grows(Vector{T}, 1)
+grows(x::Type{Vector{Vector{Vector{Vector{Int}}}}}, y::Int) = 1
 @inline inb(v::Vector{Int}) = @inbounds v[1]
 @generated gen(x::Int) = :(x + 1)
 ivdep(n::Int) = (s = 0; @simd ivdep for i in 1:n; s += i; end; s)
@@ -550,7 +558,7 @@ const BAD = Any[
     ("A7", BP.size1, Tuple{VI}), ("A7", BP.setsize, Tuple{VI}), ("A7", BP.taskfield, Tuple{Task}), ("A7", BP.refname, Tuple{Base.RefValue{Int}}),
     ("A7", BP.substr, Tuple{SubString{String}}),
     ("A8", BP.promise, Tuple{Int}), ("A8", BP.site, Tuple{Int}), ("A8", BP.callpromise, Tuple{Int}), ("A8", BP.inb, Tuple{VI}), ("A8", BP.gen, Tuple{Int}),
-    ("A8", BP.ivdep, Tuple{Int})]
+    ("A8", BP.ivdep, Tuple{Int}), ("A12", BP.wide, Tuple{Int}), ("A12", BP.grows, Tuple{Type{Int},Int})]
 
 # What a gate with holes would pass on is found, by the rule that is for it
 @testset "account: wrong claims" begin
@@ -591,6 +599,12 @@ end
     @test look(Core.UpsilonNode([1]), VI, F) == ["A5"]
     @test look([1], VI, F) == ["A2", "A5"]
     @test look(Core.GotoIfNot(G(BP, :counter), 1), Any, F) == ["A5"]
+    # types of which it is not known which one they are
+    for T in (Type{Int}, Tuple{Type{Int}}, Union{Int,Type{Int}})
+        @test look(call(typeof, A(1)), DataType, B, T) == ["A1"]
+        @test "A6" in look(Expr(:new, G(AP, :Obj), A(1)), AP.Obj, F, T)
+    end
+    @test look(call(typeof, A(1)), DataType, B, Core.TypeEgal{Int}) == [] && look(call(typeof, A(1)), DataType, B, DataType) == []
     # operands that do not exist
     @test look(S(9), Any, F) == ["A2"] && look(A(9), Any, F) == ["A2"]
     @test look(Core.PiNode(Expr(:copyast), Int), Int, F) == ["A2"]
@@ -730,9 +744,8 @@ const MM = MoreMethods
     needed = [codes(with_table(BC, L, with_row(BC, 3; below=filter(!=(m), row.below)))) for m in row.below]
     @test all(in(([], ["A4"])), needed) && count(==(["A4"]), needed) >= 5
     # a row for a method of the user, and code in rows that cannot be followed
-    @testset "row $f" for (f, ts, listed) in ((MM.kind, Tuple{Int}, nothing), (BP.latest, Tuple{Int}, :invokelatest), (BP.invoked, Tuple{Int}, :invoke),
-                                              (BP.modify, Tuple{BP.Obj}, :modifyfield!), (BP.splat, Tuple{VI}, :_apply_iterate), (BP.closure, Tuple{Int}, :opaque_closure),
-                                              (BP.wide, Tuple{Ref{Any}}, nothing), (BP.ccalls, Tuple{}, nothing))
+    @testset "row $f" for (f, ts) in ((MM.kind, Tuple{Int}), (BP.latest, Tuple{Int}), (BP.invoked, Tuple{Int}), (BP.modify, Tuple{BP.Obj}), (BP.splat, Tuple{VI}),
+                                      (BP.closure, Tuple{Int}), (BP.wide, Tuple{Ref{Any}}), (BP.ccalls, Tuple{}))
         mi = instance(f, ts)
         stored = BC.ACCOUNT_METHODS
         n = length(stored)
@@ -742,8 +755,6 @@ const MM = MoreMethods
         push!(stored, mi.def)       # as if it were a method of Base
         if f !== MM.kind
             @test startswith(look(make()), "A4")
-            listed === nothing || @test look(make(; listed=[(mi.def, listed)])) == ""
-            listed === nothing || @test startswith(look(make(; listed=[(user, listed)])), "A4")
             if f === BP.ccalls
                 ir = BC.infer_ir(BC.KernelInterpreter(L.world), BC.FnKey(mi))
                 name = only(string(ir.stmts[i][:stmt].args[1]) for i in 1:length(ir.stmts) if Meta.isexpr(ir.stmts[i][:stmt], :foreigncall))

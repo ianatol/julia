@@ -52,7 +52,7 @@ end
 
 # Are all bit patterns of a new element of this type proper values?
 function any_bits(@nospecialize(t), depth::Int=0)
-    t === Union{} && return false
+    t isa Type && t !== Union{} || return false     # `Array{1,1}` is a type too, and `1` is none
     allocatedinline(t) || return true       # a reference. It is null at first, and reading it throws an error
     t isa Union && return any_bits(t.a, depth) && any_bits(t.b, depth)
     (t isa DataType && isconcretetype(t) && depth <= 8) || return false

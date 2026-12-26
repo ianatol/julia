@@ -8,7 +8,7 @@
 # one type of Base with `new`. `needs(...)` only improves a message.
 #
 # Records are made and renewed with contrib/borrowck/audit.jl, one at a time. A record needs two readers, `by` and `second`. The second one starts with
-# `audit.jl code ID`, which does not show the reasons of the first one. `dead` (calls that are never reached for these types) has a reason from each of them. Do not change `fp`, `below` or `env` by hand.
+# `audit.jl code ID`, which does not show the reasons of the first one. Do not change `fp`, `below` or `env` by hand.
 #
 # What each record takes for granted, and does not repeat:
 #   - An allocation can fail, and a stack overflow or an interrupt can come between two statements. `after_throw` is about failed allocations and ordinary exceptions.
@@ -58,12 +58,6 @@ audit(id = 22, stage = 1, mod = :Base, name = :reinterpret, file = "essentials.j
           "Base.supertype|operators.jl|Core.Tuple{Base.#supertype,Core.DataType}" => "supertype is never called by this row. The only getproperty on a DataType is t.flags in isprimitivetype, and getproperty calls supertype only if the name is :super. It is in below only because the walk does not know the name in getproperty(T, s)",),
       foreign = (
           "jl_datatype_compute_super" => "supertype is never called by this row. The only getproperty on a DataType is t.flags in isprimitivetype, and getproperty calls supertype only if the name is :super. So this C function is not called by this row, and no Julia code can run through it",),
-      listed = (
-          "dynamic in Base.isprimitivetype|runtime_internals.jl|Core.Tuple{Base.#isprimitivetype,Core.Any}" => "this is t.flags. After the test with isa, t is one of the two types UInt and Int64, and the name is the constant :flags. The method for it is getproperty(::DataType, ::Symbol), which is in below and goes to getfield(t, :flags) here. This only holds while no other method fits better: somebody could define getproperty(::Type{UInt64}, ::Symbol). Then the accounting audit refuses the program (rule A4), as it looks up all methods that fit and that one is not in below. The gate does not see it, as it does not follow a call that is listed here",
-          "dynamic in Base.unwrap_unionall|essentials.jl|Core.Tuple{Base.#unwrap_unionall,Core.Any}" => "this is a.body in the loop. It is only run for a UnionAll, and the arguments here are the DataTypes UInt and Int64, so it is never run",
-          "dynamic in Base.getproperty|operators.jl|Core.Tuple{Base.#getproperty,Core.DataType,Core.Symbol}" => "this is supertype(T), which is only run if the name is :super. The only caller here passes :flags, so it is never run",),
-      dead = (
-          "17: _reinterpret(Out, x)" => ("the row is for reinterpret(UInt, x::Int64) only. The statement 17 is reached only if statement 4 or statement 9 is false. These are isprimitivetype(UInt) and isprimitivetype(typeof(x)) with typeof(x) === Int64. jltypes.c makes both types with jl_new_primitivetype, which sets the bit 0x0080 of flags, and nothing in the runtime clears it. Core.setfield! could, but it is refused in accepted programs. So both are true and the method returns at statement 13", "reinterpret(UInt, x) branches on `isprimitivetype(Out) && isprimitivetype(typeof(x))`, and leaves with bitcast if both are true. isprimitivetype masks `flags` with 0x0080. In julia.h, seven fields of one bit stand before `isprimitivetype` in the 16 bits, so this is the eighth bit. Int and UInt come from jl_new_primitivetype in jl_init_types, and datatype.c sets the field to 1 there. The other stores to it are the 0 for a type that is being made, and the copy for a new instance (inst_datatype_inner), and neither is for a type that exists. The values seen are 0x7bea and 0x8bea, both with this bit. It needs the methods isprimitivetype, unwrap_unionall and getproperty in `below`"),),
       inv = (),
       fp = 0x5049fd5ac53790ce,
       below = (
@@ -90,7 +84,6 @@ audit(id = 1, stage = 1, mod = :Base, name = :size, file = "essentials.jl", line
       promises = (),
       needs = (),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0x08e986dcc9974ef8,
       below = (),
@@ -108,7 +101,6 @@ audit(id = 2, stage = 1, mod = :Base, name = :length, file = "essentials.jl", li
       promises = (),
       needs = (),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0x710666b4ea3a0415,
       below = (),
@@ -134,7 +126,6 @@ audit(id = 3, stage = 1, mod = :Base, name = :getindex, file = "essentials.jl", 
           "Base.checkbounds|essentials.jl|Core.Tuple{Base.#checkbounds,Type{Core.Bool},Union{Core.Array{T1,T2} where T2 where T1,Core.GenericMemory{:not_atomic,T1,Core.AddrSpace{module Core}(0)} where T1},Core.Int64}" => "It answers whether 1 <= i <= length(A), see `unsafe` for the two conversions. It only reads A.size and calls no method that depends on the element type",
           "Core.BoundsError|boot.jl|Core.Tuple{Type{Core.BoundsError},Core.Any,Core.Any}" => "It only makes the object that is thrown, see `unsafe`. If this allocation fails, OutOfMemoryError is thrown instead, and nothing was changed so far",),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0x4c5a443b40396064,
       below = (
@@ -190,7 +181,6 @@ audit(id = 4, stage = 1, mod = :Base, name = :getindex, file = "array.jl", line 
           "Base.iterate|tuple.jl|Core.Tuple{Base.#iterate,Core.Tuple{Vararg{Core.Any}}}" => "it reads an element of a tuple after its own check. Only the promise needs a reason, see `promises`",
           "Base.iterate|tuple.jl|Core.Tuple{Base.#iterate,Core.Tuple{Vararg{Core.Any}},Core.Int64}" => "it reads an element of a tuple after its own check. Only the promise needs a reason, see `promises`",),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0x4da75bcb9ec7c47a,
       below = (
@@ -284,7 +274,6 @@ audit(id = 5, stage = 1, mod = :Base, name = :_setindex!, file = "array.jl", lin
           "Base.checkbounds|essentials.jl|Core.Tuple{Base.#checkbounds,Type{Core.Bool},Union{Core.Array{T1,T2} where T2 where T1,Core.GenericMemory{:not_atomic,T1,Core.AddrSpace{module Core}(0)} where T1},Core.Int64}" => "It answers whether 1 <= i <= length(A), see `unsafe` for the two conversions. It only reads A.size and calls no method that depends on the element type",
           "Core.BoundsError|boot.jl|Core.Tuple{Type{Core.BoundsError},Core.Any,Core.Any}" => "It only makes the object that is thrown, see `unsafe`. If this allocation fails, OutOfMemoryError is thrown instead, and nothing was changed so far",),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0x16d5e462b3fa4656,
       below = (
@@ -336,7 +325,6 @@ audit(id = 6, stage = 1, mod = :Base, name = :_setindex!, file = "array.jl", lin
           "Base.iterate|tuple.jl|Core.Tuple{Base.#iterate,Core.Tuple{Vararg{Core.Any}}}" => "it reads an element of a tuple after its own check. Only the promise needs a reason, see `promises`",
           "Base.iterate|tuple.jl|Core.Tuple{Base.#iterate,Core.Tuple{Vararg{Core.Any}},Core.Int64}" => "it reads an element of a tuple after its own check. Only the promise needs a reason, see `promises`",),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0x5aab41276f3a8ed1,
       below = (
@@ -423,7 +411,6 @@ audit(id = 7, stage = 1, mod = :Core, name = :Array, file = "boot.jl", line = 86
           "Core.GenericMemory|boot.jl|Core.Tuple{Type{Core.GenericMemory{T3,T1,T2}},Core.UndefInitializer,Core.Int64} where T3 where T2 where T1" => "it only calls memorynew, which tests the size, see `unsafe`. That the elements are not written is what the premise is for",
           "Core.memoryref|boot.jl|Core.Tuple{Core.#memoryref,Core.GenericMemory{T1,T2,T3} where T3 where T2 where T1}" => "it only makes a reference to the start of the memory, see `unsafe`",),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0xf84b1647d7fcfe70,
       below = (
@@ -458,8 +445,6 @@ audit(id = 8, stage = 1, mod = :Core, name = :Array, file = "boot.jl", line = 87
           "Core.GenericMemory|boot.jl|Core.Tuple{Type{Core.GenericMemory{T3,T1,T2}},Core.UndefInitializer,Core.Int64} where T3 where T2 where T1" => "it only calls memorynew, which tests the size again, see `unsafe`. That the elements are not written is what the premise is for",
           "Core.memoryref|boot.jl|Core.Tuple{Core.#memoryref,Core.GenericMemory{T1,T2,T3} where T3 where T2 where T1}" => "it only makes a reference to the start of the memory, see `unsafe`",),
       foreign = (),
-      listed = (
-          "_apply_iterate in Core.checked_dims|boot.jl|Core.Tuple{Core.#checked_dims,Vararg{Core.Int64}}" => "the call is not followed as `iterate` is Core.iterate here and not that of Base. For the tuple (m, n) of two Int, no `iterate` is called. The only method for the function _checked_mul_dims and two Int is `_checked_mul_dims(m::Int, n::Int)` in boot.jl. It is in `below`. The tool does not follow this call and did not find it there, so whoever renews this record has to add that line again. It calls checked_smul_int, ule_int, or_int and getfield with constant indices, all on Int and Bool, and nothing else",),
       inv = (:Array,),
       fp = 0xb2daa805e4e946dd,
       below = (
@@ -485,7 +470,6 @@ audit(id = 9, stage = 1, mod = :Base, name = :axes, file = "abstractarray.jl", l
       needs = (
           "Base.unchecked_oneto|range.jl|Core.Tuple{Base.#unchecked_oneto,Core.Integer}" => "It does not test that stop >= 0. Here the caller guarantees it, see `unsafe`",),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0x9948d50e150ba3d5,
       below = (
@@ -510,7 +494,6 @@ audit(id = 10, stage = 1, mod = :Base, name = :eachindex, file = "abstractarray.
       needs = (
           "Base.unchecked_oneto|range.jl|Core.Tuple{Base.#unchecked_oneto,Core.Integer}" => "It does not test that stop >= 0. Here the caller guarantees it, see `unsafe`",),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0x46b9baa16d9bac3e,
       below = (
@@ -552,7 +535,6 @@ audit(id = 11, stage = 1, mod = :Base, name = :vect, file = "array.jl", line = 1
           "Core.memoryref|boot.jl|Core.Tuple{Core.#memoryref,Core.GenericMemory{T1,T2,T3} where T3 where T2 where T1}" => "it only makes a reference to the start of the memory, see `unsafe`",
           "Base.UnitRange|range.jl|Core.Tuple{Type{Base.UnitRange{T1}},T1,T1} where T1<:Core.Real" => "only called for 1:length(X), which is not empty and has nothing that can overflow",),
       foreign = (),
-      listed = (),
       inv = (:Array,),
       fp = 0x3bf455af3cd88013,
       below = (
@@ -606,7 +588,6 @@ audit(id = 12, stage = 1, mod = :Base, name = :iterate, file = "tuple.jl", line 
           "purity nothrow" => "it only holds for the methods in `below`: with a length(::Tuple{Mine}) of a user it would be false. Such a method is not in `below`, and the call is refused. getindex is only reached after 1 <= i and i <= length(t), and length is nfields(t), the real number of fields of the object. So getfield(t, i, boundscheck) has a proper index, and an element of a tuple is never undefined, so it cannot throw. i + 1 is add_int, which wraps and does not throw; as i <= nfields(t) it does not even wrap. The comparisons are sle_int of two Int. What is left is a failed allocation of the result. The compiler counts no allocation as something that throws, so at most a handler is left out, and then the error goes to the next one outside. No object is changed at that point",),
       needs = (),
       foreign = (),
-      listed = (),
       inv = (),
       fp = 0xe636ad8ef9a3ddb1,
       below = (
@@ -642,7 +623,6 @@ audit(id = 13, stage = 1, mod = :Base, name = :StepRange, file = "range.jl", lin
           "Core.check_sign_bit|boot.jl|Core.Tuple{Core.#check_sign_bit,Type{T1},Core.Any} where T1" => "the arguments are Int64 and a UInt64. It compares numbers, and returns x or throws an InexactError. It has no access to memory apart from the layout of the two types",
           "Core.InexactError|boot.jl|Core.Tuple{Type{Core.InexactError},Core.Symbol,Vararg{Core.Any}}" => "it makes an exception object from a Symbol literal, the type Int64 and a number. It is not reached for a remainder less than 2^63, and would be safe if it was",),
       foreign = (),
-      listed = (),
       inv = (),
       fp = 0x4fee5e7a23a435be,
       below = (
@@ -711,7 +691,6 @@ audit(id = 14, stage = 1, mod = :Core, name = :_typeof_captured_variable, file =
           "purity nortcall" => "the two methods only call isa, has_free_typevars, typeof and apply_type, and not return_type",),
       needs = (),
       foreign = (),
-      listed = (),
       inv = (),
       fp = 0x3545631064d332e4,
       below = (
@@ -732,7 +711,6 @@ audit(id = 15, stage = 1, mod = :Base, name = :rethrow, file = "error.jl", line 
       needs = (),
       foreign = (
           "jl_rethrow" => "it does not run Julia code: it tests the stack of exceptions and makes a longjmp to the handler of the task. In the other case jl_error makes an ErrorException from a constant text. The code that runs after the jump is that of the handler, which is part of the program that is read",),
-      listed = (),
       inv = (),
       fp = 0x72556daf2f7e121f,
       below = (),
@@ -752,7 +730,6 @@ audit(id = 16, stage = 1, mod = :Base, name = :move, file = "borrowck.jl", line 
       promises = (),
       needs = (),
       foreign = (),
-      listed = (),
       inv = (),
       fp = 0xb2053bf7fe2f5a4c,
       below = (),
@@ -770,7 +747,6 @@ audit(id = 17, stage = 1, mod = :Base, name = :drop!, file = "borrowck.jl", line
       promises = (),
       needs = (),
       foreign = (),
-      listed = (),
       inv = (),
       fp = 0xabfbd90fd716daf8,
       below = (),
@@ -788,7 +764,6 @@ audit(id = 18, stage = 1, mod = :Base, name = :borrow, file = "borrowck.jl", lin
       promises = (),
       needs = (),
       foreign = (),
-      listed = (),
       inv = (),
       fp = 0xc12dfc25939d9cf0,
       below = (),
@@ -806,7 +781,6 @@ audit(id = 19, stage = 1, mod = :Base, name = :borrow_mut, file = "borrowck.jl",
       promises = (),
       needs = (),
       foreign = (),
-      listed = (),
       inv = (),
       fp = 0x6804a02f92356cf9,
       below = (),
@@ -824,7 +798,6 @@ audit(id = 20, stage = 1, mod = :Base, name = :_borrowck_guard, file = "borrowck
       promises = (),
       needs = (),
       foreign = (),
-      listed = (),
       inv = (),
       fp = 0xcee56123e1ae5cc7,
       below = (),
@@ -844,7 +817,6 @@ audit(id = 21, stage = 1, mod = :Base, name = :_borrowck_unchecked, file = "borr
       needs = (
           "Base.BorrowCheckError|borrowck.jl|Core.Tuple{Type{Base.BorrowCheckError},Core.Symbol,Core.String,Core.String,Core.String,Core.Int64}" => "the operands are :unchecked, three String literals and 0, so this is the constructor that dispatch finds. It only makes the immutable object and has no other effect",),
       foreign = (),
-      listed = (),
       inv = (),
       fp = 0x67f30f9f30bf2873,
       below = (

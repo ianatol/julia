@@ -1,9 +1,9 @@
 # The kernel: decides which statements are allowed. `authorize!` is the only function that says yes, by making tickets. Each function here
 # ends with a refusal, and says yes only for an entry of tables.jl, a row or a maker of the table, or a body that is read by the same function.
 
-using Base: binding_kind, fieldindex, has_free_typevars, is_defined_const_binding, isType, lookup_binding_partition,
+using Base: binding_kind, fieldindex, is_defined_const_binding, lookup_binding_partition,
     partition_restriction, type_parameter, JLOptions, NUM_EFFECTS_OVERRIDES, PARTITION_KIND_BACKDATED_CONST
-using ..Compiler: compute_trycatch, findall, is_return_type, walk_binding_partition, NUM_IR_FLAGS
+using ..Compiler: compute_trycatch, findall, get_compileable_sig, is_return_type, limit_type_size, walk_binding_partition, NUM_IR_FLAGS
 
 mutable struct Kernel
     const world::UInt
@@ -12,10 +12,12 @@ mutable struct Kernel
     const reading::IdDict{Method,Any}               # what `how_to_read` found
     const closures::IdDict{Tuple{Int,MethodInstance},Any}   # what `closed` found, by row. All of this is for one world
     const trusted::IdDict{MethodInstance,Any}       # what `promise_below` found
+    const widened::IdDict{MethodInstance,Any}       # what `widened` found
+    const globals::IdDict{Int,Any}                  # what `globals_changed` found, by row
     ledger::Union{Nothing,Ledger}   # `nothing` until `check` starts, or if a single statement is tested
 end
 Kernel(world::UInt, table::RowTable=RowTable()) =
-    Kernel(world, table, KernelInterpreter(world), IdDict{Method,Any}(), IdDict{Tuple{Int,MethodInstance},Any}(), IdDict{MethodInstance,Any}(), nothing)
+    Kernel(world, table, KernelInterpreter(world), IdDict{Method,Any}(), IdDict{Tuple{Int,MethodInstance},Any}(), IdDict{MethodInstance,Any}(), IdDict{MethodInstance,Any}(), IdDict{Int,Any}(), nothing)
 
 # For texts. Types and values are not printed, as this may call methods of the user
 name_of(t::DataType) = str(t.name.name)
@@ -77,6 +79,8 @@ function add_body!(K::Kernel, key::FnKey)
     end
     ir = kernel_ir(K, key)
     ir isa Refusal && return ir
+    why = widened(K, key.mi)
+    why === nothing || return refusal(0, :native, why)
     L === nothing || (add_fn!(L, key, ir).maker = maker_id(K, key.mi))
     return nothing
 end
@@ -132,10 +136,10 @@ function operands(K::Kernel, xs::Vector{Any})
     return nothing
 end
 
-# Is this the type `Const(T)` or `Type{T}`? Returns `T`, or `nothing`
+# The type that this is, if inference knows which one. `Type{T}` is not enough, see `is_vague_type`. Otherwise `nothing`
 function constant_type(@nospecialize(t))
     t isa Const && return t.val isa Type ? t.val : nothing
-    return isType(t) && !has_free_typevars(t) ? type_parameter(t) : nothing
+    return Compiler.isconstType(t) ? type_parameter(t) : nothing
 end
 
 constant_symbol(@nospecialize(t)) = t isa Const && t.val isa Symbol
@@ -315,6 +319,7 @@ function authorize_new(K::Kernel, fn::KFn, idx::Int, stmt::Expr)
     phrase === nothing || return refusal(idx, phrase)
     t = isempty(stmt.args) ? nothing : constant_type(argextype(stmt.args[1], ir))
     t isa DataType && isconcretetype(t) && !isprimitivetype(t) || return refusal(idx, :new, "the type is not known, or has no fields")
+    vague_operand(ir, stmt.args) && return refusal(idx, :not_concrete, VAGUE_TYPE)
     given = length(stmt.args) - 1
     if stmt.head === :splatnew
         given == 1 || return refusal(idx, :new, name_of(t))
@@ -340,6 +345,15 @@ end
 # Calls #
 #########
 
+const VAGUE_TYPE = "an operand is a type, and it is not known which one"
+
+function vague_operand(ir::IRCode, xs::Vector{Any})
+    for x in xs
+        is_vague_type(argextype(x, ir)) && return true
+    end
+    return false
+end
+
 function authorize_call!(K::Kernel, fn::KFn, idx::Int, stmt::Expr)
     ir = fn.ir::IRCode
     isempty(stmt.args) && return refusal(idx, :form)
@@ -351,6 +365,7 @@ function authorize_call!(K::Kernel, fn::KFn, idx::Int, stmt::Expr)
     end
     ops = call_operands(ir, stmt)
     ops === nothing && return refusal(idx, :builtin, "the arguments of `f(x...)` are not known")
+    vague_operand(ir, stmt.args) && return refusal(idx, :not_concrete, VAGUE_TYPE)
     f = singleton_type(ops[1].type)
     if f isa IntrinsicFunction
         intrinsic_ok(f, ops) || return refusal(idx, :intrinsic, str(f))
@@ -466,7 +481,7 @@ end
 
 function all_concrete(types::Vector{Any})
     for t in types
-        t !== Union{} && (isdispatchelem(t) || isType(t) && !has_free_typevars(t)) || return false
+        t !== Union{} && isdispatchelem(t) || return false
     end
     return true
 end
@@ -528,7 +543,8 @@ end
 function premise_ok(fn::KFn, idx::Int, types::Vector{Any}, premise::UInt8, i::Int)
     if premise === P_ANY_BITS
         t = types[i]
-        isType(t) && (t = type_parameter(t))
+        c = constant_type(t)
+        c === nothing || (t = c)
         return t isa DataType && t <: Array && any_bits(t.parameters[1])
     elseif premise === P_IN_HANDLER
         info = compute_trycatch(fn.ir::IRCode)
@@ -553,10 +569,13 @@ function walk_closed(K::Kernel, row::Row, mi::MethodInstance)
         done += 1
         done <= MAX_BODIES || return "too much code"
         row, mi = todo[done]
+        why = get!(() -> globals_changed(K, row), K.globals, row.id)
+        why === nothing || return why
         ir = infer_ir(K.interp, FnKey(mi))
         ir === nothing && return str("no code for ", name_of(mi.def))
+        why = widened(K, mi)
+        why === nothing || return why
         for idx = 1:length(ir.stmts)
-            is_dead(row, mi, ir, idx) && continue
             why = follow!(K, todo, row, mi, ir, ir.stmts[idx][:stmt])
             why === nothing || return str(why, ", in ", name_of(mi.def))
         end
@@ -564,27 +583,16 @@ function walk_closed(K::Kernel, row::Row, mi::MethodInstance)
     return nothing
 end
 
-# Does the record say that this statement is never reached? It speaks only for calls in the method of the row itself, and only for the types of the
-# row, of which there is one instance. What stands below the row is always followed.
-function is_dead(row::Row, mi::MethodInstance, ir::IRCode, idx::Int)
-    isempty(row.dead) && return false
-    mi.def === row.method && mi.specTypes <: row.types || return false
-    n = source_call(mi.def, ir, idx)
-    for k in row.dead
-        k == n && return true
+# A record speaks about the globals in the code of its methods as they were when the table was made. This is what makes sure that they still are the same
+# in the world of the check. `nothing`, or what has changed
+function globals_changed(K::Kernel, row::Row)
+    for g in row.globals
+        use = constant_global(K, g.ref)
+        same = use === nothing ? !g.known : g.known && use.value === g.value
+        same || return str("the global ", g.ref.name, " is not what it was when the method was audited")
+        use === nothing || evidence!(K, use)
     end
-    return false
-end
-
-# The number that the call `idx` has in the source of the method, or 0
-function source_call(m::Method, ir::IRCode, idx::Int)
-    stmt = ir.stmts[idx][:stmt]
-    n, edge, _ = ir.stmts[idx][:line]
-    code = _uncompressed_ir(m).code
-    isexpr(stmt, :call) && edge == 0 && 1 <= n <= length(code) || return 0
-    s = code[n]
-    isexpr(s, :(=)) && (s = s.args[2])
-    return isexpr(s, :call) && length(s.args) == length(stmt.args) ? Int(n) : 0
+    return nothing
 end
 
 function follow!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, mi::MethodInstance, ir::IRCode, @nospecialize(stmt))
@@ -595,15 +603,14 @@ function follow!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, m
         end
         return "a C function"
     end
-    stmt.head === :new_opaque_closure && return is_listed(row, mi, :opaque_closure)
     if stmt.head !== :call
         for head in QUIET_HEADS
             stmt.head === head && return nothing
         end
         return str("a statement `", stmt.head, "`")
     end
-    ops = call_operands(ir, stmt)
-    ops === nothing && return is_listed(row, mi, :_apply_iterate)
+    ops = call_operands(ir, stmt, true)
+    ops === nothing && return "a call `f(x...)` with elements that are not known"
     f = singleton_type(ops[1].type)
     if f isa IntrinsicFunction
         contains(QUIET_INTRINSICS, f) && return nothing
@@ -615,21 +622,32 @@ function follow!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, m
         end
         return str("a call of ", f)
     elseif f isa Builtin
-        contains(QUIET_BUILTINS, f) && return nothing
-        for (name, what) in LISTED_BUILTINS
-            Base.isdefined(Core, name) && getglobal(Core, name) === f && return is_listed(row, mi, what)
-        end
-        return str("a call of ", f)
+        return contains(QUIET_BUILTINS, f) ? nothing : str("a call of ", f)
     end
-    cases = split_cases(Any[dispatch_type(o.type) for o in ops])
-    cases === nothing && return is_listed(row, mi, :dynamic)
-    for types in cases
-        match = all_concrete(types) ? only_match(K, types) : nothing
-        if match === nothing
-            why = is_listed(row, mi, :dynamic)
-            why === nothing || return why
-            continue
-        end
+    for o in ops
+        is_vague_type(o.type, true) && return "a call with a type of which it is not known which one it is"
+    end
+    types = Any[dispatch_type(o.type) for o in ops]
+    cases = split_cases(types)
+    for types in (cases === nothing ? Vector{Any}[types] : cases)
+        why = follow_case!(K, todo, row, types)
+        why === nothing || return why
+    end
+    return nothing
+end
+
+# All methods that these types can reach. The types may be abstract. A builtin function or an opaque closure would not be found here
+function follow_case!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, types::Vector{Any})
+    contains(types, Union{}) && return nothing      # there is no such value
+    sig = Tuple{types...}
+    f = types[1]
+    isdispatchelem(f) && !(f <: Union{Builtin,IntrinsicFunction,Core.OpaqueClosure}) || return str("a call of something that is not known: ", sig)
+    r = findall(sig, method_table(K.interp); limit=MAX_REACHED)
+    r === nothing && return str("a call that can reach more than ", MAX_REACHED, " methods: ", sig)
+    isempty(r.matches) && evidence!(K, Lookup(sig, nothing, r.valid_worlds))
+    for match in r.matches
+        match = match::MethodMatch
+        evidence!(K, Lookup(sig, match.method, r.valid_worlds))
         why = follow_method!(K, todo, row, match.method, specialize_method(match))
         why === nothing || return why
     end
@@ -659,13 +677,6 @@ function has_method(ms::Vector{Method}, m::Method)
     return false
 end
 
-function is_listed(row::Row, mi::MethodInstance, what::Symbol)
-    for (m, w) in row.listed
-        m === mi.def && w === what && return nothing
-    end
-    return str("a call that cannot be followed (", what, ")")
-end
-
 # The first argument of `:foreigncall` is `(:name,)` or `(:name, library)`. A record has this text, or only the name if there is no library
 function is_foreign_name(@nospecialize(x), name::String)
     isexpr(x, :tuple) || return false
@@ -674,6 +685,103 @@ function is_foreign_name(@nospecialize(x), name::String)
     end
     str(x) == name && return true
     return length(x.args) == 1 && x.args[1] isa QuoteNode && str(x.args[1].value) == name
+end
+
+################
+# Native code  #
+################
+
+# The kernel reads a method with the exact types of the arguments. The compiler does not always do this: for an argument that is a type or a function, for one with
+# `@nospecialize`, and for many varargs, it may make one code for all types (`get_compileable_sig`). This code does the same, unless inference has a wrong idea of it, and it
+# has one where it calls a method with a type that it does not know exactly, see `is_vague_type`. So this looks for such calls in that code, and in all that inference
+# looks at for it. `nothing`, or why the native code may not do what the kernel has read.
+widened(K::Kernel, mi::MethodInstance) = get!(() -> walk_widened(K, mi), K.widened, mi)
+
+function walk_widened(K::Kernel, mi::MethodInstance)
+    todo = MethodInstance[]
+    why = add_widened!(todo, mi)
+    why === nothing || return why
+    done = 0
+    while done < length(todo)
+        done += 1
+        done <= MAX_BODIES || return "the compiler makes one code for many types of an argument, and it reaches too much code to look at"
+        m = todo[done].def::Method
+        ir = infer_ir(K.interp, FnKey(todo[done]))
+        ir === nothing && return str("the compiler makes one code for many types of an argument, and there is no code for ", name_of(m))
+        for idx = 1:length(ir.stmts)
+            stmt = ir.stmts[idx][:stmt]
+            isexpr(stmt, :call) || continue
+            ops = call_operands(ir, stmt, true)
+            ops === nothing && return str("the compiler makes one code for many types of an argument, and `f(x...)` in it cannot be followed, in ", name_of(m))
+            f = singleton_type(ops[1].type)
+            f isa IntrinsicFunction && continue
+            if f isa Builtin
+                contains(QUIET_BUILTINS, f) && continue
+                return str("the compiler makes one code for many types of an argument, and a call of ", f, " in it cannot be followed, in ", name_of(m))
+            end
+            for o in ops
+                is_vague_type(o.type, true) && return str("the compiler makes one code for many types of an argument, and does not know the type of what is called in it, in ", name_of(m))
+            end
+            for match in called_methods(K, m, ir, stmt)
+                next = specialize_method(match::MethodMatch)
+                has_instance(todo, next) && continue
+                push!(todo, next)
+                why = add_widened!(todo, next)
+                why === nothing || return why
+            end
+        end
+    end
+    return nothing
+end
+
+# Adds the instance for which the compiler makes code, if it is another one than `mi`
+function add_widened!(todo::Vector{MethodInstance}, mi::MethodInstance)
+    m, types = mi.def::Method, unwrap_unionall(mi.specTypes)::DataType
+    sig = get_compileable_sig(m, mi.specTypes, mi.sparam_vals)
+    (sig === nothing || sig === mi.specTypes) && return nothing
+    from, to = types.parameters, unwrap_unionall(sig).parameters
+    for i = 1:length(from)
+        # `Core.Typeof(Union{})` is `Core.TypeofBottom`, and inference does not know this
+        from[i] === Core.TypeofBottom && !(i <= length(to) && to[i] === Core.TypeofBottom) && return "an argument is `Union{}`, and the compiler makes one code for all types"
+    end
+    wide = specialize_method(m, sig, Base.typeintersect_env(sig, m.sig)[2]::SimpleVector)
+    has_instance(todo, wide) || push!(todo, wide)
+    return nothing
+end
+
+# If a method calls itself with types that grow, inference replaces them by larger ones to come to an end, and the type that it has for the result of the call
+# is that for the larger ones. In these, a type may be one that is not known exactly, as above. So this is refused. `edges[i]`: the bodies that body `i` calls
+function growing_recursion(L::Ledger)
+    edges = Vector{Int}[Int[] for _ in L.order]
+    for i = 1:length(L.order), t in L.order[i].tickets
+        t.kind === T_BODY && push!(edges[i], L.fns[t.callee::FnKey].number)
+    end
+    for i = 1:length(L.order)
+        m = L.order[i].key.mi.def
+        alone = true
+        for j = 1:length(L.order)
+            alone &= i == j || L.order[j].key.mi.def !== m
+        end
+        alone && continue
+        reached, todo = falses(length(L.order)), Int[i]
+        while !isempty(todo)
+            for k in edges[pop!(todo)]
+                reached[k] && continue
+                reached[k] = true
+                push!(todo, k)
+            end
+        end
+        for j = 1:length(L.order)
+            reached[j] && L.order[j].key.mi.def === m && is_larger(m::Method, L.order[i].key.mi.specTypes, L.order[j].key.mi.specTypes) && return L.order[j]
+        end
+    end
+    return nothing
+end
+
+# Would inference replace the types `to` in a call below one with the types `from`? With less to compare, it only does it more often
+function is_larger(m::Method, @nospecialize(from), @nospecialize(to))
+    from === to && return false
+    return limit_type_size(to, from, Union{}, InferenceParams().tuple_complexity_limit_depth, length(unwrap_unionall(m.sig).parameters) + 1) !== to
 end
 
 ###################
@@ -761,6 +869,12 @@ function check(world::UInt, mi::MethodInstance, table::RowTable=ROW_TABLE[])
     JLOptions().check_bounds == 2 && push!(L.refusals, refusal(0, :setup, "`--check-bounds=no`"))
     r = mi.def isa Method ? readable(mi.def) : refusal(0, :not_readable, NOT_READABLE_NO_SOURCE)
     r === nothing && (r = add_body!(K, key))
+    if r === nothing
+        # with these types the body would not be read as it runs
+        for t in (unwrap_unionall(mi.specTypes)::DataType).parameters
+            t !== Type && is_vague_type(t) && (r = refusal(0, :not_concrete, VAGUE_TYPE))
+        end
+    end
     if r isa Refusal
         push!(add_fn!(L, key, nothing).refusals, r)
         return L
@@ -787,6 +901,10 @@ function check(world::UInt, mi::MethodInstance, table::RowTable=ROW_TABLE[])
                 flag & IR_FLAG_INBOUNDS == 0 || (push!(fn.refusals, refusal_inbounds(fn, 0)); break)
             end
         end
+    end
+    if !refused(L)
+        fn = growing_recursion(L)
+        fn === nothing || push!(L.refusals, refusal(0, :native, str("a method calls itself with types that grow: ", name_of(fn.key.mi.def))))
     end
     return L
 end

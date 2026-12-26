@@ -134,7 +134,7 @@ function fuzz_program!(findings, stats, c::Case, rng, bodies, max, four)
     isempty(base.died) || push!(findings, Finding(:died, c.id, "", "", :none, base.died))
     base.yes || return
     stats.accepted += 1
-    mi = C.specialize_method(C._findsup(Base.signature_type(f, Tuple{types...}), nothing, Base.get_world_counter())[1])
+    mi = C.specialize_method(C._findsup(exact_call(Base.signature_type(f, Tuple{types...})), nothing, Base.get_world_counter())[1])
     # methods of the program itself are not hidden: that would only be another program
     targets = Tuple{Any,Method}[(sig, m) for (sig, m) in reached(mi) if m.module !== mod && has_marker(sig, mod)]
     hooks = Tuple{Any,Method}[]

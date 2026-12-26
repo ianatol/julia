@@ -222,7 +222,8 @@ end
     @test says(swap("premises = ()" => "premises = ((:always, 1),)"), "premise") && says(swap("premises = ()" => "premises = ((:any_bits, 3),)"), "premises") &&
         dropped(swap("premises = ()" => "premises = ((:any_bits, 1),)")) === nothing
     @test says(swap("id = 5" => "id = -1"), "id") && says(swap("id = 5" => "id = \"5\""), "id")
-    @test says(swap("listed = ()" => "listed = (\"dynamic in Base.nothing\" => \"x\",)"), "listed") && dropped(swap("listed = ()" => "listed = (\"dynamic\" => \"x\",)")) === nothing
+    # there is no way to say that a call is harmless, or that it is never reached
+    @test says(swap("inv = ()" => "listed = (), inv = ()"), "unknown") && says(swap("inv = ()" => "dead = (), inv = ()"), "unknown")
     # What is no record
     for text in ("x = 1", "run(`true`)", "audit(1)", "audit(id = 1, id = 2)", "audit(; kw...)", "using Base")
         @test_throws ArgumentError BC.parse_records(text)
@@ -304,6 +305,21 @@ end
     e = BC.row_table(Any[], Base.get_world_counter())
     @test isempty(e.rows) && isempty(e.makers) && isempty(e.needs)
     @test run_check(v -> v[1], Tuple{Vector{Int}}, e).status === :refused
+end
+
+# What the tool finds below the method of a record is in the record. A record may have more, for example methods that another record covers now
+@testset "the tool follows all calls" begin
+    src = BA.Source(joinpath(BorrowCoreTest.TREE, "base", "borrowck_audit.jl"))
+    table, _ = BA.table_of(src)
+    for r in src.records
+        r.kind === :audit || continue
+        m, types = BA.method_of(r)
+        below, open = BA.walk(m, BA.method_for(types, Any[])[2], table)
+        have = String[p.first for p in BC.record_hashes(r, :below)]
+        @test (BA.id_of(r), setdiff(String[BC.record_key(b) for b in below], have), open) == (BA.id_of(r), [], [])
+    end
+    # `d...` in `checked_dims` is taken apart with `Core.iterate`
+    @test occursin("\"Core._checked_mul_dims|boot.jl|Core.Tuple{Core.#_checked_mul_dims,Core.Int64,Core.Int64}\" => 0x", BA.renewed(src, 8, Any[])[1])
 end
 
 @testset "the tool" begin

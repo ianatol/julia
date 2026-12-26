@@ -373,7 +373,7 @@ const TICKET_LEDGERS = [
 ticket_ledger(e::TicketExample) = invokelatest(_ticket_ledger, BorrowCoreTest.CORE[], stage1_table(), e)
 function _ticket_ledger(BC::Module, table, e::TicketExample)
     world = Base.get_world_counter()
-    instance(sig) = C.specialize_method(C._findsup(sig, nothing, world)[1])
+    instance(sig) = C.specialize_method(C._findsup(exact_call(sig), nothing, world)[1])
     keys = Any[BC.FnKey(instance(b.sig), b.consts) for b in e.bodies]
     L = BC.Ledger(world, keys[1], table)
     interp = BC.KernelInterpreter(world)
@@ -392,7 +392,7 @@ function _ticket_ledger(BC::Module, table, e::TicketExample)
                     push!(fn.tickets, BC.Ticket(idx, n, BC.T_BODY, 0, keys[id]))
                 else
                     s = ir.stmts[idx][:stmt]
-                    sig = Tuple{Any[(x = C.argextype(a, ir); x isa Core.Const && x.val isa Type ? Type{x.val} : C.widenconst(x)) for a in s.args]...}
+                    sig = Tuple{Any[C.widenconst(C.argextype(a, ir)) for a in s.args]...}
                     r = only(r for r in table.rows if r.id == id)
                     mi = instance(sig)
                     mi.def === r.method && mi.specTypes <: r.types || error("ledger $(e.name): row $id does not fit $sig")

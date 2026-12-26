@@ -3,7 +3,7 @@
 
 module BorrowCoreTest
 
-export load_core, run_check, Report, small_fn, parse_solution, solution_text, compare_solutions, method_at
+export load_core, run_check, Report, small_fn, parse_solution, solution_text, compare_solutions, method_at, exact_call
 
 const C = Base.Compiler
 const TREE = normpath(joinpath(@__DIR__, "..", "..", ".."))
@@ -77,6 +77,10 @@ function Base.show(io::IO, r::Report)
     isempty(r.text) || print(io, "\n  ", r.text)
 end
 
+# `Type{T}` in the types of a test stands for the type `T` itself. `Core.TypeEgal{T}` is what dispatch sees for it
+exact(@nospecialize(t)) = Base.isTypeEq(t) && !Base.has_free_typevars(t) ? C.widenconst(C.Const(Base.type_parameter(t))) : t
+exact_call(@nospecialize(tt)) = Tuple{Any[exact(t) for t in tt.parameters]...}
+
 """
     run_check(f, types::Type{<:Tuple}, table=RowTable(); upto=:all) -> Report
     run_check(mi::MethodInstance, table=RowTable(); upto=:all) -> Report
@@ -86,7 +90,7 @@ The whole way from a method to an answer: `check`, `lower_all!`, `solve!`, `poli
 """
 function run_check(@nospecialize(f), @nospecialize(types::Type), table=nothing; upto::Symbol=:all)
     world = Base.get_world_counter()
-    tt = Base.signature_type(f, types)
+    tt = exact_call(Base.signature_type(f, types))
     match = C._findsup(tt, nothing, world)[1]
     match === nothing && return Report(:error, [], [], nothing, "no method for $tt")
     return run_check(C.specialize_method(match), table; upto)

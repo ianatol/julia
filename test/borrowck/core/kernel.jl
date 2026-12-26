@@ -61,6 +61,7 @@ mutable struct UserLatePlain; v::Vector{Int}; x::Int; UserLatePlain(v) = new(v);
 struct UserPoint; x::Int; y::Float64; end
 struct UserUnset; s::String; UserUnset() = new(); end
 struct UserText; s::String; end
+struct UserTypeField; t::Type{Int}; end
 primitive type UserBits 8 end
 abstract type UserAbstract end
 @enum UserEnum red green
@@ -80,7 +81,7 @@ const RIGHT_CALLS = Any[
     (setfield!, Any[UserMutable, K(:x), Any]), (setfield!, Any[Base.RefValue{Int}, K(:x), Int]), (setfield!, Any[Core.Box, K(:contents), Any]),
     (isdefined, Any[UserMutable, K(:v)]), (Core.sizeof, Any[K(Int)]), (Core.sizeof, Any[Int]), (getglobal, Any[K(@__MODULE__), K(:POINT)]), (getglobal, Any[K(@__MODULE__), K(:VECTOR)]),
     (Core._apply_iterate, Any[K(iterate), K(tuple), Tuple{Int,Any}]), (Core._apply_iterate, Any[K(iterate), K(getfield), Tuple{UserStruct}, K((1,))])]
-const RIGHT_TYPE_CALLS = Any[(Core.apply_type, Any[K(Vector), K(Int)], K(Vector{Int})), (fieldtype, Any[K(UserStruct), K(:x)], Type{Int})]
+const RIGHT_TYPE_CALLS = Any[(Core.apply_type, Any[K(Vector), K(Int)], K(Vector{Int})), (fieldtype, Any[K(UserStruct), K(:x)], K(Int))]
 const RIGHT_INTRINSICS = Any[(:neg_int, Any[Int8]), (:bswap_int, Any[Int32]), (:add_int, Any[UInt8, UInt8]), (:checked_sdiv_int, Any[Int, Int]), (:not_int, Any[Bool]), (:and_int, Any[Bool, Bool]), (:eq_int, Any[Int, Int]),
     (:shl_int, Any[Int, UInt8]), (:sdiv_int, Any[Int, K(2)]), (:urem_int, Any[UInt, K(UInt(3))]), (:neg_float, Any[Float16]), (:add_float, Any[Float64, Float64]), (:fma_float, Any[Float32, Float32, Float32]),
     (:sitofp, Any[K(Float32), Int]), (:uitofp, Any[K(Float64), UInt]), (:fptosi, Any[K(Int), Float64]), (:fptoui, Any[K(UInt8), Float64]), (:fptrunc, Any[K(Float32), Float64]), (:fpext, Any[K(Float64), Float32]),
@@ -115,11 +116,12 @@ const RIGHT_STATEMENTS = Any[
     (Any[Expr(:loopinfo, Symbol("julia.simdloop"), nothing)], Any[Nothing], Any[FNTYPE]), (Any[Expr(:loopinfo, Symbol("julia.simdloop"))], Any[Nothing], Any[FNTYPE]),
     (Any[Expr(:the_exception), Expr(:call, isa, S(1), ErrorException), Expr(:call, typeof, S(1))], Any[Any, Bool, DataType], Any[FNTYPE]), (Any[GlobalRef(@__MODULE__, :POINT)], Any[UserPoint], Any[FNTYPE]), (Any[GlobalRef(Base, :add_int)], Any[Any], Any[FNTYPE]),
     # new objects
-    (Any[Expr(:new, UserStruct, 1, A(2))], Any[UserStruct], Any[FNTYPE, Vector{Int}]), (Any[Expr(:new, A(2), 1, A(3))], Any[UserStruct], Any[FNTYPE, Type{UserStruct}, Vector{Int}]), (Any[Expr(:new, UserMutable, 1, A(2))], Any[UserMutable], Any[FNTYPE, Vector{Int}]),
+    (Any[Expr(:new, UserStruct, 1, A(2))], Any[UserStruct], Any[FNTYPE, Vector{Int}]), (Any[Expr(:new, A(2), 1, A(3))], Any[UserStruct], Any[FNTYPE, Core.TypeEgal{UserStruct}, Vector{Int}]), (Any[Expr(:new, UserMutable, 1, A(2))], Any[UserMutable], Any[FNTYPE, Vector{Int}]),
     (Any[Expr(:new, UserLater, 1)], Any[UserLater], Any[FNTYPE]), (Any[Expr(:new, UserAtomic, 1)], Any[UserAtomic], Any[FNTYPE]), (Any[Expr(:new, Tuple{Int,Int}, 1, 2)], Any[Tuple{Int,Int}], Any[FNTYPE]), (Any[Expr(:new, IndexLinear)], Any[IndexLinear], Any[FNTYPE]),
     (Any[Expr(:new, UserToken)], Any[UserToken], Any[FNTYPE]), (Any[Expr(:splatnew, UserPoint, A(2))], Any[UserPoint], Any[FNTYPE, Tuple{Int,Float64}])]
 # (phrase, statements, types, argument types): the last statement is refused
 const MORE_WRONG_STATEMENTS = Any[
+    (:new, Any[Expr(:new, A(2), 1, A(3))], Any[UserStruct], Any[FNTYPE, Type{UserStruct}, Vector{Int}]), (:not_concrete, Any[Expr(:new, UserTypeField, A(2))], Any[UserTypeField], Any[FNTYPE, Type{Int}]),
     (:operand, Any[Core.GotoIfNot(QuoteNode(red), 1)], Any[Any], Any[FNTYPE]), (:form, Any[Core.GotoIfNot(QuoteNode(1), 1)], Any[Any], Any[FNTYPE]), (:operand, Any[Core.ReturnNode(QuoteNode(Base))], Any[Any], Any[FNTYPE]),
     (:operand, Any[Core.UpsilonNode(QuoteNode(red))], Any[Any], Any[FNTYPE]), (:operand, Any[Core.PhiNode(Int32[1], Any[QuoteNode(red)])], Any[Any], Any[FNTYPE]), (:operand, Any[Core.PhiCNode(Any[QuoteNode(red)])], Any[Any], Any[FNTYPE]),
     (:operand, Any[Core.PiNode(Core.PiNode(A(2), Vector{Int}), Any)], Any[Any], Any[FNTYPE, Any]), (:operand, Any[Expr(:call, typeof, Expr(:boundscheck))], Any[Any], Any[FNTYPE]), (:form, Any[Expr(:leave, A(2))], Any[Any], Any[FNTYPE, Any]),
@@ -171,8 +173,16 @@ const WRONG_EXCEPTIONS = Any[Expr(:call, isa, 1, S(1)), Expr(:call, isa, S(1), S
         must(phrase_of(ask_call(f, Any[longest; Int])) === :builtin, ("accepted: too many arguments", f))
     end
     must(phrase_of(ask_call(Core.apply_type, Any[], K(Int))) === :builtin, "accepted: apply_type()")
-    must(phrase_of(ask_call(fieldtype, Any[K(UserStruct)], Type{Int})) === :builtin, "accepted: fieldtype(T)")
-    must(phrase_of(ask_call(fieldtype, Any[K(UserStruct), K(:x), Int], Type{Int})) === :builtin, "accepted: fieldtype(T, x, y)")
+    must(phrase_of(ask_call(fieldtype, Any[K(UserStruct)], K(Int))) === :builtin, "accepted: fieldtype(T)")
+    must(phrase_of(ask_call(fieldtype, Any[K(UserStruct), K(:x), Int], K(Int))) === :builtin, "accepted: fieldtype(T, x, y)")
+    # a type that is known up to equality is not the type itself
+    must(phrase_of(ask_call(fieldtype, Any[K(UserStruct), K(:x)], Type{Int})) === :builtin, "accepted: fieldtype with the result Type{Int}")
+    for T in (Type{Int}, Type, Type{<:Real}, Union{Int,Type{Int}}, Tuple{Type{Int},Int}, Tuple{Vararg{Type}}, Tuple{Tuple{Type{<:Real}}}), f in (typeof, ===, tuple, isa)
+        must(phrase_of(ask_call(f, Any[T, K(Int)][1:(f === typeof ? 1 : 2)])) === :not_concrete, ("accepted", f, T))
+    end
+    for T in (Core.TypeEgal{Int}, DataType, Vector{Type{Int}}, @NamedTuple{a::Type{Int}}, Tuple{DataType,Int}, Tuple{Vector{Type}}, Core.TypeofBottom)
+        must(!is_refused(ask_call(===, Any[T, K(Int)])), ("refused", T))
+    end
     for (f, ts) in MORE_WRONG_INTRINSICS
         must(phrase_of(ask_call(intrinsic(f), ts)) === :intrinsic, ("accepted", f, ts))
     end
@@ -448,13 +458,12 @@ remove_comparisons() = foreach(m -> m.module in (Core, Base) || Base.delete_meth
         @test verdict(re, n; table=change_row(15; foreign=[(name, true)])) == [:closure]
         @test verdict(re, n; table=change_row(15; foreign=[("jl_throw", false)])) == [:closure]
         @test verdict(re, n; table=change_row(15; foreign=Tuple{String,Bool}[])) == [:closure]
-        # calls that cannot be followed
+        # every method of the tuple `f(x...)` in it is followed
         two = "f(n::Int) = Matrix{Int}(undef, n, n)"
         @test verdict(two, n) == []
-        @test verdict(two, n; table=change_row(8; listed=Tuple{Method,Symbol}[])) == [:closure]
-        m = which(Core.checked_dims, (Int, Int))
-        @test verdict(two, n; table=change_row(8; listed=[(m, :dynamic)])) == [:closure]
-        @test verdict(two, n; table=change_row(8; listed=[(which(size, (Vector{Int},)), :_apply_iterate)])) == [:closure]
+        mul = which(Core._checked_mul_dims, (Int, Int))
+        eight = only(r for r in kernel_table().rows if r.id == 8)
+        @test mul in eight.below && verdict(two, n; table=change_row(8; below=filter(!=(mul), eight.below))) == [:closure]
         # makers
         t = kernel_table()
         unit(; types=t.makers[1].types, makes=t.makers[1].makes) = BC.RowTable(t.rows, [BC.Maker(31, t.makers[1].method, types, makes, ""); t.makers[2:end]], BC.Need[])
@@ -476,13 +485,13 @@ remove_comparisons() = foreach(m -> m.module in (Core, Base) || Base.delete_meth
             arg = occursin("RefValue", source) ? Base.RefValue{Int} : Int
             f, g = invokelatest(getglobal, mod, :f), invokelatest(getglobal, mod, :g)
             m = only(methods(g))
-            r = BC.mkrow(1, m, Tuple{typeof(g),Any}, BC.L_READ, (:borrow,), :static; table(m, mod)...)
+            r = invokelatest(BC.mkrow, 1, m, Tuple{typeof(g),Any}, BC.L_READ, (:borrow,), :static; table(m, mod)...)
             rows = [r; get(extra, :rows, BC.Row[])...]
             t = BC.RowTable(rows, BC.Maker[], BC.Need[])
             report = run_check(Base.method_instance(f, (arg,)), t; upto=:gate)
+            get(ENV, "WHY", "") == "" || println(report)
             return sort!(unique!(Symbol[x[3].phrase for x in report.refusals]))
         end
-        listed(what) = (m, mod) -> (; listed=[(m, what)])
         call = "\nf(x::Int) = g(x)"
         @test row_for("g(@nospecialize x) = 1" * call) == []
         for (body, what) in Any[("Core.invoke(sin, Tuple{Int}, 1)", :invoke), ("invokelatest(sin, x)", :invokelatest), ("Core.invoke_in_world(0x0000000000000001, sin, x)", :invokelatest), ("modifyfield!(Ref(1), :x, +, 1)", :modifyfield!),
@@ -492,12 +501,10 @@ remove_comparisons() = foreach(m -> m.module in (Core, Base) || Base.delete_meth
             what === :_apply_iterate && (src = "g(x) = (h = Base.inferencebarrier(x); sin(h...); 1)" * call)
             what === :modifyfield! && (src = "g(x::Base.RefValue{Int}) = (modifyfield!(x, :x, +, 1); 1)\nf(x::Base.RefValue{Int}) = g(x)")
             @test (what, row_for(src; table=below)) == (what, [:closure])
-            @test (what, row_for(src; table=(m, mod) -> (; below(m, mod)..., listed=[(m, what)]))) == (what, [])
-            @test (what, row_for(src; table=(m, mod) -> (; below(m, mod)..., listed=[(m, :other)]))) == (what, [:closure])
         end
-        # never, whatever the record says
+        # nor these
         for body in ("Core.Intrinsics.llvmcall(\"ret i64 1\", Int, Tuple{})", "Core.setglobal!(Main, :x, 1)", "@cfunction(sin, Cint, (Cint,))", "Core._setsuper!(Int, Any)")
-            @test (body, row_for("g(x) = ($body; 1)" * call; table=(m, mod) -> (; listed=[(m, w) for w in (:invoke, :dynamic, :opaque_closure)]))) == (body, [:closure])
+            @test (body, row_for("g(x) = ($body; 1)" * call)) == (body, [:closure])
         end
         # each instance is walked: the method of the user is not in the audit
         src = "h(x) = 1\ng(x) = h(x)" * call

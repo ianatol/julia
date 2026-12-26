@@ -865,6 +865,8 @@ The intended guarantee assumes that
 * the caller of the entry point keeps its signature;
 * `stdout` and `stderr` are streams of Julia itself that have a lock;
 * no C function calls back into Julia code that was not checked, for example a timer that other code gave to libuv, which runs when a task waits;
+* nobody changes methods, their code, types or bindings in place, for example with `setfield!` on an object of `Core`. New methods and
+  new values of constants are noticed, as they belong to a new world;
 * the operating system and the hardware behave.
 
 Each report of a program without violations repeats this in short, with the trusted functions it used.

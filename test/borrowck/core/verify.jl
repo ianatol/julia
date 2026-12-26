@@ -58,7 +58,7 @@ own2(m, names, modes) = m
 end
 const VP = VerifyPrograms
 
-instance_of(@nospecialize(tt)) = C.specialize_method(C._findsup(tt, nothing, Base.get_world_counter())[1])
+instance_of(@nospecialize(tt)) = C.specialize_method(C._findsup(exact_call(tt), nothing, Base.get_world_counter())[1])
 
 # (types, is it trusted, group, mode, result) or a part of the reason of the refusal
 const SIGNATURES = Any[

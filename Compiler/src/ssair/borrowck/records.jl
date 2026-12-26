@@ -628,15 +628,6 @@ function record_unsafe(m::Method)
     return out
 end
 
-# The call at the number `n` of a method, as `dead` writes it: the number and the text. "" if there is no call
-function record_call(m::Method, n::Int)
-    src = record_source(m)
-    1 <= n <= length(src.code) || return ""
-    s = src.code[n]
-    isexpr(s, :(=)) && (s = s.args[2])
-    return isexpr(s, :call) ? str(n, ": ", record_show(m, src, s)) : ""
-end
-
 const RECORD_PROMISES = Symbol[:consistent, :effect_free, :nothrow, :terminates_globally, :terminates_locally, :notaskstate, :inaccessiblememonly, :noub,
     :noub_if_noinbounds, :consistent_overlay, :nortcall]
 
@@ -703,41 +694,70 @@ function record_has(xs::Vector{String}, x::String)
     return false
 end
 
-# The constants that are data, with their values
-function record_collect_env!(out::Vector{Pair{String,UInt64}}, src::CodeInfo, @nospecialize(x))
+# The globals in a piece of code, each once
+function record_collect_globals!(out::Vector{GlobalRef}, src::CodeInfo, @nospecialize(x))
     if x isa CodeInfo
         for s in x.code
-            record_collect_env!(out, x, s)
+            record_collect_globals!(out, x, s)
         end
     elseif x isa Expr
         for a in x.args
-            record_collect_env!(out, src, a)
+            record_collect_globals!(out, src, a)
         end
         ref = record_module_access(src, x)
-        ref === nothing || record_collect_env!(out, src, ref)
+        ref === nothing || record_collect_globals!(out, src, ref)
     elseif x isa ReturnNode
-        Base.isdefined(x, :val) && record_collect_env!(out, src, x.val)
+        Base.isdefined(x, :val) && record_collect_globals!(out, src, x.val)
     elseif x isa GotoIfNot
-        record_collect_env!(out, src, x.cond)
+        record_collect_globals!(out, src, x.cond)
     elseif x isa EnterNode
-        Base.isdefined(x, :scope) && record_collect_env!(out, src, x.scope)
+        Base.isdefined(x, :scope) && record_collect_globals!(out, src, x.scope)
     elseif x isa GlobalRef
+        for y in out
+            y.mod === x.mod && y.name === x.name && return out
+        end
+        push!(out, x)
+    end
+    return out
+end
+
+# What the globals in the code of these methods are when the table is made. A method without source has no code that a row could rely on
+function row_globals(root::Method, below::Vector{Method})
+    refs = GlobalRef[]
+    for i = 0:length(below)
+        m = i == 0 ? root : below[i]
+        Base.isdefined(m, :source) && m.source !== nothing || continue
+        src = _uncompressed_ir(m)::CodeInfo
+        record_collect_globals!(refs, src, src)
+    end
+    out = RowGlobal[]
+    for ref in refs
+        known, value = record_constant(ref)
+        push!(out, RowGlobal(ref, known, value))
+    end
+    return out
+end
+
+# The constants that are data, with their values
+function record_collect_env!(out::Vector{Pair{String,UInt64}}, m::Method)
+    src = record_source(m)
+    for x in record_collect_globals!(GlobalRef[], src, src)
         known, value = record_constant(x)
-        known && !record_is_name(value) || return out
+        known && !record_is_name(value) || continue
         name = str(record_module(x.mod), ".", record_word(record_plain_name(x.name)))
         w = RecordWriter()
         record_value(w, value)
         h = record_hash(record_text(w))
+        there = false
         for p in out
             # two constants with a name that lowering made
             p.first == name && p.second != h && record_error(str("two constants are called ", name))
-            p.first == name && return out
+            there |= p.first == name
         end
-        push!(out, Pair{String,UInt64}(name, h))
+        there || push!(out, Pair{String,UInt64}(name, h))
     end
     return out
 end
-record_collect_env!(out::Vector{Pair{String,UInt64}}, m::Method) = (src = record_source(m); record_collect_env!(out, src, src))
 record_env(m::Method) = record_collect_env!(Pair{String,UInt64}[], m)
 
 # Must a method that a row reaches be mentioned in `needs`, or have a record of its own?
@@ -754,11 +774,11 @@ end
 
 const RECORD_KEYS = IdDict{Symbol,Vector{Symbol}}(
     :audit => Symbol[:id, :stage, :mod, :name, :file, :line, :types, :lowering, :modes, :ret, :premises, :claim, :visible, :after_throw, :unsafe, :promises,
-                     :needs, :foreign, :listed, :dead, :inv, :fp, :below, :env, :tests, :by, :second],
+                     :needs, :foreign, :inv, :fp, :below, :env, :tests, :by, :second],
     :maker => Symbol[:id, :stage, :mod, :name, :file, :line, :types, :makes, :invariant, :fp, :by, :second],
     :needs => Symbol[:mod, :name, :file, :line, :types, :text])
 # These can be left out, which means that there are none. Anything that is missing without a good reason is found later, as they are compared with the code
-const RECORD_OPTIONAL = Symbol[:premises, :unsafe, :promises, :needs, :foreign, :listed, :dead, :inv, :below, :env]
+const RECORD_OPTIONAL = Symbol[:premises, :unsafe, :promises, :needs, :foreign, :inv, :below, :env]
 
 # Reads a file of records. It is Julia code that only calls `audit(; ...)`, `maker(; ...)` and `needs(; ...)`. Nothing is evaluated here. Throws
 # if the file has something else in it
@@ -980,39 +1000,6 @@ function record_hashes(r::Record, key::Symbol)
     return out
 end
 
-# The calls that are never reached for the types of the record: `"12: f(x)" => ("reason", "reason")`. The second reader has to find out for themselves why this
-# is true, so there are two reasons. The number belongs to the code with the fingerprint `fp`, and the text shows that the right one is meant
-function record_dead(r::Record, m::Method, @nospecialize(types))
-    list, out = record_get(r, :dead), Int[]
-    list isa Tuple || record_error("`dead` is not a tuple")
-    nfields(list) == 0 || is_exact_call(types) || record_error("`dead` is only possible if `types` is the type of one call, without variables or abstract types")
-    for i = 1:nfields(list)
-        p = Core.getfield(list, i)
-        p isa Pair && p.first isa String || record_error("`dead` can only have pairs of a call and two reasons")
-        why = p.second
-        why isa Tuple{String,String} || record_error(str("`dead` does not have two reasons for `", p.first, "`"))
-        record_filled(why[1]) && record_filled(why[2]) || record_error(str("`dead` has no reason of each reader for `", p.first, "`"))
-        why[1] == why[2] && record_error(str("`dead` has the same reason twice for `", p.first, "`"))
-        n = record_leading_number(p.first)
-        line = record_call(m, n)
-        !isempty(line) && line == p.first || record_error(str("`dead` has a line that fits to nothing: `", p.first, "`"))
-        for k in out
-            k == n && record_error(str("`dead` has `", p.first, "` twice"))
-        end
-        push!(out, n)
-    end
-    return out
-end
-function record_leading_number(s::String)
-    n = 0
-    for i = 1:min(ncodeunits(s), 9)
-        c = codeunit(s, i)
-        0x30 <= c <= 0x39 || return n
-        n = 10n + Int(c - 0x30)
-    end
-    return 0
-end
-
 # Are these the same, each as often?
 function record_compare(key::Symbol, has::Vector{String}, wants::Vector{String})
     a, b = record_sort!(copy(has)), record_sort!(copy(wants))
@@ -1114,8 +1101,6 @@ function record_maker(r::Record, id::Int, m::Method, @nospecialize(types::Type))
     return Maker(id, m, types, unwrap_unionall(T).name, record_string(r, :invariant))
 end
 
-const RECORD_LISTED = Symbol[:invoke, :invokelatest, :modifyfield!, :finalizer, :_task, :opaque_closure, :_apply_iterate, :dynamic]
-
 function record_row(st::RecordState, m::Method, @nospecialize(types::Type), x::RecordIndex)
     r = st.record
     record_string(r, :claim); record_string(r, :visible); record_string(r, :after_throw)
@@ -1156,10 +1141,6 @@ function record_row(st::RecordState, m::Method, @nospecialize(types::Type), x::R
         push!(want_names, q.first)
     end
     record_compare(:env, names, want_names)
-    listed = Tuple{Method,Symbol}[]
-    for key in record_reasons(r, :listed)
-        push!(listed, record_listed(key, m, st.below, x))
-    end
     lowering, modes, ret = record_lowering(record_get(r, :lowering)), record_get(r, :modes), record_get(r, :ret)
     modes isa Tuple || record_error("`modes` is not a tuple")
     n = record_operands(types)
@@ -1173,8 +1154,7 @@ function record_row(st::RecordState, m::Method, @nospecialize(types::Type), x::R
         p isa Tuple && nfields(p) == 2 && Core.getfield(p, 1) isa Symbol && Core.getfield(p, 2) isa Int && 0 <= Core.getfield(p, 2) <= n || record_error("`premises` can only have pairs of a name and an argument")
         push!(premises, (record_premise(Core.getfield(p, 1)), Core.getfield(p, 2)))
     end
-    dead = record_dead(r, m, types)
-    row = mkrow(st.id, m, types, lowering, modes, ret; premises, below=st.below, needs=st.needs, foreign=Tuple{String,Bool}[(f, false) for f in foreign], listed, dead)
+    row = mkrow(st.id, m, types, lowering, modes, ret; premises, below=st.below, needs=st.needs, foreign=Tuple{String,Bool}[(f, false) for f in foreign])
     static = row.ret == RET_STATIC || row.ret == RET_NONE
     lowering === L_READ && !static && record_error("a row that only reads has to have the result `:static` or `:none`")
     lowering === L_RELEASE && row.ret != RET_NONE && record_error("a row that releases has to have the result `:none`")
@@ -1192,17 +1172,6 @@ end
 record_lowering(@nospecialize(x)) = x === :call ? L_CALL : x === :read ? L_READ : x === :release ? L_RELEASE : x === :move ? L_MOVE : record_error("`lowering` is unknown")
 record_premise(x::Symbol) = x === :any_bits ? P_ANY_BITS : x === :in_handler ? P_IN_HANDLER : x === :length ? P_LENGTH : x === :state ? P_STATE :
     record_error(str("the premise `", x, "` is unknown"))
-
-# "invoke" in the method itself, or "invoke in " and the key of a method in `below`
-function record_listed(key::String, root::Method, below::Vector{Method}, x::RecordIndex)
-    for what in RECORD_LISTED
-        key == Base.String(what) && return (root, what)
-        for m in below
-            key == str(what, " in ", record_key(m)) && return (m, what)
-        end
-    end
-    record_error(str("`listed` has a line that fits to nothing: `", key, "`"))
-end
 
 # What depends on other records. Returns the reason to leave this one out, or ""
 function record_cross(st::RecordState, all::Vector{RecordState})

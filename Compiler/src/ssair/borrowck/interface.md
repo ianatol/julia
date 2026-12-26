@@ -114,10 +114,9 @@ stage 1 as test data (`stage1_table()`). They are not audited. `core_table()` in
 * Premises: `(P_ANY_BITS, i)` holds if operand `i` is, or has as its type, an `Array{T}` with `any_bits(T)`. `(P_IN_HANDLER, _)` holds if the statement is only reached through a handler, before the `:pop_exception` of it. `P_LENGTH` and `P_STATE` never hold.
 * `closed`: the methods that are reached from the instance have to be in `below`. One that has a row itself is not entered, and this row has to have no premise unless its method is in `needs`.
 * `foreign` has the names as in the first argument of `:foreigncall`, as text (`"(:memmove,)"`), and `true` if it may run Julia code. Only `false` is accepted.
-* `listed`: `(method, what)` allows a call in the code of `method` that `closed` cannot follow. `what` is `:invoke`, `:invokelatest`, `:modifyfield!`, `:finalizer`, `:_task`, `:opaque_closure`, `:_apply_iterate`, or `:dynamic` for the call of
-  something that is not known.
+* `globals`: each global in the code of `method` and of `below`, whether it was a constant when the row was made, and its value. `mkrow` fills it. See "What is compared at each check".
 
-* `dead`: numbers of calls in the source of `method` itself that are never reached for the types of the row. See "Calls that are never reached".
+There is no way to say that a call is harmless although it cannot be followed, or that a call is never reached. (Records had `listed` and `dead` for this. A record with one of them is refused.) If a row cannot be made because of such a call, its method is no row.
 
 ### Records
 
@@ -125,61 +124,66 @@ stage 1 as test data (`stage1_table()`). They are not audited. `core_table()` in
 
 ```julia
 audit(; id::Int, stage::Int, mod::Symbol, name::Symbol, file::String, line::Int, types::Type, lowering::Symbol, modes::Tuple, ret, premises=(),
-      claim::String, visible::String, after_throw::String, unsafe=(), promises=(), needs=(), foreign=(), listed=(), dead=(), inv=(), fp::UInt64, below=(), env=(),
+      claim::String, visible::String, after_throw::String, unsafe=(), promises=(), needs=(), foreign=(), inv=(), fp::UInt64, below=(), env=(),
       tests::Symbol, by::String, second::String)
 maker(; id, stage, mod, name, file, line, types, makes::Symbol, invariant::String, fp, by, second)
 needs(; mod, name, file, line, types, text::String)
 ```
 
-`lowering` is `:call`, `:read`, `:release` or `:move`. `premises` are pairs like `(:any_bits, 1)`. `needs`, `foreign` and `listed` have a reason for each entry: `"key" => "reason"`. `below` and `env` are pairs of a string and a fingerprint.
+`lowering` is `:call`, `:read`, `:release` or `:move`. `premises` are pairs like `(:any_bits, 1)`. `needs` and `foreign` have a reason for each entry: `"key" => "reason"`. `below` and `env` are pairs of a string and a fingerprint.
 The method is one of the function that `types` calls, in this `file`, with `types <: m.sig` and the fingerprint `fp`. If that is not exactly one, the record makes no row. `row_table(records, world, why)` returns the table, and never throws because of a
 record. Ids are unique over rows and makers.
 
-### Calls that are never reached
+### Types as values
 
-`closed` and rule A4 go through the code that inference leaves. Nothing is evaluated, so a branch on `isprimitivetype(T)` stays there with both sides, although only one of them can happen for the types of the row. For
-`reinterpret(::Type{UInt}, ::Int)` the other side is `_reinterpret`, which reaches more than 400 methods and a generated function. Then no record is possible. A record can say that such a call is never reached:
+A call is looked up for the types that dispatch uses, and code is read for exactly these types. For a type `X` as an argument, this is `Core.TypeEgal{X}` (`Core.TypeofBottom` for `Union{}`), and not `Type{X}`: `f(x::T) where T` called as `f(Int)` runs with `T === DataType`.
+So `dispatch_type(t)` is `widenconst(t)`, and `FnKey`s of bodies and rows have such types. An entry point has to have them too. `Tuple{typeof(f),Type{Int}}` is refused.
 
-```julia
-      dead = (
-          "17: _reinterpret(Out, x)" => ("why, by the first reader", "why, by the second reader"),),
-```
+`Type{X}` as the type of an operand only says that it is a type equal to `X`, which can be another object. Inference then believes that `T` is `Type{X}`, which it never is, and what it says about the call is wrong. So **an operand of a call, `:new` or `:splatnew` of whose type
+this is all that is known is refused** (`:not_concrete`). `is_vague_type(t)` tells it, and `account_unsure(t)` is the same question, asked by the audit in its own way:
 
-The line is the number of the statement in the lowered code (as `Base.uncompressed_ir(method)` prints it) and its text as in `unsafe`. Both walks then do not enter this statement. **This is a claim like the others**: only the two readers know that it is right, and if it is wrong,
-nobody has looked at the code behind it. What makes sure that it is used for nothing else:
+* `Type`, `Type{X}`, `Type{<:X}`, also in a union, below a `where`, or as a bound of a type parameter;
+* a tuple type with such an element, on any level, also in `Vararg` or `PartialStruct`, as the type of a tuple is made of the types of its elements: `(Int, 1)` is a `Tuple{DataType,Int}`.
+* Not `Vector{Type{Int}}` or another struct: there the parameter is a part of the type of the object. But what is read from it is such an operand.
+* `DataType`, `UnionAll` and `Union` are concrete, and right. In code that is only walked through (below), `Type` alone is right as well: inference makes no `T` of it.
 
-| the entry does not count | because |
+### Native code
+
+The compiler does not make code for each type of an argument. For `@nospecialize`, for a function that is only passed on, for many varargs, and for types in tuples, it infers and compiles the method for a wider type (`get_compileable_sig`), and calls that. In this code, types can be known less than in the code
+that the kernel has read, and then the compiler makes the mistake above, where the kernel could not see it. The same happens if inference replaces the types of a method that calls itself by larger ones, as they grow (`limit_type_size`). Hence (phrase `:native`, rule A12):
+
+* `widened` looks at the native signature of each body and row. If it is another one, it goes through this code and what it reaches (at most `MAX_BODIES`), and refuses it if there is a call with a type that is not known. More than `MAX_REACHED` methods for a call end this way: inference does not use any of them then.
+* `growing_recursion` refuses a program in which a body reaches itself again with larger types.
+
+Not looked at: the native code below a trusted method, and recursion inside of audited code.
+
+### What is reached below a row
+
+`closed`, and A4 in the audit, follow each call in the code of the row for the types of the instance. If the types in a call are not concrete, all methods that match are followed, at most `MAX_REACHED`, and each has to be in `below` or has to have a row. Refused are: a call of something that is not known, a call for which a
+type is not known (above), a builtin function that is not in `QUIET_BUILTINS`, an opaque closure, and `f(x...)` if the elements of `x` are not known. What was found is evidence, also that there was no method, so a method that is defined later is noticed.
+
+The code is that after inference. A branch is only left out if inference has seen that it is not taken. For `reinterpret(UInt, ::Int)` it sees this as Base has inferred `isprimitivetype(UInt)`. If a method of a user makes this result invalid, the branch with `_reinterpret` is there again, and the row is
+refused, although it may still be right.
+
+### What is compared at each check
+
+A row is made once, but a check has a world of its own. In both walks, each time:
+
+| | |
 |:--|:--|
-| for other types | `types` has to be the type of exactly one call: a concrete type or `Type{T}` for each argument, no variable, union, `Vararg` or abstract type (`is_exact_call`). Otherwise there is no row, and `RowTable` throws. Both walks also compare the instance |
-| for other code | the number and the text have to fit the method with the fingerprint `fp` |
-| for another method | a walk only uses it in the method object of the row, not in methods below it, even if they have the same call at the same place |
-| in another row | each walk goes on with the row of a method, if it has one, and only that row's entries count there. The method of a row that calls itself with other types is another instance |
-| for something that is not a call, or that was changed by inference | the statement is found by the number that inference keeps for it, and has to be a call with as many operands as in the source |
-| without the second reader | there are two reasons, both filled in, and not the same |
-| if every run gets to the call | rule A4: there has to be a way through the code on which the call does not happen |
+| methods | found again in the world of the check, and compared as objects with those of the row |
+| globals | `row.globals`: a global that was a constant has to be a constant with the identical value, one that was not may not have become one. The gate uses the partitions of the binding in the world of the check, which are evidence. The audit asks for the binding in that world, and also tests that each global in the code is in the list |
+| types of the instance | against `row.types`, and the premises |
 
-So it belongs into **a small row of its own for the method that has the branch**, and not into the rows that reach it. This is why a row for `getindex(::Matrix{T}, ::Int, ::Int) where T` cannot have such an entry: `reinterpret` could be
-reached there with other types.
+The text of `foreign`, `needs` and `unsafe` was compared with the code when the table was made, and relies on the code of a method object, which does not change.
 
-`contrib/borrowck/audit.jl` helps:
+What remains an **assumption**, and is compared only when the table is made or not at all:
 
-* `new audit ID TYPES` fails if something below has no text, and prints the way that leads there. Look for the call on this way that is never reached, and make a record for exactly the types with which its method is called.
-* If TYPES is the type of one call, `new audit ID TYPES` first prints the candidates: each call in the method itself that can be avoided, and without which less is below: `# if this is never reached, ... 17: _reinterpret(Out, x)`.
-  This is a hint where to look, and does not say that the call is dead.
-* `--dead=N` (more than once) with `new audit` makes the record with this line, both reasons as `TODO`, and `below`, `listed` and so on without what is behind the call.
-* `code ID` shows the line to the second reader without the reasons.
-* `renew ID` keeps the reasons if the method did not change. Otherwise it marks them, or reports the line as gone if there is another call at this place.
-
-The three rows of stage 1 that need this are made in this order (`test/borrowck/core/dead.jl` does it with reasons that are not real):
-
-```
-julia contrib/borrowck/audit.jl --dead=17 new audit 22 'Tuple{typeof(reinterpret), Type{UInt}, Int}'
-julia contrib/borrowck/audit.jl new audit 4 'Tuple{typeof(getindex), Array{T,2}, Int, Int} where T'
-julia contrib/borrowck/audit.jl new audit 6 'Tuple{typeof(Base._setindex!), Array{T,2}, T, Int, Int} where T'
-julia contrib/borrowck/audit.jl new audit 13 'Tuple{Type{StepRange{Int,Int}}, Int, Int, Int}'
-```
-
-The first one has to be complete, with both readers, in the file of records before the others are made. They have `reinterpret` in `below` and in `needs` (the record is not for all types of the method, so this needs a reason), and its `bitcast` in `unsafe`.
+* Nobody changes a `Method`, a `CodeInfo`, a `DataType` or a binding in place (`setfield!` on objects of Core, `ccall`s into the runtime). This replaces what runs and leaves no trace in a world. The fingerprints would only show it when a table is made again.
+* The contents of an object behind a constant, if it can change. The value is compared with `===`.
+* The functions of the C runtime, builtins and intrinsic functions are those of the Julia for which the records were written, and native code does what the source says in its world.
+* The results that inference has in its cache for the native interpreter are right for their world.
+* The signatures of trusted methods, and what the readers of a record wrote.
 
 ## Functions and operations
 
@@ -306,7 +310,9 @@ Section 9 of the plan has the rules A1 to A9. It is only asked if there are no r
 * A8: also a trusted method has no promise about effects itself. A3: it does not belong to Julia.
 * A2: `:isdefined` is only right for a type parameter that exists, with a result of the type `Bool`.
 * A1, A5: `M.x` has the ticket `T_FORM`, and `getproperty(::Module, ::Symbol)` has to be the method of Base, from a list of its own. The global then has to be allowed as an operand. A constant module as any other operand is an error of A5.
+* A3: also the globals in the code of a row and below, see "What is compared at each check".
 * A4: goes on with the row of a method below, if it has one for these types, as `closed` does.
+* A1, A6: a call or a new object with a type that is not known. A12: native code that is wider than what was read, and types that grow in a recursion.
 * A9: the operations with the `idx` of a statement are at least those in the table above. The operations of all blocks together count. A value that may be represented by parts is not looked at.
 * A10, which the plan does not have: the control flow. An event is a statement with operations, a `return`, or the phi nodes of a block for one way to it. For each place where an event stands in the blocks, each event that can
   come next in the code can come next there, a statement in a `try` can go to its handler, and the block of an event has a handler if and only if the statement has one.
@@ -330,20 +336,13 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
   accepted.
 * `s_some`: `pairs(v)` calls `axes` for a `OneTo{Int}`. Record 9 is only for arrays, as only these were audited, and a method with a row is not read for other types.
 
-## Known holes
-
-Found by the second readers of the records of stage 1. They are in the kernel, and a record cannot close them. **As long as they are open, `accepted` is no proof for a program in which a type is an argument.**
-
-* `dispatch_type` says `Type{X}` for a constant type `X`, but dispatch uses `Core.TypeEgal{X}`. For `f(x::T) where T`, the kernel reads `f(X)` with `T = Type{X}`, and what runs has `T = DataType`. So a branch on `T` is read on the wrong side.
-* For an operand that is not constant and has the inferred type `Type{X}`, for example a field, inference itself makes the same mistake, and the type of the result is wrong. `all_concrete`, `is_exact_call` and `account_known` accept such an operand. A program without
-  `unsafe` code that crashes is accepted. (In the records, `vect` and `Enumerate` are limited to types that are not a type of a type for this reason.)
-
-`closed` does not look for methods at a call that is `listed` as `:dynamic`. Only the audit (A4) finds a method of a user there, for example `getproperty(::Type{UInt64}, ::Symbol)` below `reinterpret`. And the audit refuses `has_free_typevars`, so a closure that captures a type is refused,
-although record 14 is for it.
+* A type that is not constant as an operand, see "Types as values": `x.t === Int` for a field `t::Type{Int}`, `T[]` for a type out of a container. With a field `t::DataType` the program can be accepted.
+* `f(@nospecialize(x::Integer)) = g(typeof(x))` and the like, see "Native code", even if `g` does not care about the type.
+* After somebody defined more methods for `getproperty` than inference looks at (3 for a type that is not known), everything that uses `reinterpret(UInt, ::Int)`, which includes ranges with a step and indexing of matrices.
 
 ## Tests
 
-Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `mutants.jl` (slow), `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl`, `records.jl`, `dead.jl` (records with `dead`, and the three rows that need it), `evidence.jl`, and
+Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `mutants.jl` (slow), `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl`, `records.jl`, `types.jl` (types as values, native code, what is compared at each check, and what was found late), `evidence.jl`, and
 
 `julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
 

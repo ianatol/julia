@@ -420,7 +420,7 @@ end
 function inexact_tickets(@nospecialize(g), @nospecialize(ts))
     BC = BorrowCoreTest.CORE[]
     r = String[]
-    mi = C.specialize_method(C._findsup(Base.signature_type(g, Tuple{(P for P in ts.parameters[2:end] if !Base.isType(P))...}), nothing, Base.get_world_counter())[1])
+    mi = C.specialize_method(C._findsup(exact_call(Base.signature_type(g, Tuple{(P for P in ts.parameters[2:end] if !Base.isType(P))...})), nothing, Base.get_world_counter())[1])
     ledger = BorrowCoreTest._run_check(BC, mi, EVIDENCE_TABLE[], :gate).ledger
     ledger === nothing && return r
     for fn in ledger.order, t in fn.tickets

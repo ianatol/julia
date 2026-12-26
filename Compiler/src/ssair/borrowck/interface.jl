@@ -102,6 +102,7 @@ const PHRASES = Pair{Symbol,String}[
     :needs        => "this function of Base is only safe for some arguments, and was not audited",
     :not_readable => "the body of this method cannot be read, and it was not audited",
     :inference    => "type inference gave no result",
+    :native       => "the native code may not do what the source says, as the compiler does not know the types",
     :too_large    => "the program is too large",
     :setup        => "programs cannot be checked in this session",
     :accounting   => "the accounting of the checker does not agree",
@@ -253,7 +254,7 @@ KFn(key::FnKey, number::Int, ir::Union{Nothing,IRCode}) = KFn(key, number, ir, T
 # What the verdict relies on, besides the code
 struct Lookup
     sig::Any
-    method::Method
+    method::Union{Nothing,Method}   # `nothing`: no method fits
     worlds::WorldRange
 end
 struct BindingUse
@@ -265,6 +266,13 @@ end
 ###################
 # Audited methods #
 ###################
+
+# A global in the code of audited methods, and what it was when the table was made. The gate and the audit compare it again in the world of each check
+struct RowGlobal
+    ref::GlobalRef
+    known::Bool                         # was it a constant?
+    value::Any
+end
 
 struct Row
     id::Int
@@ -278,17 +286,7 @@ struct Row
     below::Vector{Method}               # all methods that the body can reach
     needs::Vector{Method}               # those of `below` whose safety depends on this caller
     foreign::Vector{Tuple{String,Bool}} # C functions that are reached, and if they may run Julia code
-    listed::Vector{Tuple{Method,Symbol}}# calls that `closed` cannot follow, but the record explains: in which method, of what
-    dead::Vector{Int}                   # calls in the source of `method` itself, by number, that are never reached for `types`, which is one signature then
-end
-
-# Is this the signature of a call that has exactly one instance, without any variable or abstract type?
-function is_exact_call(@nospecialize(types))
-    types isa DataType && types.name === Tuple.name && !isempty(types.parameters) || return false
-    for t in types.parameters
-        t isa Type && t !== Union{} && (isdispatchelem(t) || Base.isType(t) && !Base.has_free_typevars(t)) || return false
-    end
-    return true
+    globals::Vector{RowGlobal}          # all globals in the source of `method` and of `below`
 end
 
 struct Maker
@@ -309,10 +307,6 @@ struct RowTable
     makers::Vector{Maker}
     needs::Vector{Need}
     function RowTable(rows::Vector{Row}, makers::Vector{Maker}, needs::Vector{Need})
-        for r in rows
-            isempty(r.dead) || is_exact_call(r.types) ||
-                throw(ArgumentError("RowTable: a statement can only be dead for exact types"))
-        end
         for i = 1:length(rows), j = 1:(i - 1)
             a, b = rows[i], rows[j]
             a.id == b.id && throw(ArgumentError("RowTable: two rows with one id"))
@@ -351,8 +345,7 @@ end
 # or the number of an argument. In `premises`, argument 0 is the called object. The last mode is repeated for further arguments of a method with varargs.
 function mkrow(id::Int, method::Method, @nospecialize(types::Type), lowering::UInt8, modes::Tuple, @nospecialize(ret);
                premises::Vector{Tuple{UInt8,Int}}=Tuple{UInt8,Int}[], below::Vector{Method}=Method[], needs::Vector{Method}=Method[],
-               foreign::Vector{Tuple{String,Bool}}=Tuple{String,Bool}[], listed::Vector{Tuple{Method,Symbol}}=Tuple{Method,Symbol}[],
-               dead::Vector{Int}=Int[])
+               foreign::Vector{Tuple{String,Bool}}=Tuple{String,Bool}[], globals::Vector{RowGlobal}=row_globals(method, below))
     ms, gs = UInt8[MODE_VALUE], Int8[0]
     for i = 1:length(modes)
         mode = modes[i]::Symbol
@@ -377,7 +370,7 @@ function mkrow(id::Int, method::Method, @nospecialize(types::Type), lowering::UI
             throw(ArgumentError("mkrow: unknown result"))
     end
     ps = Tuple{UInt8,Int}[(p[1], p[2] + 1) for p in premises]
-    return Row(id, method, types, lowering, ms, gs, r, ps, below, needs, foreign, listed, dead)
+    return Row(id, method, types, lowering, ms, gs, r, ps, below, needs, foreign, globals)
 end
 
 # The mode and group of an argument at a call, for methods with varargs too
@@ -461,11 +454,14 @@ end
 
 # What a call calls, and with what. The first one is the called object. `f(a, t...)` is written `Core._apply_iterate(iterate, f, (a,), t)`,
 # and becomes the call of `f` with the elements. Returns `nothing` if the number of elements is not known, or if it does not go through `iterate`.
-function call_operands(ir::IRCode, call::Expr)
+# For a tuple this is never called. In the code of Julia (`audited`) it may also be `Core.iterate`, which is another function.
+function call_operands(ir::IRCode, call::Expr, audited::Bool=false)
     ops = Operand[Operand(a, 0, argextype(a, ir)) for a in call.args]
     isempty(ops) && return nothing
     singleton_type(ops[1].type) === Core._apply_iterate || return ops
-    length(ops) >= 3 && singleton_type(ops[2].type) === Base.iterate || return nothing
+    length(ops) >= 3 || return nothing
+    it = singleton_type(ops[2].type)
+    it === Base.iterate || audited && it === Core.iterate || return nothing
     r = Operand[ops[3]]
     for i = 4:length(ops)
         t = ops[i].type
@@ -480,10 +476,40 @@ function call_operands(ir::IRCode, call::Expr)
     return r
 end
 
-# The type of an operand as dispatch sees it: `Type{T}` for the type `T`, if that is known
-function dispatch_type(@nospecialize(t))
-    t isa Const && t.val isa Type && return Type{t.val}
-    return widenconst(t)
+# The type of an operand as dispatch sees it. For a constant type `T` this is `Core.TypeEgal{T}`, the type of only this object. `Type{T}` is not
+# the same: it has all types that are equal to `T`, and with it as the signature a body is read with other static parameters than it has when it runs
+# (`f(x::S) where S` with the argument `Int` has `S === DataType`, and not `Type{Int}`).
+dispatch_type(@nospecialize(t)) = widenconst(t)
+
+# Can this be a type of which inference only knows something like `Type{T}`, and not which object it is? At a call, inference then matches `Type{T}`
+# with the signatures of methods, although the type of the object is `DataType`, `UnionAll` or another one. So it may have a wrong
+# idea of the static parameters and of the result. Such a type is no problem as a parameter of a type like `Vector{Type{Int}}`, as this is one
+# type, but the types of a tuple are matched like arguments. `Type` alone has no such effect, and is allowed if `any`.
+function is_vague_type(@nospecialize(t), any::Bool=false)
+    t isa Const && return false
+    if t isa Compiler.PartialStruct
+        for f in t.fields
+            f isa TypeofVararg || is_vague_type(f, any) && return true
+        end
+        T = t.typ
+        # The fields say more than the type, if there is one for each element
+        T isa DataType && T.name === Tuple.name && length(t.fields) == length(T.parameters) && !Base.isvatuple(T) && return false
+        return is_vague_type(T, any)
+    end
+    t isa TypeofVararg && return Base.isdefined(t, :T) && is_vague_type(t.T, any)
+    t = t isa Union{Type,TypeVar} ? t : widenconst(t)
+    t isa TypeVar && return is_vague_type(t.ub, any)
+    t === Union{} && return false
+    t isa Union && return is_vague_type(t.a, any) || is_vague_type(t.b, any)
+    t === Type && return !any
+    t isa UnionAll && return is_vague_type(t.body, any)
+    Compiler.isconstType(t) && return false
+    Base.isType(t) && return true
+    t isa DataType && t <: Tuple || return false
+    for p in t.parameters
+        is_vague_type(p, any) && return true
+    end
+    return false
 end
 
 # The combinations of types after union splitting, in the order in which `Ticket.n` counts them: the types of a union as `uniontypes` has them,

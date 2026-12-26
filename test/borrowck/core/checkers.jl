@@ -44,7 +44,7 @@ function answer_old(@nospecialize(f), types::Tuple)
     ms, trusted = Method[], Method[]
     if yes
         world = Base.get_world_counter()
-        mi = C.specialize_method(C._findsup(Base.signature_type(f, Tuple{types...}), nothing, world)[1])
+        mi = C.specialize_method(C._findsup(exact_call(Base.signature_type(f, Tuple{types...})), nothing, world)[1])
         prog, _ = Base.invoke_in_world(C.bck_world(), C.borrowck_program, mi, world)
         for fn in prog.fns
             fn.mi === nothing && continue
@@ -57,7 +57,7 @@ end
 
 function answer_new(@nospecialize(f), types::Tuple)
     world = Base.get_world_counter()
-    match = C._findsup(Base.signature_type(f, Tuple{types...}), nothing, world)[1]
+    match = C._findsup(exact_call(Base.signature_type(f, Tuple{types...})), nothing, world)[1]
     match === nothing && return Answer(false, Symbol[], Method[], Method[], "no method", "")
     r = BorrowCoreTest._run_check(BorrowCoreTest.CORE[], C.specialize_method(match), EVIDENCE_TABLE[], :all)     # `run_check` without `invokelatest`
     # neither may the parts of the core disagree

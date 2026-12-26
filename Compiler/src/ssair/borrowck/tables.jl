@@ -160,14 +160,10 @@ const QUIET_INTRINSICS = named(Core.Intrinsics, Symbol[:add_float_fast, :sub_flo
     :sqrt_llvm_fast, :max_float_fast, :min_float_fast, :eq_float_fast, :ne_float_fast, :lt_float_fast, :le_float_fast, :have_fma, :cpu_supports, :add_ptr, :sub_ptr,
     :pointerref, :pointerset, :atomic_fence, :atomic_pointerref, :atomic_pointerset, :atomic_pointerswap, :atomic_pointerreplace])
 
-# These run code, or may. They are refused, unless the record lists them for the method, under this name
-const LISTED_BUILTINS = Tuple{Symbol,Symbol}[(:invoke, :invoke), (:invokelatest, :invokelatest), (:_call_latest, :invokelatest),
-    (:invoke_in_world, :invokelatest), (:_call_in_world, :invokelatest), (:modifyfield!, :modifyfield!), (:memoryrefmodify!, :modifyfield!),
-    (:finalizer, :finalizer), (:_task, :_task)]
-
 ##########
 # Limits #
 ##########
 
 const MAX_BODIES = 3000             # in a program
 const MAX_BODIES_OF_METHOD = 200
+const MAX_REACHED = 32              # methods at one call in audited code

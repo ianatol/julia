@@ -9,7 +9,7 @@ using Test
     ops = BC.call_operands(fn.ir, fn.ir.stmts[1][:stmt])
     @test [o.elt for o in ops] == [0, 1, 2, 1, 2]
     @test Any[o.type for o in ops] == Any[typeof(max), Core.Const(Int), Int, Core.Const(1), Core.Const(:a)]
-    @test Any[BC.dispatch_type(o.type) for o in ops] == Any[typeof(max), Type{Int}, Int, Int, Symbol]
+    @test Any[BC.dispatch_type(o.type) for o in ops] == Any[typeof(max), Core.TypeEgal{Int}, Int, Int, Symbol]
     for t in (Vector{Int}, Tuple{Vararg{Int}}, Tuple, Any), it in (iterate, first)
         fn = small_fn(Any[Expr(:call, Core._apply_iterate, it, Core.Argument(2), Core.Argument(3))], Any[Any]; argtypes=Any[Nothing, typeof(max), t])
         @test BC.call_operands(fn.ir, fn.ir.stmts[1][:stmt]) === nothing

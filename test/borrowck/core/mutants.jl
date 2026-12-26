@@ -1,10 +1,10 @@
 # T2, second half: takes one condition of the kernel away and looks if a test of kernel.jl fails.
 #
-#     julia test/borrowck/core/mutants.jl [--list] [--files=tables,kinds,gate] [--only=gate.jl:81,kinds.jl:13] [--from=N] [--tests=dead.jl]
+#     julia test/borrowck/core/mutants.jl [--list] [--files=tables,kinds,gate] [--only=gate.jl:81,kinds.jl:13] [--from=N] [--tests=types.jl]
 #
 # In `a && b` and `a || b` each side that is not a `return` is replaced by the value that makes it vanish. In tables.jl the conditions of the
 # entries are made weaker, and each function that has to be refused is removed.
-# A change that no test notices is printed as "survives". The conditions about `dead` (`is_dead`, `source_call`) are only tested by dead.jl. Without a limit some changes never end: stop the program then, and go on with the next number.
+# A change that no test notices is printed as "survives". The conditions about types that are not known and about native code are also tested by types.jl. Without a limit some changes never end: stop the program then, and go on with the next number.
 #
 
 using Test
