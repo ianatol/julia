@@ -20,8 +20,8 @@ const VERIFY_IS_STUB = any(r -> endswith(r.text, "it is not written yet"), invok
         # there are no bodies, so this is never a yes
         @test !isempty(invokelatest(BC.verify, L))
     end
-    # the certificates of the old checker that have an equivalent
-    dir = joinpath(@__DIR__, "..", "certificates")
+    # solutions in text form, from the tests of the old checker, that have an equivalent
+    dir = joinpath(@__DIR__, "corpus", "solutions")
     old = [f => parse_solution(read(joinpath(dir, f), String)) for f in readdir(dir)]
     filter!(x -> x[2] !== nothing, old)
     @test length(old) == 6

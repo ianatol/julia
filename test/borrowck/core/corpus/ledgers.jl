@@ -411,7 +411,7 @@ or the rules of the violations.
 struct OpExample
     name::String
     build::Function     # (BC, L) -> nothing
-    expect::Any         # a `Symbol` with the name of a file of test/borrowck/certificates, or a `Vector{Symbol}` of rules
+    expect::Any         # a `Symbol` with the name of a file of corpus/solutions, or a `Vector{Symbol}` of rules
 end
 
 op_ledger(e::OpExample) = invokelatest(_op_ledger, BorrowCoreTest.CORE[], e)
@@ -499,7 +499,7 @@ const OP_LEDGERS = [
 
 "The solution that has to come out, as a ledger without bodies"
 expected_solution(e::TicketExample) = parse_solution(replace(e.solution, r"^ +"m => ""))::Any
-expected_solution(e::OpExample) = parse_solution(read(joinpath(@__DIR__, "..", "..", "certificates", "$(e.expect).bck"), String))::Any
+expected_solution(e::OpExample) = parse_solution(read(joinpath(@__DIR__, "solutions", "$(e.expect).bck"), String))::Any
 
 "The ledger of `e` with the solution that was written by hand"
 solved_ledger(e::TicketExample) = invokelatest(_solved_ledger, BorrowCoreTest.CORE[], ticket_ledger(e), expected_solution(e))

@@ -1,0 +1,33 @@
+# verdict: reject
+# why: a task gets a pointer that only the preserve region of its creator protects
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 1 token
+var 2 1 ptr 1 8
+var 3 2
+var 4 1
+params
+ret none
+block 1
+in
+alloc 4
+pres 1 4
+ptr 2 1
+spawn 3 rp 2
+unpres 1
+ret
+end
+fn rp checked
+region 1 move
+var 1 1 ptr 0 8
+params 1
+ret none
+block 1
+in 1
+pacc 1 0 8 r
+pacc 1 0 8 r
+ret
+end
+end

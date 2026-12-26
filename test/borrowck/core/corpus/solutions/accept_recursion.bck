@@ -1,0 +1,51 @@
+# verdict: accept
+# why: mutual recursion on a :mut argument
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 1
+params
+ret none
+block 1
+in
+alloc 1
+call _ even 1
+read 1
+ret
+end
+fn even checked
+region 1 mut
+var 1 1
+params 1
+ret none
+block 1
+in 1
+write 1
+goto 2 3
+block 2
+in 1
+call _ odd 1
+goto 3
+block 3
+in 1
+ret
+end
+fn odd checked
+region 1 mut
+var 1 1
+params 1
+ret none
+block 1
+in 1
+write 1
+goto 2 3
+block 2
+in 1
+call _ even 1
+goto 3
+block 3
+in 1
+ret
+end
+end

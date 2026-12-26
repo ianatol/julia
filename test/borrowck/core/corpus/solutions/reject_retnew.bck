@@ -1,0 +1,28 @@
+# verdict: reject
+# why: the result is declared new, but is the argument
+borrowck 2
+stage typed
+entry main
+fn main checked
+var 1 2
+var 2 1
+params
+ret none
+block 1
+in
+alloc 2
+call 1 id 2
+release 1 2
+read 1
+ret
+end
+fn id checked
+region 1 borrow
+var 1 1
+params 1
+ret new
+block 1
+in 1
+ret 1
+end
+end
