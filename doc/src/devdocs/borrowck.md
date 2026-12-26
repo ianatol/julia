@@ -255,7 +255,10 @@ that is defined later invalidates the code that was checked.
 A trusted function must be memory safe for **every** argument that satisfies its signature and types, like a safe
 function with an `unsafe` block in Rust. It does its own checks and its own `GC.@preserve`. For a `Ptr{T}` argument,
 it may assume one valid `T`, and no more. `memcpy` with a length can therefore not be trusted, only a wrapper that
-takes arrays and checks them. It must not block, give a reference to another task, or store one in a synchronized object:
+takes arrays and checks them. "Every argument" includes values that no constructor of the program would make: a struct of
+the program that holds only numbers can also come from memory that is not initialized (`Vector{T}(undef, n)`) or from
+`reinterpret`, with any bits. If a trusted function relies on what the constructor of such a struct makes sure of, as that an index is in
+bounds, it has to check this again, or the struct needs a field that is a reference. It must not block, give a reference to another task, or store one in a synchronized object:
 those need the operations `recv`, `send`, `spawn`, `join` and `store`. An object that it lets a finalizer or an exception handler get may be kept
 by others, and this is not a violation, but it costs hints: see "Caught exceptions" below.
 

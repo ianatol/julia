@@ -774,7 +774,7 @@ end
 
 const RECORD_KEYS = IdDict{Symbol,Vector{Symbol}}(
     :audit => Symbol[:id, :stage, :mod, :name, :file, :line, :types, :lowering, :modes, :ret, :premises, :claim, :visible, :after_throw, :unsafe, :promises,
-                     :needs, :foreign, :inv, :fp, :below, :env, :tests, :by, :second],
+                     :needs, :foreign, :inv, :fp, :below, :env, :by, :second],
     :maker => Symbol[:id, :stage, :mod, :name, :file, :line, :types, :makes, :invariant, :fp, :by, :second],
     :needs => Symbol[:mod, :name, :file, :line, :types, :text])
 # These can be left out, which means that there are none. Anything that is missing without a good reason is found later, as they are compared with the code
@@ -1104,7 +1104,6 @@ end
 function record_row(st::RecordState, m::Method, @nospecialize(types::Type), x::RecordIndex)
     r = st.record
     record_string(r, :claim); record_string(r, :visible); record_string(r, :after_throw)
-    record_get(r, :tests) isa Symbol || record_error("`tests` is not a name")
     inv = record_get(r, :inv)
     inv isa Tuple || record_error("`inv` is not a tuple")
     for i = 1:nfields(inv)

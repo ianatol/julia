@@ -36,7 +36,7 @@ restore()
 
 const T_ROOT = "Tuple{typeof(_bckr_root), Array{T, 1}, Int} where T"
 const T_OUTER = "Tuple{typeof(_bckr_outer), Array{Int, 1}}"
-const HAND = Dict(:lowering => ":call", :modes => "(:borrow, :value)", :ret => "1", :claim => "\"c\"", :visible => "\"v\"", :after_throw => "\"a\"", :tests => ":t")
+const HAND = Dict(:lowering => ":call", :modes => "(:borrow, :value)", :ret => "1", :claim => "\"c\"", :visible => "\"v\"", :after_throw => "\"a\"")
 
 "What the tool prints, with all reasons filled in"
 function make_record(id::Int, types::String, table=BC.RowTable(); hand=HAND, kind::Symbol=:audit)

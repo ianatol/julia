@@ -230,7 +230,7 @@ function record_text(kind::Symbol, id::Int, types::Type, types_text::String, m::
     print(io, ",\n      inv = ", val(:inv, "()"), ",\n      fp = ", hex(BC.fingerprint(m)))
     list(io, :below, String[string(repr(BC.record_key(b)), " => ", hex(BC.fingerprint(b))) for b in below])
     list(io, :env, String[string(repr(p.first), " => ", hex(p.second)) for p in wants.env])
-    print(io, ",\n      tests = ", val(:tests, ":TODO"), ",\n      by = \"\", second = \"\")\n")
+    print(io, ",\n      by = \"\", second = \"\")\n")
     return String(take!(io)), below, open
 end
 

@@ -25,7 +25,7 @@ audit(id = 22, stage = 1, mod = :Base, name = :reinterpret, file = "essentials.j
       lowering = :read, modes = (:value, :value), ret = :static, premises = (),
       claim = "returns the UInt with the same 64 bits as x. It changes nothing, and does not throw apart from a failed allocation",
       visible = "nothing. The result is a new number, and each pattern of 64 bits is a proper UInt",
-      after_throw = "nothing is written anywhere, so there is nothing that could be left half done. Only making a box for the result can fail, and that is after all other work",
+      after_throw = "nothing is written anywhere, so there is nothing that could be left half done. Only making a box can fail: that of the result, or, in code that is interpreted, that of a number on the way. Nothing is written before or after that",
       unsafe = (
           "bitcast(Out, x)" => "Out is UInt and x is an Int64: two primitive types with 64 bits, so the size test of bitcast (generic_bitcast in intrinsics.cpp) holds. UInt has no pattern of bits that is not allowed, so the result is a proper value. No pointer is involved",
           "Base.supertype|operators.jl: ccall jl_datatype_compute_super(T)" => "supertype is never called by this row. The only getproperty on a DataType is t.flags in isprimitivetype, and getproperty calls supertype only if the name is :super. So this statement is never run",),
@@ -69,8 +69,7 @@ audit(id = 22, stage = 1, mod = :Base, name = :reinterpret, file = "essentials.j
           "Base.getproperty|Base_compiler.jl|Core.Tuple{Base.#getproperty,Type{T1} where T1,Core.Symbol}" => 0x0d7f9c6143e724ce,
           "Base.supertype|operators.jl|Core.Tuple{Base.#supertype,Core.DataType}" => 0x3452c6530f44a5ff,),
       env = (),
-      tests = :reinterpret_int,
-      by = "reader one, automated", second = "independent reader, automated")
+      by = "reader three, automated", second = "reader four, automated")
 
 # Arrays
 
@@ -88,7 +87,6 @@ audit(id = 1, stage = 1, mod = :Base, name = :size, file = "essentials.jl", line
       fp = 0x08e986dcc9974ef8,
       below = (),
       env = (),
-      tests = :array_size,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 2, stage = 1, mod = :Base, name = :length, file = "essentials.jl", line = 1340,
@@ -105,7 +103,6 @@ audit(id = 2, stage = 1, mod = :Base, name = :length, file = "essentials.jl", li
       fp = 0x710666b4ea3a0415,
       below = (),
       env = (),
-      tests = :array_length,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 3, stage = 1, mod = :Base, name = :getindex, file = "essentials.jl", line = 1105,
@@ -139,7 +136,6 @@ audit(id = 3, stage = 1, mod = :Base, name = :getindex, file = "essentials.jl", 
           "Base.prod|tuple.jl|Core.Tuple{Base.#prod,Core.Tuple{Core.Int64,Vararg{Core.Int64}}}" => 0xb3b65ff1498a39e7,
           "Base.*|int.jl|Core.Tuple{Base.#*,T1,T1} where T1<:Union{Core.Int128,Core.Int16,Core.Int32,Core.Int64,Core.Int8,Core.UInt128,Core.UInt16,Core.UInt32,Core.UInt64,Core.UInt8}" => 0x62c729b4ebc1068d,),
       env = (),
-      tests = :array_get,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 4, stage = 1, mod = :Base, name = :getindex, file = "array.jl", line = 972,
@@ -253,7 +249,6 @@ audit(id = 4, stage = 1, mod = :Base, name = :getindex, file = "array.jl", line 
           "Base.iterate|tuple.jl|Core.Tuple{Base.#iterate,Core.Tuple{Vararg{Core.Any}},Core.Int64}" => 0xe636ad8ef9a3ddb1,
           "Core.toInt64|boot.jl|Core.Tuple{Core.#toInt64,Core.Int64}" => 0x0c14dc2e84eafaaa,),
       env = (),
-      tests = :matrix_get,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 5, stage = 1, mod = :Base, name = :_setindex!, file = "array.jl", line = 1034,
@@ -288,7 +283,6 @@ audit(id = 5, stage = 1, mod = :Base, name = :_setindex!, file = "array.jl", lin
           "Base.prod|tuple.jl|Core.Tuple{Base.#prod,Core.Tuple{Core.Int64,Vararg{Core.Int64}}}" => 0xb3b65ff1498a39e7,
           "Base.*|int.jl|Core.Tuple{Base.#*,T1,T1} where T1<:Union{Core.Int128,Core.Int16,Core.Int32,Core.Int64,Core.Int8,Core.UInt128,Core.UInt16,Core.UInt32,Core.UInt64,Core.UInt8}" => 0x62c729b4ebc1068d,),
       env = (),
-      tests = :array_set,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 6, stage = 1, mod = :Base, name = :_setindex!, file = "array.jl", line = 1045,
@@ -393,18 +387,17 @@ audit(id = 6, stage = 1, mod = :Base, name = :_setindex!, file = "array.jl", lin
           "Base.iterate|tuple.jl|Core.Tuple{Base.#iterate,Core.Tuple{Vararg{Core.Any}},Core.Int64}" => 0xe636ad8ef9a3ddb1,
           "Core.toInt64|boot.jl|Core.Tuple{Core.#toInt64,Core.Int64}" => 0x0c14dc2e84eafaaa,),
       env = (),
-      tests = :matrix_set,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 7, stage = 1, mod = :Core, name = :Array, file = "boot.jl", line = 867,
       types = Tuple{Type{Array{T,1}}, UndefInitializer, Int} where T,
       lowering = :call, modes = (:value, :value), ret = :new, premises = ((:any_bits, 0),),
       claim = "throws, or returns a new vector with exactly m >= 0 elements, whose memory was made for it. Nothing else refers to the vector or to an element of the memory, so the region is a new one. An empty memory is one object for all arrays of this type, but it has no element that could be written, so the arrays are independent all the same",
-      visible = "all elements become visible without being written. The premise any_bits(T) is there for this. If T is stored as a reference, or has one inside, the memory is zero and each read throws an UndefRefError until the element is set. Otherwise T only consists of integers, floats and Char, in tuples or structs of the user or some of Base without an invariant, for which each bit pattern is a value, and the byte that selects the type in a union is zero, so proper. A read gives fixed bits and not an undefined value of LLVM, as the allocation is not marked as uninitialized for LLVM (codegen.cpp, jl_alloc_memory_func), and one that is moved to the stack is filled with zeros (initializeAlloca). any_bits is false for Union{}, Bool, Ptr and the other types of Base",
+      visible = "all elements become visible without being written. The premise any_bits(T) is there for this. If T is stored as a reference, or has one inside, the memory is zero and each read throws an UndefRefError until the element is set. Otherwise T only consists of integers, floats and Char, in tuples or structs of the user or some of Base without an invariant, for which each bit pattern is a value, and the byte that selects the type in a union is zero, so proper. A read gives fixed bits and not an undefined value of LLVM, as the allocation is not marked as uninitialized for LLVM (codegen.cpp, jl_alloc_memory_func), and one that is moved to the stack is filled with zeros (initializeAlloca). any_bits is false for Union{}, and for Bool, Ptr, other primitive types and all other types of Base if they are stored inline",
       after_throw = "there is no object of the caller that could be changed, and the array is made by the last statement. If memorynew throws, there is nothing. If the allocation of the Array throws, nobody has a reference to the memory, and the collector frees it. The compiler believes that memorynew does not throw for a literal length that is not too large. It does not count a failed allocation, nor the bytes that select the type in a union, so that Memory{Union{Int8,UInt8}}(undef, 2^62) counts as one that cannot throw. Then the error goes past a handler around the call, or an array that is only asked for its size is never made. No object is damaged by this, as with any other failed allocation",
       unsafe = (
           "new(self, memoryref(mem), tuple(m))" => "self is Array{T,1} and the fields have the types MemoryRef{T} and Tuple{Int}. The invariant Array holds: ref is the first element of a memory with exactly m elements, and memorynew has thrown for m < 0 and for m that is too large, so 0 <= m < typemax(Int)",
-          "Core.GenericMemory|boot.jl: memorynew(self, m)" => "the size is tested by the builtin itself, in both of its forms (jl_alloc_genericmemory, and emit_memorynew in codegen): a negative or too large m, or a size in bytes that overflows, throws an ArgumentError, and a failed allocation throws an OutOfMemoryError. If it returns, the memory has exactly m elements. If T is stored as a reference, has a reference inside, or is or has a union of plain types, all bytes are set to zero before anybody sees them (`zeroinit` of the type of the memory). So a reference is null, and the byte that selects a type is that of the first one. If T is not a type, as in Vector{1}, it throws a TypeError",
+          "Core.GenericMemory|boot.jl: memorynew(self, m)" => "the size is tested by the builtin itself, in all of its forms (jl_alloc_genericmemory, and in codegen emit_memorynew, and emit_const_len_memorynew for a constant length): a negative or too large m, or a size in bytes that overflows, throws an ArgumentError, and a failed allocation throws an OutOfMemoryError. If it returns, the memory has exactly m elements. If T is stored as a reference, has a reference inside, or is or has a union of plain types, all bytes are set to zero before anybody sees them (`zeroinit` of the type of the memory). So a reference is null, and the byte that selects a type is that of the first one. If T is not a type, as in Vector{1}, it throws a TypeError",
           "Core.memoryref|boot.jl: memoryrefnew(mem)" => "without an index it is a reference to the first element, or to the end if there is none. It accesses nothing. The memory that was just made keeps itself alive through the reference",),
       promises = (),
       needs = (
@@ -417,14 +410,13 @@ audit(id = 7, stage = 1, mod = :Core, name = :Array, file = "boot.jl", line = 86
           "Core.GenericMemory|boot.jl|Core.Tuple{Type{Core.GenericMemory{T3,T1,T2}},Core.UndefInitializer,Core.Int64} where T3 where T2 where T1" => 0xb40994f4fa8f1615,
           "Core.memoryref|boot.jl|Core.Tuple{Core.#memoryref,Core.GenericMemory{T1,T2,T3} where T3 where T2 where T1}" => 0x78da227aa3caf256,),
       env = (),
-      tests = :vector_undef,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 8, stage = 1, mod = :Core, name = :Array, file = "boot.jl", line = 871,
       types = Tuple{Type{Array{T,2}}, UndefInitializer, Int, Int} where T,
       lowering = :call, modes = (:value, :value, :value), ret = :new, premises = ((:any_bits, 0),),
       claim = "throws, or returns a new matrix of the size (m, n) with m >= 0 and n >= 0, whose memory was made for it and has exactly m * n elements. Nothing else refers to the matrix or to an element of the memory, so the region is a new one. An empty memory is one object for all arrays of this type, but it has no element that could be written, so the arrays are independent all the same",
-      visible = "all elements become visible without being written. The premise any_bits(T) is there for this. If T is stored as a reference, or has one inside, the memory is zero and each read throws an UndefRefError until the element is set. Otherwise T only consists of integers, floats and Char, in tuples or structs of the user or some of Base without an invariant, for which each bit pattern is a value, and the byte that selects the type in a union is zero, so proper. A read gives fixed bits and not an undefined value of LLVM, as the allocation is not marked as uninitialized for LLVM (codegen.cpp, jl_alloc_memory_func), and one that is moved to the stack is filled with zeros (initializeAlloca). any_bits is false for Union{}, Bool, Ptr and the other types of Base",
+      visible = "all elements become visible without being written. The premise any_bits(T) is there for this. If T is stored as a reference, or has one inside, the memory is zero and each read throws an UndefRefError until the element is set. Otherwise T only consists of integers, floats and Char, in tuples or structs of the user or some of Base without an invariant, for which each bit pattern is a value, and the byte that selects the type in a union is zero, so proper. A read gives fixed bits and not an undefined value of LLVM, as the allocation is not marked as uninitialized for LLVM (codegen.cpp, jl_alloc_memory_func), and one that is moved to the stack is filled with zeros (initializeAlloca). any_bits is false for Union{}, and for Bool, Ptr, other primitive types and all other types of Base if they are stored inline",
       after_throw = "there is no object of the caller that could be changed, and the array is made by the last statement, after the dimensions were tested and the memory was made. If one of these or the allocation of the Array throws, nobody has a reference to anything that was made. The compiler believes that memorynew does not throw for a literal length that is not too large. It does not count a failed allocation, nor the bytes that select the type in a union, so that Memory{Union{Int8,UInt8}}(undef, 2^62) counts as one that cannot throw. Then the error goes past a handler around the call, or an array that is only asked for its size is never made. No object is damaged by this, as with any other failed allocation",
       unsafe = (
           "new(self, new_as_memoryref(fieldtype(self, :ref), checked_dims(m, n)), tuple(m, n))" => "self is Array{T,2} and the fields have the types MemoryRef{T} and Tuple{Int,Int}. The invariant Array holds: checked_dims has thrown unless m and n are both in 0:typemax(Int)-1 and m * n does not overflow, and the memory has exactly m * n elements with ref at the first one",
@@ -434,14 +426,12 @@ audit(id = 8, stage = 1, mod = :Core, name = :Array, file = "boot.jl", line = 87
           "Core._checked_mul_dims|boot.jl: getproperty(Intrinsics, :ule_int)" => "the module and the name are constants, and it is the intrinsic of this name. It compares typemax(Int) with m or n as unsigned numbers. Both are Int",
           "Core._checked_mul_dims|boot.jl: getproperty(Intrinsics, :or_int)" => "the module and the name are constants, and it is the intrinsic of this name. It gets two Bool, and returns one",
           "Core._checked_mul_dims|boot.jl: getproperty(Intrinsics, :ule_int)" => "the module and the name are constants, and it is the intrinsic of this name. It compares typemax(Int) with m or n as unsigned numbers. Both are Int",
-          "Core.ArgumentError|boot.jl: new(ArgumentError, _3)" => "one field of the type AbstractString without an invariant, set to a literal String. It is thrown at once",
-          "Core.GenericMemory|boot.jl: memorynew(self, m)" => "m is the product here. The size is tested by the builtin itself, in both of its forms (jl_alloc_genericmemory, and emit_memorynew in codegen): a negative or too large m, or a size in bytes that overflows, throws an ArgumentError, and a failed allocation throws an OutOfMemoryError. If it returns, the memory has exactly m elements. If T is stored as a reference, has a reference inside, or is or has a union of plain types, all bytes are set to zero before anybody sees them (`zeroinit` of the type of the memory). So a reference is null, and the byte that selects a type is that of the first one. If T is not a type, as in Vector{1}, it throws a TypeError",
+          "Core.GenericMemory|boot.jl: memorynew(self, m)" => "m is the product here. The size is tested by the builtin itself, in all of its forms (jl_alloc_genericmemory, and in codegen emit_memorynew, and emit_const_len_memorynew for a constant length): a negative or too large m, or a size in bytes that overflows, throws an ArgumentError, and a failed allocation throws an OutOfMemoryError. If it returns, the memory has exactly m elements. If T is stored as a reference, has a reference inside, or is or has a union of plain types, all bytes are set to zero before anybody sees them (`zeroinit` of the type of the memory). So a reference is null, and the byte that selects a type is that of the first one. If T is not a type, as in Vector{1}, it throws a TypeError",
           "Core.memoryref|boot.jl: memoryrefnew(mem)" => "without an index it is a reference to the first element, or to the end if there is none. It accesses nothing. The memory that was just made keeps itself alive through the reference",),
       promises = (),
       needs = (
           "Core.checked_dims|boot.jl|Core.Tuple{Core.#checked_dims,Vararg{Core.Int64}}" => "it throws an ArgumentError or returns the product m * n, which is not negative and did not overflow, see `unsafe`",
           "Core._checked_mul_dims|boot.jl|Core.Tuple{Core.#_checked_mul_dims,Core.Int64,Core.Int64}" => "it is only called with the two dimensions, and is right for each two Int: it returns the wrapped product and a Bool that is true if the product overflowed or if one of the two, as an unsigned number, is at least typemax(Int). That is so for each negative number. It only computes, and nothing in it throws",
-          "Core.ArgumentError|boot.jl|Core.Tuple{Type{Core.ArgumentError},Core.AbstractString}" => "it only makes the object that is thrown, with a literal text",
           "Core.GenericMemory|boot.jl|Core.Tuple{Type{Core.GenericMemory{T3,T1,T2}},Core.UndefInitializer,Core.Int64} where T3 where T2 where T1" => "it only calls memorynew, which tests the size again, see `unsafe`. That the elements are not written is what the premise is for",
           "Core.memoryref|boot.jl|Core.Tuple{Core.#memoryref,Core.GenericMemory{T1,T2,T3} where T3 where T2 where T1}" => "it only makes a reference to the start of the memory, see `unsafe`",),
       foreign = (),
@@ -449,14 +439,14 @@ audit(id = 8, stage = 1, mod = :Core, name = :Array, file = "boot.jl", line = 87
       fp = 0xb2daa805e4e946dd,
       below = (
           "Core.checked_dims|boot.jl|Core.Tuple{Core.#checked_dims,Vararg{Core.Int64}}" => 0xe53edb4467329b66,
-          "Core._checked_mul_dims|boot.jl|Core.Tuple{Core.#_checked_mul_dims,Core.Int64,Core.Int64}" => 0x110d8b1ddd77cfc8,
           "Core.new_as_memoryref|boot.jl|Core.Tuple{Core.#new_as_memoryref,Type{Core.GenericMemoryRef{T2,T1,T3}},Core.Int64} where T3 where T2 where T1" => 0x00f5a6c7ef6c73fa,
+          "Core._checked_mul_dims|boot.jl|Core.Tuple{Core.#_checked_mul_dims,Core.Int64,Core.Int64}" => 0x110d8b1ddd77cfc8,
           "Core.ArgumentError|boot.jl|Core.Tuple{Type{Core.ArgumentError},Core.AbstractString}" => 0x7bcea17716ed2c54,
           "Core.GenericMemory|boot.jl|Core.Tuple{Type{Core.GenericMemory{T3,T1,T2}},Core.UndefInitializer,Core.Int64} where T3 where T2 where T1" => 0xb40994f4fa8f1615,
           "Core.memoryref|boot.jl|Core.Tuple{Core.#memoryref,Core.GenericMemory{T1,T2,T3} where T3 where T2 where T1}" => 0x78da227aa3caf256,),
-      env = ("Core.typemax_Int" => 0xf7cefbda42d0e94b,),
-      tests = :matrix_undef,
-      by = "reader one, automated", second = "independent reader, automated")
+      env = (
+          "Core.typemax_Int" => 0xf7cefbda42d0e94b,),
+      by = "reader three, automated", second = "reader four, automated")
 
 audit(id = 9, stage = 1, mod = :Base, name = :axes, file = "abstractarray.jl", line = 105,
       types = Tuple{typeof(axes), Union{Array{T,1},Array{T,2}}} where T,
@@ -479,7 +469,6 @@ audit(id = 9, stage = 1, mod = :Base, name = :axes, file = "abstractarray.jl", l
           "Base.getindex|tuple.jl|Core.Tuple{Base.#getindex,Core.Tuple{Vararg{Core.Any}},Core.Int64}" => 0xe19c4808cd6cd117,
           "Base.unchecked_oneto|range.jl|Core.Tuple{Base.#unchecked_oneto,Core.Integer}" => 0xa0cc3acb74fde10e,),
       env = (),
-      tests = :array_axes,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 10, stage = 1, mod = :Base, name = :eachindex, file = "abstractarray.jl", line = 399,
@@ -504,7 +493,6 @@ audit(id = 10, stage = 1, mod = :Base, name = :eachindex, file = "abstractarray.
           "Base.prod|tuple.jl|Core.Tuple{Base.#prod,Core.Tuple{Core.Int64,Vararg{Core.Int64}}}" => 0xb3b65ff1498a39e7,
           "Base.*|int.jl|Core.Tuple{Base.#*,T1,T1} where T1<:Union{Core.Int128,Core.Int16,Core.Int32,Core.Int64,Core.Int8,Core.UInt128,Core.UInt16,Core.UInt32,Core.UInt64,Core.UInt8}" => 0x62c729b4ebc1068d,),
       env = (),
-      tests = :array_eachindex,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 11, stage = 1, mod = :Base, name = :vect, file = "array.jl", line = 159,
@@ -518,7 +506,7 @@ audit(id = 11, stage = 1, mod = :Base, name = :vect, file = "array.jl", line = 1
           "Base.__safe_getindex|tuple.jl: getfield(t, i, false)" => "t is X and i comes from 1:length(X), where length(X) is nfields(X). The loop starts at 1, adds 1 until i == length(X), and stops there. So 1 <= i <= nfields(t), and i + 1 is only computed for i < length(X), so it does not overflow",
           "Base.__safe_setindex!|array.jl: memoryrefnew(A.ref, i, false)" => "A is the vector that was made with length(X) elements, and i is in 1:length(X). Nothing else has a reference to it, and its ref and size do not change in the loop. So element i exists",
           "Base.__safe_setindex!|array.jl: memoryrefset!(memoryrefnew(A.ref, i, false), x, :not_atomic, false)" => "the memory has at least one element and is :not_atomic. x is X[i], which has the type T, the element type of the vector: dispatch picks the method with x::T. The write barrier is part of the builtin",
-          "Core.GenericMemory|boot.jl: memorynew(self, m)" => "m is length(X), at least 1 and the number of arguments of a call, so not negative. The size is tested by the builtin itself, in both of its forms (jl_alloc_genericmemory, and emit_memorynew in codegen): a negative or too large m, or a size in bytes that overflows, throws an ArgumentError, and a failed allocation throws an OutOfMemoryError. If it returns, the memory has exactly m elements. If T is stored as a reference, has a reference inside, or is or has a union of plain types, all bytes are set to zero before anybody sees them (`zeroinit` of the type of the memory). So a reference is null, and the byte that selects a type is that of the first one. If T is not a type, as in Vector{1}, it throws a TypeError",
+          "Core.GenericMemory|boot.jl: memorynew(self, m)" => "m is length(X), at least 1 and the number of arguments of a call, so not negative. The size is tested by the builtin itself, in all of its forms (jl_alloc_genericmemory, and in codegen emit_memorynew, and emit_const_len_memorynew for a constant length): a negative or too large m, or a size in bytes that overflows, throws an ArgumentError, and a failed allocation throws an OutOfMemoryError. If it returns, the memory has exactly m elements. If T is stored as a reference, has a reference inside, or is or has a union of plain types, all bytes are set to zero before anybody sees them (`zeroinit` of the type of the memory). So a reference is null, and the byte that selects a type is that of the first one. If T is not a type, as in Vector{1}, it throws a TypeError",
           "Core.memoryref|boot.jl: memoryrefnew(mem)" => "without an index it is a reference to the first element, or to the end if there is none. It accesses nothing. The memory that was just made keeps itself alive through the reference",
           "Base.UnitRange|range.jl: new(#ctor-self#, _5, _4)" => "the only range is 1:length(X) with length(X) >= 1, so start <= stop, and unitrange_last returns stop unchanged. Both are Int, so there is no conversion",),
       promises = (
@@ -572,7 +560,6 @@ audit(id = 11, stage = 1, mod = :Base, name = :vect, file = "array.jl", line = 1
           "Base.one|number.jl|Core.Tuple{Base.#one,T1} where T1<:Core.Number" => 0xa0a8c983e6de1a90,
           "Core.toInt64|boot.jl|Core.Tuple{Core.#toInt64,Core.Int64}" => 0x0c14dc2e84eafaaa,),
       env = (),
-      tests = :array_vect,
       by = "reader one, automated", second = "independent reader, automated")
 
 # Tuples, ranges, types and exceptions
@@ -596,7 +583,6 @@ audit(id = 12, stage = 1, mod = :Base, name = :iterate, file = "tuple.jl", line 
           "Base.getindex|tuple.jl|Core.Tuple{Base.#getindex,Core.Tuple{Vararg{Core.Any}},Core.Int64}" => 0xe19c4808cd6cd117,
           "Base.+|essentials.jl|Core.Tuple{Base.#+,Core.Int64,Core.Int64}" => 0xc994420a8b3d4a3f,),
       env = (),
-      tests = :iterate_tuple,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 13, stage = 1, mod = :Base, name = :StepRange, file = "range.jl", line = 350,
@@ -669,7 +655,6 @@ audit(id = 13, stage = 1, mod = :Base, name = :StepRange, file = "range.jl", lin
           "Core.throw_inexacterror|boot.jl|Core.Tuple{Core.#throw_inexacterror,Core.Symbol,Core.Any,Core.Any}" => 0x2268fc44295f55e4,
           "Core.InexactError|boot.jl|Core.Tuple{Type{Core.InexactError},Core.Symbol,Vararg{Core.Any}}" => 0xe3cdee1d6720eed8,),
       env = (),
-      tests = :steprange_int,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 14, stage = 1, mod = :Core, name = :_typeof_captured_variable, file = "boot.jl", line = 433,
@@ -696,7 +681,6 @@ audit(id = 14, stage = 1, mod = :Core, name = :_typeof_captured_variable, file =
       below = (
           "Core.Typeof|boot.jl|Core.Tuple{Core.#Typeof,Core.Any}" => 0xe6fe0f611b1e7de5,),
       env = (),
-      tests = :typeof_captured_variable,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 15, stage = 1, mod = :Base, name = :rethrow, file = "error.jl", line = 73,
@@ -715,7 +699,6 @@ audit(id = 15, stage = 1, mod = :Base, name = :rethrow, file = "error.jl", line 
       fp = 0x72556daf2f7e121f,
       below = (),
       env = (),
-      tests = :rethrow_current,
       by = "reader one, automated", second = "independent reader, automated")
 
 # The markers of borrowck.jl
@@ -734,7 +717,6 @@ audit(id = 16, stage = 1, mod = :Base, name = :move, file = "borrowck.jl", line 
       fp = 0xb2053bf7fe2f5a4c,
       below = (),
       env = (),
-      tests = :move_identity,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 17, stage = 1, mod = :Base, name = :drop!, file = "borrowck.jl", line = 209,
@@ -751,7 +733,6 @@ audit(id = 17, stage = 1, mod = :Base, name = :drop!, file = "borrowck.jl", line
       fp = 0xabfbd90fd716daf8,
       below = (),
       env = (),
-      tests = :drop_nothing,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 18, stage = 1, mod = :Base, name = :borrow, file = "borrowck.jl", line = 219,
@@ -768,7 +749,6 @@ audit(id = 18, stage = 1, mod = :Base, name = :borrow, file = "borrowck.jl", lin
       fp = 0xc12dfc25939d9cf0,
       below = (),
       env = (),
-      tests = :borrow_identity,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 19, stage = 1, mod = :Base, name = :borrow_mut, file = "borrowck.jl", line = 230,
@@ -785,7 +765,6 @@ audit(id = 19, stage = 1, mod = :Base, name = :borrow_mut, file = "borrowck.jl",
       fp = 0x6804a02f92356cf9,
       below = (),
       env = (),
-      tests = :borrow_mut_identity,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 20, stage = 1, mod = :Base, name = :_borrowck_guard, file = "borrowck.jl", line = 50,
@@ -802,7 +781,6 @@ audit(id = 20, stage = 1, mod = :Base, name = :_borrowck_guard, file = "borrowck
       fp = 0xcee56123e1ae5cc7,
       below = (),
       env = (),
-      tests = :guard_true,
       by = "reader one, automated", second = "independent reader, automated")
 
 audit(id = 21, stage = 1, mod = :Base, name = :_borrowck_unchecked, file = "borrowck.jl", line = 51,
@@ -822,7 +800,6 @@ audit(id = 21, stage = 1, mod = :Base, name = :_borrowck_unchecked, file = "borr
       below = (
           "Base.BorrowCheckError|borrowck.jl|Core.Tuple{Type{Base.BorrowCheckError},Core.Symbol,Core.String,Core.String,Core.String,Core.Int64}" => 0x7a5b44730503a11e,),
       env = (),
-      tests = :unchecked_throws,
       by = "reader one, automated", second = "independent reader, automated")
 
 # Makers
