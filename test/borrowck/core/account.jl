@@ -78,7 +78,7 @@ function make_tickets!(BC, L, interp, fn, lax)
                 f in (getfield, setfield!, tuple, ===, isa, <:, typeof, nfields, Core.ifelse, typeassert, isdefined, Core.apply_type, fieldtype,
                       Core.sizeof, getglobal, throw, Core.donotdelete, Core.compilerbarrier) || f isa Core.IntrinsicFunction || lax || throw(Stop("$f"))
                 push!(fn.tickets, BC.Ticket(i, f isa Core.IntrinsicFunction ? BC.T_INTRINSIC : BC.T_BUILTIN))
-            elseif f === (!==) || f === (>:)
+            elseif f === (!==) || f === (>:) || f === getproperty && ops[2].type isa Core.Const && ops[2].type.val isa Module && ops[3].type isa Core.Const
                 push!(fn.tickets, BC.Ticket(i, BC.T_FORM))
             else
                 cases = BC.split_cases(Any[BC.dispatch_type(o.type) for o in ops])
@@ -92,7 +92,7 @@ function make_tickets!(BC, L, interp, fn, lax)
                 end
             end
         else
-            Meta.isexpr(s, :isdefined) && !lax && throw(Stop("$s"))
+            Meta.isexpr(s, :isdefined) && !Meta.isexpr(s.args[1], :static_parameter) && !lax && throw(Stop("$s"))
             push!(fn.tickets, BC.Ticket(i, BC.T_FORM))
         end
     end
@@ -122,13 +122,17 @@ function make_ops!(BC, L, fn, parts)
     newvar(ssa, t) = (push!(c.vars, BC.Var(length(c.vars) + 1, ssa, t)); length(c.vars))
     hasvar(t) = tracked(t) && !(parts && !whole(t))
     function var(x)
-        x isa BC.Operand && return x.elt == 0 ? var(x.x) : hasvar(x.type) ? newvar(0, x.type) : 0
+        x isa BC.Operand && return x.elt == 0 ? var(x.x) : hasvar(x.type) ? step(:OP_LOAD, Int[var(x.x)], x.type) : 0
         t = C.argextype(x, ir)
         hasvar(t) || return 0
         return get!(() -> newvar(x isa Core.SSAValue ? x.id : x isa Core.Argument ? -x.n : 0, t), vars, x)
     end
+    now = Ref{Any}(nothing)     # `op` of the current statement
+    # a new variable that is only made for another operation of this statement
+    step(kind, args, T=Any) = (v = newvar(0, T); args = filter(!=(0), args); isempty(args) || now[](kind, v, args); v)
     for i in 1:length(ir.argtypes)
         push!(c.params, var(Core.Argument(i)))
+        push!(c.origin, i)
         push!(c.argtypes, C.widenconst(ir.argtypes[i]))
     end
     tries = C.compute_trycatch(ir)
@@ -145,6 +149,7 @@ function make_ops!(BC, L, fn, parts)
         D = hasvar(t) ? var(Core.SSAValue(i)) : 0
         n = 0
         op(kind, dst, args; n=n, kw...) = push!(b.ops, BC.Op(getglobal(BC, kind), i, dst, Int[a for a in args if a != 0 || kind === :OP_CALL]; n, kw...))
+        now[] = op
         copy(xs) = D == 0 || (vs = filter(!=(0), Int[var(x) for x in xs]); isempty(vs) ? op(:OP_ALLOC, D, ()) : op(:OP_COPY, D, vs))
         reads(xs) = for x in xs; v = var(x); v == 0 || op(:OP_READ, 0, (v,)); end
         if s isa Core.PhiNode
@@ -190,12 +195,16 @@ function make_ops!(BC, L, fn, parts)
                     r = tk.kind === BC.T_ROW ? only(r for r in L.table.rows if r.id == tk.id) : nothing
                     case = tk.callee.mi.specTypes.parameters
                     vs = Int[tracked(case[k]) ? (hasvar(ops[k].type) ? var(ops[k]) : newvar(0, Any)) : 0 for k in eachindex(ops)]
+                    now[] = (kind, dst, args) -> op(kind, dst, args; n=Int(tk.n))
                     if r !== nothing && r.lowering === BC.L_READ
                         foreach(v -> v == 0 || op(:OP_READ, 0, (v,); n=Int(tk.n)), vs)
                     elseif r !== nothing && r.lowering === BC.L_RELEASE
                         all(==(0), vs) || op(:OP_RELEASE, 0, vs; n=Int(tk.n))
                     else
-                        op(:OP_CALL, tracked(t) ? (D == 0 ? newvar(i, t) : D) : 0, vs; n=Int(tk.n), fn=1)
+                        # further operands of a method with varargs are one argument
+                        na = Int(tk.callee.mi.def.nargs)
+                        tk.kind === BC.T_BODY && tk.callee.mi.def.isva && (vs = Int[vs[1:na-1]; all(==(0), vs[na:end]) ? 0 : step(:OP_COPY, vs[na:end])])
+                        op(:OP_CALL, tracked(t) ? (D == 0 ? newvar(i, t) : D) : 0, vs; n=Int(tk.n), fn=callee_number!(BC, L, tk))
                     end
                 end
             end
@@ -212,6 +221,19 @@ function make_ops!(BC, L, fn, parts)
             end
         end
     end
+end
+
+# The number of the function that a ticket calls. One without a body gets a new one
+function callee_number!(BC, L, tk)
+    tk.kind === BC.T_BODY && return L.fns[tk.callee].number
+    k = findfirst(c -> c.key === tk.callee && c.row == tk.id && c.number > length(L.order), L.cfns)
+    k === nothing || return k
+    c = BC.CFn(length(L.cfns) + 1, "row", :trusted, tk.callee; row=Int(tk.id), argtypes=collect(Any, tk.callee.mi.specTypes.parameters))
+    for (i, t) in enumerate(c.argtypes)
+        push!(c.origin, i); push!(c.params, BC.kind(t) === BC.K_TRACKED ? 1 : 0)
+    end
+    push!(L.cfns, c)
+    return length(L.cfns)
 end
 
 "A copy that can be changed. The code is shared"
@@ -333,6 +355,28 @@ function matters(c, a::Int)
     return a in after(1)
 end
 
+"""
+Ledgers in which an operation has another variable in one place, or with two variables in the wrong order. (Rule A11.) Only variables that hold a value of
+the code are taken, and another value than before.
+"""
+function operand_changes(BC::Module, L)
+    r = Any[]
+    for (k, fn) in enumerate(L.order)
+        c = fn.cfn
+        from = [Set{Int}() for _ in c.vars]
+        for (p, v) in enumerate(c.params); v == 0 || push!(from[v], -c.origin[p]); end
+        for b in c.blocks, op in b.ops; op.dst == 0 || push!(from[op.dst], op.idx); end
+        for (a, b) in enumerate(c.blocks), (j, op) in enumerate(b.ops), i in eachindex(op.args)
+            op.args[i] == 0 && continue
+            put(what, args) = push!(r, ("$what $i of $(op.kind) $(c.name) statement $(op.idx).$(op.n)", M -> (M.order[k].cfn.blocks[a].ops[j] = BC.Op(op.kind, op.idx, op.n, op.dst, args, op.fn))))
+            for v in eachindex(c.vars)
+                isempty(from[v]) || op.idx in from[v] || !isdisjoint(from[v], from[op.args[i]]) || put("variable $v as argument", Int[n == i ? v : x for (n, x) in enumerate(op.args)])
+            end
+        end
+    end
+    return r
+end
+
 "Those of `changes` that the audit does not find"
 function survivors(L, changes)
     left = Any[]
@@ -406,6 +450,7 @@ instance(@nospecialize(f), ts) = C.specialize_method(C._findsup(Base.signature_t
         changes = op_changes(BC, L)
         left = [x[1] for x in survivors(L, changes)]
         @test [x[1] for x in changes if x[1] in left && !may_be_missing(BC, x)] == []
+        @test [x[1] for x in survivors(L, operand_changes(BC, L))] == []
         # each edge of these ledgers leads to something that happens, and so does each handler
         @test [x[1] for x in survivors(L, flow_changes(BC, L)) if matters(L.order[x[3][1]].cfn, x[3][2])] == []
         union!(kinds, (x[3].kind for x in changes if x[3] !== nothing && !(x[1] in left)))
@@ -431,7 +476,8 @@ if !("--quick" in ARGS)
                 break
             end
             parts || push!(made, name)
-            @test show_failures(audit(L)) == []
+            # (this maker has no operations for parts, so a variable can come from nowhere)
+            @test show_failures(filter(r -> !(parts && occursin(": A11 ", r.text)), audit(L))) == []
             n = sum(fn -> length(fn.tickets), L.order)
             (EVERY || n <= 60) && !parts || continue
             @test [x[1] for x in survivors(L, ticket_changes(BC, L))] == []
@@ -450,6 +496,7 @@ mutable struct Obj; x::Int; end
 struct Holder; v::Vector{Int}; end
 const VEC = [1]
 const DEEP = (1, Holder([1]))
+const DEEP_TEXT = "a"
 global counter::Int = 1
 Base.:(!==)(::S, ::S) = false
 g(x) = 1
@@ -550,6 +597,22 @@ end
     # forms
     @test look(nothing, Nothing, F) == [] && look(1, Int, F) == [] && look("a", String, F) == [] && look(QuoteNode(:a), Symbol, F) == []
     @test look(Core.SlotNumber(1), Any, F) == ["A2"] && look(Core.NewvarNode(Core.SlotNumber(1)), Any, F) == ["A2"] && look(LineNumberNode(1), Any, F) == ["A2"]
+    P(xs...) = Expr(:static_parameter, xs...)
+    @test look(P(1), Any, F) == [] && look(P(2), Any, F) == ["A2"] && look(P(0), Any, F) == ["A2"] && look(P(), Any, F) == ["A2"] && look(P(1, 1), Any, F) == ["A2"]
+    @test look(Expr(:isdefined, P(1)), Bool, F) == [] && look(Expr(:isdefined, P(1)), Core.Const(true), F) == []
+    for x in (Expr(:isdefined, P(2)), Expr(:isdefined, P()), Expr(:isdefined, P(1), true), Expr(:isdefined, P(1), P(1)), Expr(:isdefined), Expr(:isdefined, :x), Expr(:isdefined, A(1)),
+              Expr(:isdefined, G(BP, :VEC)))
+        @test "A2" in look(x, Bool, F, Int)
+    end
+    @test look(Expr(:isdefined, P(1)), Any, F) == ["A2"] && look(Expr(:isdefined, P(1)), Int, F) == ["A2"]
+    # globals of modules
+    field_of(m, x, T, kind=F, ts...) = look(call(getproperty, m, x), T, kind, ts...)
+    @test field_of(BP, QuoteNode(:DEEP_TEXT), String) == [] && field_of(G(Main, :Base), QuoteNode(:Iterators), Module) == [] && look(call(getglobal, BP, QuoteNode(:DEEP_TEXT)), Core.Const(BP.DEEP_TEXT), B) == []
+    @test field_of(BP, QuoteNode(:VEC), Any) == ["A5"] && field_of(BP, QuoteNode(:counter), Any) == ["A5"] && field_of(BP, QuoteNode(:no_such_name), Any) == ["A5"]
+    @test field_of(BP, QuoteNode(:DEEP_TEXT), String, B) == ["A2"] && field_of(A(1), QuoteNode(:VEC), Any, F, Module) != [] && field_of(BP, A(1), Any, F, Symbol) != []
+    @test "A5" in look(call(typeof, BP), DataType, B) && "A5" in look(call(tuple, G(Main, :Base)), Any, B) && "A5" in look(Core.ReturnNode(BP), Any, F) && "A5" in look(Core.PiNode(QuoteNode(BP), Module), Module, F)
+    @test "A5" in look(Core.PhiNode(Int32[1], Any[BP]), Module, F) && "A5" in look(Expr(:new, BP.Obj, BP), BP.Obj, F) && "A5" in look(QuoteNode(BP), Module, F) && "A5" in look(BP, Module, F)
+    @test "A5" in look(call(getproperty, BP, QuoteNode(BP)), Any, F) && "A5" in look(call(===, BP, BP), Bool, B)
     @test look(Core.EnterNode(1), Any, F) == [] && look(Core.EnterNode(1, 1), Any, F) == ["A2"]
     @test look(Expr(:loopinfo, Symbol("julia.simdloop"), nothing), Any, F) == [] && look(Expr(:loopinfo, Symbol("julia.simdloop"), Symbol("julia.ivdep")), Any, F) == ["A8"]
     @test look(Expr(:meta, :inline), Any, F) == [] && look(Expr(:meta, :purity, true), Any, F) == ["A8"] && look(Expr(:meta, Expr(:purity, true)), Any, F) == ["A8"]

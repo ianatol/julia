@@ -8,6 +8,6 @@
 # one type of Base with `new`. `needs(...)` only improves a message.
 #
 # Records are made and renewed with contrib/borrowck/audit.jl, one at a time. A record needs two readers, `by` and `second`. The second one starts with
-# `audit.jl code ID`, which does not show the reasons of the first one. Do not change `fp`, `below` or `env` by hand.
+# `audit.jl code ID`, which does not show the reasons of the first one. `dead` (calls that are never reached for these types) has a reason from each of them. Do not change `fp`, `below` or `env` by hand.
 #
 # There are no records yet.

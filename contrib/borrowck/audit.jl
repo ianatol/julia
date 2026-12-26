@@ -12,6 +12,10 @@
 # Options: `--file=PATH` for another file of records, `--example=TYPES` (more than once) for concrete types with which `below` is computed. Without it, examples
 # are made from TYPES with a few element types, which does not find everything that other types would reach. Then the checker refuses these types.
 #
+# `--dead=N` (more than once) with `new audit`: the call with the number N in the code of the method is never reached for TYPES. It gets a line in `dead`, which
+# needs a reason from each of the two readers, and what it calls is not followed. TYPES must be the type of one call then. Without this
+# option, `new` prints the calls that make a difference for `below` if they are dead. This is only a hint where to look: the tool does not know whether they are.
+#
 # There is no command that renews all records, and there should not be one: whoever renews a record has to read the code.
 # Use a Julia that was built from this source, as the records are for the methods of the Julia that runs this.
 
@@ -97,7 +101,7 @@ end
 
 # What can be reached from these examples. A method that has a row for these types is not entered. `open` has the first call of each kind
 # in each method that cannot be followed
-function walk(root::Method, list::Vector{Any}, table)
+function walk(root::Method, list::Vector{Any}, table, dead::Vector{Int}=Int[]; from::IdDict{Method,Method}=IdDict{Method,Method}())
     world = Base.get_world_counter()
     interp = BC.KernelInterpreter(world)
     below, open = Method[], Tuple{Method,Symbol,String}[]
@@ -116,6 +120,7 @@ function walk(root::Method, list::Vector{Any}, table)
         ir === nothing && error("no code for ", mi)
         lost(what, text) = any(x -> x[1] === m && x[2] === what, open) || push!(open, (m, what, text))
         for i in 1:length(ir.stmts)
+            m === root && !isempty(dead) && mi.specTypes <: only(list) && BC.source_call(m, ir, i) in dead && continue
             s = ir.stmts[i][:stmt]
             Meta.isexpr(s, :new_opaque_closure) && lost(:opaque_closure, string(s))
             Meta.isexpr(s, :call) || continue
@@ -144,12 +149,38 @@ function walk(root::Method, list::Vector{Any}, table)
                 end
                 n == 0 && continue
                 for match in matches
+                    match.method === root || get!(from, match.method, m)
                     push!(todo, Comp.specialize_method(match))
                 end
             end
         end
     end
     return below, open
+end
+
+# The calls of the method itself for which it makes a difference whether they are dead: the number, and how many methods and calls that cannot be
+# followed are left without them. It is not known here whether they are: this only says which ones are worth a look
+function dead_candidates(root::Method, @nospecialize(types), table, dead::Vector{Int})
+    BC.is_exact_call(types) || return Tuple{Int,Int,Int}[], (0, 0)
+    n_all = length.(walk(root, Any[types], table, dead))
+    ir = BC.infer_ir(BC.KernelInterpreter(Base.get_world_counter()), BC.FnKey(Comp.specialize_method(Comp._findsup(types, nothing, Base.get_world_counter())[1])))
+    out = Tuple{Int,Int,Int}[]
+    for i in 1:length(ir.stmts)
+        n = BC.source_call(root, ir, i)
+        n == 0 && continue
+        (n in dead || any(x -> x[1] == n, out) || !BC.account_avoidable(ir, i)) && continue
+        left = length.(walk(root, Any[types], table, [dead; n]))
+        left == n_all || push!(out, (n, left...))
+    end
+    return out, n_all
+end
+
+function show_candidates(io::IO, root::Method, @nospecialize(types), table, dead::Vector{Int})
+    found, (n, k) = dead_candidates(root, types, table, dead)
+    for (i, below, open) in found
+        println(io, "# if this is never reached, `below` has ", below, " methods instead of ", n, ", and ", open, " calls instead of ", k,
+            " cannot be followed: ", BC.record_call(root, i))
+    end
 end
 
 ###########
@@ -173,12 +204,29 @@ pairs_text(xs, reason) = String[string(repr(x), " => ", repr(reason(x))) for x i
 # Does a method have a record for all of its types already?
 covered(table, m::Method) = any(r -> r.method === m && m.sig <: r.types, table.rows) || any(r -> r.method === m && m.sig <: r.types, table.makers)
 
+# An error that says how it gets there, if a method below has no text, for example as it is a generated function
+function readable(b::Method, root::Method, from::IdDict{Method,Method})
+    try
+        BC.record_not_plain(b)
+    catch e
+        e isa ErrorException || rethrow()
+        way, x = [BC.record_key(b)], b
+        while x !== root
+            x = from[x]
+            pushfirst!(way, BC.record_key(x))
+        end
+        error("this method cannot be part of a record: ", e.msg, "\n  ", join(way, "\n  calls "),
+            "\nIf one of these calls is never reached, make a record for exactly the types of the method that has the call, with `dead`, before this one. `new audit` for these types shows candidates")
+    end
+    return nothing
+end
+
 """
 The text of a record. `old` gives the parts that a person wrote: `old(key)` is the source text of a value, or `nothing`, and `reason(key, line, method)` the
 reason that somebody gave for this line.
 """
 function record_text(kind::Symbol, id::Int, types::Type, types_text::String, m::Method, exs::Vector{Any}, table;
-                     old=(key -> nothing), reason=((key, line, method) -> TODO))
+                     old=(key -> nothing), reason=((key, line, method) -> TODO), dead::Vector{Int}=Int[])
     io = IOBuffer()
     place = "mod = $(repr(nameof(m.module))), name = $(repr(m.name)), file = $(repr(BC.record_file(m))), line = $(Int(m.line))"
     val(key, default) = something(old(key), default)
@@ -188,7 +236,10 @@ function record_text(kind::Symbol, id::Int, types::Type, types_text::String, m::
         print(io, ",\n      by = \"\", second = \"\")\n")
         return String(take!(io)), Method[], Tuple{Method,Symbol,String}[]
     end
-    below, open = walk(m, exs, table)
+    from = IdDict{Method,Method}()
+    isempty(dead) || BC.is_exact_call(types) || error("a call can only be dead if the types are those of one call, without variables or abstract types")
+    below, open = walk(m, isempty(dead) ? exs : Any[types], table, dead; from)
+    foreach(b -> readable(b, m, from), below)
     needs = Method[b for b in below if BC.record_not_plain(b) && !covered(table, b)]
     for need in table.needs
         need.method in below && !(need.method in needs) && push!(needs, need.method)
@@ -213,6 +264,7 @@ function record_text(kind::Symbol, id::Int, types::Type, types_text::String, m::
     list(io, :foreign, pairs_text(wants.foreign, x -> reason(:foreign, x, nothing)))
     calls = Tuple{Method,String}[(x, x === m ? string(what) : string(what, " in ", BC.record_key(x))) for (x, what, _) in open]
     list(io, :listed, String[string(repr(line), " => ", repr(reason(:listed, line, x))) for (x, line) in calls])
+    isempty(dead) || list(io, :dead, String[string(repr(BC.record_call(m, n)), " => ", repr(reason(:dead, BC.record_call(m, n), m))) for n in dead])
     print(io, ",\n      inv = ", val(:inv, "()"), ",\n      fp = ", hex(BC.fingerprint(m)))
     list(io, :below, String[string(repr(BC.record_key(b)), " => ", hex(BC.fingerprint(b))) for b in below])
     list(io, :env, String[string(repr(p.first), " => ", hex(p.second)) for p in wants.env])
@@ -278,7 +330,7 @@ end
 function missing_below(row, given::Vector{Any}, table)
     m, exs = method_for(row.types, given)
     m === row.method || return "dispatch finds another method: $m"
-    below, open = walk(m, exs, table)
+    below, open = walk(m, isempty(row.dead) ? exs : Any[row.types], table, row.dead)
     for b in below
         b in row.below || return "`below` does not have `$(BC.record_key(b))`"
     end
@@ -333,6 +385,11 @@ function show_code(io::IO, src::Source, id::Int)
     for b in Method[m; needs; Method[b for b in below if !(b in needs)]]
         println(io, "\n", b === m ? "method " : b in needs ? "needs a reason: " : "also reached: ", BC.record_key(b), "\n  ", b.file, ":", b.line)
         println(io, Base.uncompressed_ir(b))
+        if b === m && r.kind === :audit
+            for p in BC.record_get(r, :dead)
+                println(io, "  dead:     ", p.first, "    (never reached for these types. Why?)")
+            end
+        end
         for s in BC.record_unsafe(b)
             println(io, "  unsafe:   ", s)
         end
@@ -367,13 +424,20 @@ function renewed(src::Source, id::Int, given::Vector{Any})
         for p in BC.record_get(r, key)
             p.first == line || continue
             x === nothing && return p.second
+            key === :dead && return changed ? map(was, p.second) : p.second
             ok = x === m ? !changed : any(q -> q.first == BC.record_key(x) && q.second === BC.fingerprint(x), old_below)
             return ok ? p.second : was(p.second)
         end
-        return TODO
+        return key === :dead ? (TODO, TODO) : TODO
     end
-    text, below, open = record_text(r.kind, id, types, source_text(r.args[:types]), m, exs, table; old, reason)
-    gone = setdiff(String[p.first for p in old_below], String[BC.record_key(b) for b in below])
+    # A call that is not at its place any more is gone from the list, and somebody has to look for it again
+    dead, lost = Int[], String[]
+    r.kind === :audit && for p in BC.record_get(r, :dead)
+        n = BC.record_leading_number(p.first)
+        BC.record_call(m, n) == p.first ? push!(dead, n) : push!(lost, string("dead: ", p.first))
+    end
+    text, below, open = record_text(r.kind, id, types, source_text(r.args[:types]), m, exs, table; old, reason, dead)
+    gone = [setdiff(String[p.first for p in old_below], String[BC.record_key(b) for b in below]); lost]
     return text, gone, open
 end
 
@@ -389,20 +453,23 @@ function renew(io::IO, src::Source, id::Int, given::Vector{Any})
     foreach(x -> println(io, "  a call that cannot be followed, in ", BC.record_key(x[1]), ": ", x[3]), open)
 end
 
-const USAGE = "usage: audit.jl [--file=PATH] [--example=TYPES]... list | check | code ID | new audit|maker ID TYPES | renew ID"
+const USAGE = "usage: audit.jl [--file=PATH] [--example=TYPES]... [--dead=N]... list | check | code ID | new audit|maker ID TYPES | renew ID"
 
 function main(io::IO, args::Vector{String})
     opts, words = filter(startswith("--"), args), filter(!startswith("--"), args)
-    path, given = joinpath(TREE, "base", "borrowck_audit.jl"), Any[]
+    path, given, dead = joinpath(TREE, "base", "borrowck_audit.jl"), Any[], Int[]
     for o in opts
         if startswith(o, "--file=")
             path = o[8:end]
         elseif startswith(o, "--example=")
             push!(given, BC.record_eval_type(Meta.parse(o[11:end])))
+        elseif startswith(o, "--dead=")
+            push!(dead, something(tryparse(Int, o[8:end]), 0))
         else
             error("unknown option $o\n", USAGE)
         end
     end
+    isempty(dead) || length(words) == 4 && words[1] == "new" && words[2] == "audit" || error("--dead is only for `new audit`\n", USAGE)
     number(s) = something(tryparse(Int, s), 0) > 0 ? parse(Int, s) : error("`$s` is not the id of one record\n", USAGE)
     src = Source(path)
     if words == ["list"] || words == ["check"]
@@ -417,8 +484,14 @@ function main(io::IO, args::Vector{String})
         any(r -> id_of(r) == id, src.records) && error("there is a record with the id $id")
         types = BC.record_eval_type(Meta.parse(words[4]))
         m, exs = method_for(types, given)
+        for n in dead
+            isempty(BC.record_call(m, n)) && error("the statement $n of $(BC.record_key(m)) is not a call")
+        end
+        allunique(dead) || error("--dead has a number twice")
         table, _ = table_of(src)
-        text, _, open = record_text(Symbol(words[2]), id, types, words[4], m, exs, table)
+        # first, as there may be no record at all without one of them
+        words[2] == "audit" && show_candidates(io, m, types, table, dead)
+        text, _, open = record_text(Symbol(words[2]), id, types, words[4], m, exs, table; dead, reason=(key, _, _) -> key === :dead ? (TODO, TODO) : TODO)
         print(io, text)
         foreach(x -> println(io, "# a call that cannot be followed, in ", BC.record_key(x[1]), ": ", x[3]), open)
     else

@@ -628,6 +628,15 @@ function record_unsafe(m::Method)
     return out
 end
 
+# The call at the number `n` of a method, as `dead` writes it: the number and the text. "" if there is no call
+function record_call(m::Method, n::Int)
+    src = record_source(m)
+    1 <= n <= length(src.code) || return ""
+    s = src.code[n]
+    isexpr(s, :(=)) && (s = s.args[2])
+    return isexpr(s, :call) ? str(n, ": ", record_show(m, src, s)) : ""
+end
+
 const RECORD_PROMISES = Symbol[:consistent, :effect_free, :nothrow, :terminates_globally, :terminates_locally, :notaskstate, :inaccessiblememonly, :noub,
     :noub_if_noinbounds, :consistent_overlay, :nortcall]
 
@@ -745,11 +754,11 @@ end
 
 const RECORD_KEYS = IdDict{Symbol,Vector{Symbol}}(
     :audit => Symbol[:id, :stage, :mod, :name, :file, :line, :types, :lowering, :modes, :ret, :premises, :claim, :visible, :after_throw, :unsafe, :promises,
-                     :needs, :foreign, :listed, :inv, :fp, :below, :env, :tests, :by, :second],
+                     :needs, :foreign, :listed, :dead, :inv, :fp, :below, :env, :tests, :by, :second],
     :maker => Symbol[:id, :stage, :mod, :name, :file, :line, :types, :makes, :invariant, :fp, :by, :second],
     :needs => Symbol[:mod, :name, :file, :line, :types, :text])
 # These can be left out, which means that there are none. Anything that is missing without a good reason is found later, as they are compared with the code
-const RECORD_OPTIONAL = Symbol[:premises, :unsafe, :promises, :needs, :foreign, :listed, :inv, :below, :env]
+const RECORD_OPTIONAL = Symbol[:premises, :unsafe, :promises, :needs, :foreign, :listed, :dead, :inv, :below, :env]
 
 # Reads a file of records. It is Julia code that only calls `audit(; ...)`, `maker(; ...)` and `needs(; ...)`. Nothing is evaluated here. Throws
 # if the file has something else in it
@@ -971,6 +980,39 @@ function record_hashes(r::Record, key::Symbol)
     return out
 end
 
+# The calls that are never reached for the types of the record: `"12: f(x)" => ("reason", "reason")`. The second reader has to find out for themselves why this
+# is true, so there are two reasons. The number belongs to the code with the fingerprint `fp`, and the text shows that the right one is meant
+function record_dead(r::Record, m::Method, @nospecialize(types))
+    list, out = record_get(r, :dead), Int[]
+    list isa Tuple || record_error("`dead` is not a tuple")
+    nfields(list) == 0 || is_exact_call(types) || record_error("`dead` is only possible if `types` is the type of one call, without variables or abstract types")
+    for i = 1:nfields(list)
+        p = Core.getfield(list, i)
+        p isa Pair && p.first isa String || record_error("`dead` can only have pairs of a call and two reasons")
+        why = p.second
+        why isa Tuple{String,String} || record_error(str("`dead` does not have two reasons for `", p.first, "`"))
+        record_filled(why[1]) && record_filled(why[2]) || record_error(str("`dead` has no reason of each reader for `", p.first, "`"))
+        why[1] == why[2] && record_error(str("`dead` has the same reason twice for `", p.first, "`"))
+        n = record_leading_number(p.first)
+        line = record_call(m, n)
+        !isempty(line) && line == p.first || record_error(str("`dead` has a line that fits to nothing: `", p.first, "`"))
+        for k in out
+            k == n && record_error(str("`dead` has `", p.first, "` twice"))
+        end
+        push!(out, n)
+    end
+    return out
+end
+function record_leading_number(s::String)
+    n = 0
+    for i = 1:min(ncodeunits(s), 9)
+        c = codeunit(s, i)
+        0x30 <= c <= 0x39 || return n
+        n = 10n + Int(c - 0x30)
+    end
+    return 0
+end
+
 # Are these the same, each as often?
 function record_compare(key::Symbol, has::Vector{String}, wants::Vector{String})
     a, b = record_sort!(copy(has)), record_sort!(copy(wants))
@@ -1131,7 +1173,8 @@ function record_row(st::RecordState, m::Method, @nospecialize(types::Type), x::R
         p isa Tuple && nfields(p) == 2 && Core.getfield(p, 1) isa Symbol && Core.getfield(p, 2) isa Int && 0 <= Core.getfield(p, 2) <= n || record_error("`premises` can only have pairs of a name and an argument")
         push!(premises, (record_premise(Core.getfield(p, 1)), Core.getfield(p, 2)))
     end
-    row = mkrow(st.id, m, types, lowering, modes, ret; premises, below=st.below, needs=st.needs, foreign=Tuple{String,Bool}[(f, false) for f in foreign], listed)
+    dead = record_dead(r, m, types)
+    row = mkrow(st.id, m, types, lowering, modes, ret; premises, below=st.below, needs=st.needs, foreign=Tuple{String,Bool}[(f, false) for f in foreign], listed, dead)
     static = row.ret == RET_STATIC || row.ret == RET_NONE
     lowering === L_READ && !static && record_error("a row that only reads has to have the result `:static` or `:none`")
     lowering === L_RELEASE && row.ret != RET_NONE && record_error("a row that releases has to have the result `:none`")

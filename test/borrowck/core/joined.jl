@@ -54,7 +54,7 @@ end
         @test (c.id, r.status) == (c.id, r.status in (:error, :unsolved, :accounting) ? :never : r.status)
         c.stage == 1 && c.expect === :accepted || continue
         if haskey(KNOWN_REFUSALS, c.id)
-            @test (c.id, BorrowCoreTest.phrases(r)) == (c.id, [KNOWN_REFUSALS[c.id][1]])
+            @test (c.id, [BorrowCoreTest.phrases(r); BorrowCoreTest.rules(r)]) == (c.id, [KNOWN_REFUSALS[c.id][1]])
         else
             @test (c.id, r.status) == (c.id, :accepted)
         end
@@ -65,6 +65,23 @@ end
 @testset "types that contain themselves" begin
     r = run_check(load_case(Case("recursive", :accepted, 1, "f, (Base.ImmutableDict{Any,Any},)", Symbol[], "", "@borrowck f(d::Base.ImmutableDict{Any,Any}) = isdefined(d, :parent) ? 1 : 2")), stage1_table())
     @test r.status === :accepted
+end
+
+# What `M.x` and `@isdefined(T)` mean, from the program to the answer
+@testset "globals of modules, and type parameters" begin
+    ask(source, call="f, (Int,)") = (r = run_check(load_case(Case("joined", :may, 1, call, Symbol[], "", source)), stage1_table()); (r.status, [BorrowCoreTest.phrases(r); BorrowCoreTest.rules(r)]))
+    head = "module Data; const n, list, inner = 2, [1], (1, [2]); variable = 1; end\n"
+    @test ask(head * "@borrowck f(i::Int) = i + Data.n") == (:accepted, [])
+    @test ask(head * "@borrowck f(i::Int) = i + getglobal(Data, :n)") == (:accepted, [])
+    # a constant that can change is not allowed, whatever way it is read
+    for x in ("Data.list", "getglobal(Data, :list)", "list"), use in ("$x[1] + i", "(i > 1 ? $x : [i])[1]")
+        @test ask(head * "using .Data: list\n@borrowck f(i::Int) = $use") == (:violations, [:shared_state])
+    end
+    @test ask(head * "@borrowck f(i::Int) = Data.inner[2][1] + i")[1] !== :accepted
+    @test ask(head * "@borrowck f(i::Int) = Data.variable")[1] === :refused
+    @test ask(head * "@own g(x) = x\n@borrowck f(i::Int) = (g(Data); i)")[1] === :refused
+    @test ask("@borrowck g(::Type{T}) where T = @isdefined(T) ? 1 : 2\n@borrowck f(i::Int) = g(Int)") == (:accepted, [])
+    @test ask("@borrowck g(x::Union{Nothing,T}) where T = @isdefined(T) ? 1 : 2\n@borrowck f(i::Int) = g(nothing)") == (:accepted, [])
 end
 
 # (rule, file, the text that is changed, the new text, call, program, a change of the table)
@@ -80,6 +97,8 @@ const ERRORS = [
         "f, (Vector{Int},)", "@borrowck f(v::Vector{Int}) = v[1]", r -> r.id == 3 ? with_field(r, :below, Method[]) : r),
     ("A5", "lower.jl", "    what = x isa GlobalRef ?", "    return 0\n    what = x isa GlobalRef ?",
         "f, (Int,)", "const G = [1]\n@borrowck f(n::Int) = G === nothing ? 1 : n", identity),
+    ("A5", "gate.jl", "= operand(K, ref, only_accessed(ir, idx))", "= operand(K, ref, true)",
+        "f, (Int,)", "module Data; const n = 1; end\n@borrowck g(x) = 1\n@borrowck f(i::Int) = g(Data) + i", identity),
     ("A6", "gate.jl", "    !is_julia_type(t) && !is_opaque(t) && !has_pointer(t) && return Ticket[", "    !is_opaque(t) && !has_pointer(t) && return Ticket[",
         "f, (Vector{Int},)", NEW * "@borrowck f(v::Vector{Int}) = (n = length(v); s = 0; for i in @new(UnitRange{Int}, n, -n); s += v[i]; end; s)", identity),
     ("A7", "gate.jl", "fieldname(t, i) === field && return true\n        end\n        return false", "fieldname(t, i) === field && return true\n        end\n        return true",
@@ -88,6 +107,10 @@ const ERRORS = [
         "f, (Int,)", "Base.@assume_effects :foldable @borrowck g(n::Int) = n + 1\n@borrowck f(n::Int) = g(n)", identity),
     ("A9", "lower.jl", "emit!(st, OP_WRITE, 0, Int[x]) : emit!(st, OP_STORE, 0, Int[x, y])", "emit!(st, OP_WRITE, 0, Int[x]) : nothing",
         "f, (Int,)", "mutable struct B; v::Vector{Int}; end\n@borrowck f(n::Int) = (b = B([1]); v = [n]; b.v = v; drop!(v); b.v[1])", identity),
+    ("A11", "lower.jl", "f === Core.ifelse ? xs[3:4] :", "f === Core.ifelse ? Any[xs[3], xs[3]] :",
+        "f, (Int,)", "const choose = Core.ifelse\n@borrowck f(n::Int) = (v = [n]; w = [n]; x = choose(n > 1, v, w); drop!(w); x[1])", identity),
+    ("A11", "lower.jl", "            push!(xs, value!(st, o))\n        end\n        for t in tickets", "            push!(xs, value!(st, o))\n        end\n        length(xs) == 3 && xs[2] isa Int && xs[3] isa Int && xs[3] > 0 && (xs[3] = xs[2])\n        for t in tickets",
+        "f, (Int,)", "@noinline @borrowck g(a::Vector{Int}, b::Vector{Int}) = b[1]\n@borrowck f(n::Int) = (v = [n]; w = [n]; drop!(w); g(v, w))", identity),
     ("A10", "lower.jl", "    h === nothing && return 0\n", "    return 0\n",
         "f, (Int,)", "@borrowck f(n::Int) = (v = [n]; w = [n]; try; drop!(v); w[n]; catch; return v[1]; end; 1)", identity),
     ("A10", "lower.jl", "stmt.dest == bb + 1 ? Int[bb+1] : Int[bb+1, stmt.dest]", "Int[bb+1]",
@@ -124,6 +147,26 @@ end
         println(rpad(rule, 4), " ", rpad(file, 10), " verify: ", rpad(isempty(verify) ? "nothing" : join(verify, ' '), 10), " audit: ", join(audit, ' '))
         @test (rule, status, rule in audit) == (rule, :solved, true)
     end
-    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:10
+    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:11
+    load_core()
+end
+
+# Somebody replaces the method that `M.x` calls. This is last, as much has to be compiled again after it
+@testset "another method for the fields of modules" begin
+    source = "@borrowck f(i::Int) = (Base.identity; i)"
+    test = "match !== nothing && match.method === MODULE_GETPROPERTY || return"
+    text = read(joinpath(BorrowCoreTest.COREDIR, "gate.jl"), String)
+    @test count(test, text) == 1
+    path = joinpath(mktempdir(), "gate.jl")
+    write(path, replace(text, test => "true || return"))
+    check_all() = invokelatest(looks, source, "f, (Int,)", stage1_table())
+    for wrong in (false, true)
+        wrong ? load_core("gate.jl" => path) : load_core()
+        @test check_all() == (:solved, [], [])
+        Core.eval(Module(), :(Base.getproperty(m::Module, s::Symbol) = getglobal(m, s)))
+        r = check_all()
+        invokelatest(foreach, m -> parentmodule(m) in (Base, Core) || Base.delete_method(m), invokelatest(methods, getproperty, (Module, Symbol)))
+        wrong ? (@test r[1] === :solved && "A1" in r[3]) : (@test r[1] isa Report && BorrowCoreTest.phrases(r[1]) == [:no_method])
+    end
     load_core()
 end

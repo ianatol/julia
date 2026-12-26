@@ -454,7 +454,8 @@ function statement!(st::Lowering, @nospecialize(stmt), tickets::Vector{Ticket})
     if head === :new || head === :splatnew
         return new!(st, stmt)
     elseif head === :the_exception || head === :static_parameter || head === :leave || head === :pop_exception ||
-            head === :throw_undef_if_not || head === :boundscheck || head === :meta || head === :code_coverage_effect || head === :loopinfo
+            head === :throw_undef_if_not || head === :boundscheck || head === :meta || head === :code_coverage_effect || head === :loopinfo ||
+            head === :isdefined && length(stmt.args) == 1 && isexpr(stmt.args[1], :static_parameter)
         return alloc!(st, D)
     end
     return unknown!(st, str("the statement `", head, "` has no meaning for the checker"))
@@ -519,6 +520,13 @@ function call!(st::Lowering, stmt::Expr, tickets::Vector{Ticket})
     end
     f = singleton_type(ops[1].type)
     length(tickets) == 1 && f !== nothing || return unknown!(st, "a ticket that does not belong to this statement")
+    if k === T_FORM && f === Base.getproperty
+        # `M.x` for a module `M` is the same as a `GlobalRef`
+        length(ops) == 3 || return unknown!(st, "a ticket that does not belong to this statement")
+        m, x = ops[2].type, ops[3].type
+        m isa Const && m.val isa Module && x isa Const && x.val isa Symbol || return unknown!(st, "a ticket that does not belong to this statement")
+        return assign!(st, st.vals[st.idx], Any[value!(st, GlobalRef(m.val, x.val))])
+    end
     xs = Any[0]
     for i = 2:length(ops)
         push!(xs, value!(st, ops[i]))

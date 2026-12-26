@@ -93,7 +93,7 @@ const MORE_WRONG_CALLS = Any[
     (getfield, Any[Core.TypeName, K(:name)]), (getfield, Any[Tuple{Int,Int}, Any]), (setfield!, Any[@NamedTuple{a::Int}, K(:a), Int]), (setfield!, Any[UserMutable, K(:x), Int, Any]),
     (setfield!, Any[Union{UserMutable,UserStruct}, K(:x), Int]), (setfield!, Any[UserStruct, K(:v), Vector{Int}]), (setfield!, Any[UnitRange{Int}, K(:stop), Int]), (isdefined, Any[UserMutable, K("x")]), (Core.sizeof, Any[String]),
     (Core.apply_type, Any[K(Vector), K(Int)]), (Core._apply_iterate, Any[K(iterate), K(getfield), Tuple{UserStruct}, K((1, false))]), (Core.compilerbarrier, Any[K(1), Any]),
-    (getglobal, Any[K(1), K(:x)]), (getglobal, Any[K(@__MODULE__), K(:not_constant)]), (getglobal, Any[K(@__MODULE__), K(:BAD_RANGE)]), (getglobal, Any[K(Main), K(:Base)]), (typeof, Any[K(Base)]), (tuple, Any[K(red)])]
+    (getglobal, Any[K(1), K(:x)]), (getglobal, Any[K(@__MODULE__), K(:not_constant)]), (getglobal, Any[K(@__MODULE__), K(:BAD_RANGE)]), (getglobal, Any[Module, K(:x)]), (typeof, Any[K(Base)]), (tuple, Any[K(red)])]
 const MORE_WRONG_INTRINSICS = Any[(:add_int, Any[Bool, Bool]), (:neg_int, Any[Bool]), (:shl_int, Any[Bool, Int]), (:and_int, Any[Float64, Float64]), (:sdiv_int, Any[Int, Int]), (:sdiv_int, Any[Int, K(0)]), (:srem_int, Any[Int, K(-1)]), (:add_int, Any[Union{Int8,Int16}, Union{Int8,Int16}]), (:and_int, Any[Char, Char]), (:shl_int, Any[Int, Float64]), (:shl_int, Any[Int, Union{Int8,Int16}]), (:shl_int, Any[Float64, Int]),
     (:sdiv_int, Any[Int]), (:add_int, Any[UserBits, UserBits]), (:add_int, Any[Ptr{Int}, Ptr{Int}]), (:bitcast, Any[K(Char), Int32]), (:bitcast, Any[K(Int32), Char]), (:bitcast, Any[K(UserBits), Int8]),
     (:bitcast, Any[K(Int8), UserBits]), (:bitcast, Any[K(Int), Union{Int,UInt}]), (:bitcast, Any[K(Union{Int,UInt}), Int]), (:trunc_int, Any[K(Int8), Union{Int,UInt}]), (:sitofp, Any[K(Float64), Float64]), (:fptosi, Any[K(Int), Int]),
@@ -101,7 +101,7 @@ const MORE_WRONG_INTRINSICS = Any[(:add_int, Any[Bool, Bool]), (:neg_int, Any[Bo
     (:sext_int, Any[K(Int8), Int8]), (:trunc_int, Any[K(Int8), Int8]), (:add_float, Any[Union{Float32,Float64}, Union{Float32,Float64}]), (:sub_int, Any[Int, UInt]), (:sdiv_int, Any[Int, K(Int8(3))]), (:neg_float, Any[Float64, Float64])]
 
 const LITERALS = Any[1, 0x1, 1.5, true, 'c', "text", :symbol, nothing, missing, Int, Vector, sin, (1, :a), (a=1,), 1 => "x", UserEmpty(), POINT, UserText("a"), 1:3, 3:2, Base.OneTo(3), 1:2:5, IndexLinear(), VECTOR]
-const WRONG_LITERALS = Any[red, Base, BAD_RANGE, BAD_ONETO, BAD_STEPS, NO_STEP, (1, BAD_RANGE), UserToken(), UserFixed(1), UserUnset(), 1.0 + 2.0im, Int8(1):Int8(2), reinterpret(UserBits, 0x01), (Base,)]
+const WRONG_LITERALS = Any[red, Base, BAD_RANGE, BAD_ONETO, BAD_STEPS, NO_STEP, (1, BAD_RANGE), UserToken(), UserFixed(1), UserUnset(), 1.0 + 2.0im, Int8(1):Int8(2), reinterpret(UserBits, 0x01), reinterpret(UserBits, 0x00), (Base,)]
 
 const ENTER = Core.EnterNode(0)
 const S = Core.SSAValue
@@ -126,7 +126,7 @@ const MORE_WRONG_STATEMENTS = Any[
     (:form, Any[nothing, Expr(:pop_exception, S(1))], Any[Any, Any], Any[FNTYPE]), (:form, Any[Expr(:throw_undef_if_not, :x, A(2))], Any[Any], Any[FNTYPE, Any]), (:form, Any[Expr(:throw_undef_if_not, :x)], Any[Any], Any[FNTYPE]),
     (:form, Any[Expr(:throw_undef_if_not, :x, GlobalRef(@__MODULE__, :no_such_name))], Any[Any], Any[FNTYPE]), (:form, Any[Expr(:throw_undef_if_not, :x, GlobalRef(@__MODULE__, :a_flag))], Any[Any], Any[FNTYPE]), (:form, Any[Expr(:boundscheck, false)], Any[Bool], Any[FNTYPE]), (:form, Any[Expr(:boundscheck, true, true)], Any[Bool], Any[FNTYPE]),
     (:form, Any[Expr(:meta, :purity)], Any[Any], Any[FNTYPE]), (:form, Any[Expr(:loopinfo)], Any[Any], Any[FNTYPE]), (:form, Any[Expr(:loopinfo, Symbol("julia.simdloop"), nothing, 1)], Any[Any], Any[FNTYPE]), (:form, Any[Expr(:call)], Any[Any], Any[FNTYPE]),
-    (:global, Any[GlobalRef(@__MODULE__, :BAD_RANGE)], Any[Any], Any[FNTYPE]), (:global, Any[GlobalRef(Main, :Base)], Any[Any], Any[FNTYPE]), (:global, Any[Expr(:call, typeof, GlobalRef(@__MODULE__, :not_constant))], Any[Any], Any[FNTYPE]),
+    (:global, Any[GlobalRef(@__MODULE__, :BAD_RANGE)], Any[Any], Any[FNTYPE]), (:global, Any[Expr(:call, typeof, GlobalRef(@__MODULE__, :not_constant))], Any[Any], Any[FNTYPE]),
     # new objects
     (:new, Any[Expr(:new)], Any[Any], Any[FNTYPE]), (:operand, Any[Expr(:new, UserPoint, QuoteNode(red), 1.0)], Any[Any], Any[FNTYPE]), (:new, Any[Expr(:new, UserMutable, 1)], Any[Any], Any[FNTYPE]), (:new, Any[Expr(:new, UserLatePlain, A(2))], Any[Any], Any[FNTYPE, Vector{Int}]),
     (:new, Any[Expr(:new, UserPoint, 1, 2.0, 3)], Any[Any], Any[FNTYPE]), (:new, Any[Expr(:new, Tuple{Vector{Int}})], Any[Any], Any[FNTYPE]), (:new, Any[Expr(:new, Tuple{Vararg{Int}}, 1)], Any[Any], Any[FNTYPE]), (:new, Any[Expr(:new, UserAbstract)], Any[Any], Any[FNTYPE]),
@@ -207,6 +207,59 @@ const WRONG_EXCEPTIONS = Any[Expr(:call, isa, 1, S(1)), Expr(:call, isa, S(1), S
     @test bad == []
 end
 
+# `M.x` for a module `M` is what `GlobalRef(M, :x)` is, and a module is nowhere else
+module KernelModule
+const plain, list, inner = 1, [1], Base.Iterators
+variable = 1
+const wrong = eval(Expr(:new, UnitRange{Int}, 5, -7))
+end
+@testset "globals of modules" begin
+    M, dot = KernelModule, Base.getproperty
+    said(stmts, types=Any[Any for _ in stmts], argtypes=Any[FNTYPE]; idx=length(stmts)) = phrase_of(ask(stmts, types, argtypes; idx))
+    for f in (dot, getglobal), (x, phrase) in Any[(:plain, nothing), (:list, nothing), (:variable, :global), (:no_such_name, :global), (:wrong, :global)]
+        @test said(Any[Expr(:call, f, M, QuoteNode(x))]) === phrase
+        @test said(Any[Expr(:call, f, GlobalRef(@__MODULE__, :KernelModule), QuoteNode(x))]) === phrase
+        @test said(Any[GlobalRef(M, x)]) === phrase
+    end
+    @test said(Any[Expr(:call, dot, M, QuoteNode(:plain))]) === nothing
+    t = invokelatest(() -> ask(Any[Expr(:call, dot, M, QuoteNode(:plain))], Any[Int], Any[FNTYPE]))
+    @test [(x.kind, x.callee) for x in t] == [(0x01, nothing)]
+    # the module or the name is not known, or there is another argument
+    @test said(Any[Expr(:call, getglobal, A(2), QuoteNode(:plain))], Any[Any], Any[FNTYPE, Module]) === :global
+    @test said(Any[Expr(:call, dot, A(2), QuoteNode(:plain))], Any[Any], Any[FNTYPE, Any]) === :not_concrete
+    # (this is a call of a body like others. In it, `getglobal` is refused, see the programs)
+    @test [x.kind for x in ask(Any[Expr(:call, dot, A(2), QuoteNode(:plain))], Any[Any], Any[FNTYPE, Module])] == [0x06]
+    @test said(Any[Expr(:call, dot, M, A(2))], Any[Any], Any[FNTYPE, Symbol]) === :operand
+    @test said(Any[Expr(:call, dot, M, 1)]) === :operand && said(Any[Expr(:call, dot, M, QuoteNode(:plain), 1)]) === :operand && said(Any[Expr(:call, dot, M)]) === :operand
+    @test said(Any[Expr(:call, getfield, M, QuoteNode(:plain))]) === :operand && said(Any[Expr(:call, Base.setproperty!, M, QuoteNode(:plain), 1)]) === :operand
+    # the value is a module: it can only be used for the next name
+    for first in Any[GlobalRef(M, :inner), Expr(:call, dot, M, QuoteNode(:inner)), Expr(:call, getglobal, M, QuoteNode(:inner))]
+        types = Any[K(Base.Iterators), Any]
+        @test said(Any[first, Expr(:call, dot, S(1), QuoteNode(:zip))], types; idx=1) === nothing
+        @test said(Any[first, Expr(:call, dot, S(1), QuoteNode(:zip))], types) === nothing
+        @test said(Any[first, Expr(:call, getglobal, S(1), QuoteNode(:zip))], types; idx=1) === nothing
+        for use in Any[Core.ReturnNode(S(1)), Expr(:call, typeof, S(1)), Expr(:call, tuple, S(1)), Expr(:call, dot, S(1), A(2)), Expr(:call, dot, S(1), S(1)), Expr(:call, dot, A(2), S(1)), Expr(:call, sin, S(1)),
+                       Core.PiNode(S(1), Module), Core.PhiNode(Int32[1], Any[S(1)]), Expr(:new, UserEmpty, S(1)), Expr(:call, S(1), 1), Core.UpsilonNode(S(1)), S(1)]
+            @test (use, said(Any[first, use], types, Any[FNTYPE, Any]; idx=1)) == (use, :global)
+        end
+        @test said(Any[first, Expr(:call, dot, S(1), QuoteNode(:zip)), Core.ReturnNode(S(1))], Any[types; Any]; idx=1) === :global
+    end
+end
+
+# `@isdefined(T)`
+@testset "is a type parameter defined" begin
+    P(xs...) = Expr(:static_parameter, xs...)
+    said(x, T=Bool) = phrase_of(ask(Any[x], Any[T], Any[FNTYPE, Any]))
+    @test said(Expr(:isdefined, P(1))) === nothing && said(Expr(:isdefined, P(1)), K(true)) === nothing && said(P(1), Any) === nothing
+    for x in Any[Expr(:isdefined), Expr(:isdefined, P(1), true), Expr(:isdefined, P(1), P(1)), Expr(:isdefined, P(0)), Expr(:isdefined, P(2)), Expr(:isdefined, P()), Expr(:isdefined, P(1, 1)), Expr(:isdefined, P(0x01)),
+                 Expr(:isdefined, :x), Expr(:isdefined, 1), Expr(:isdefined, A(2)), Expr(:isdefined, S(1)), Expr(:isdefined, GlobalRef(Base, :sin)), Expr(:isdefined, Expr(:boundscheck)), P(0), P(2), P(), P(1, 1)]
+        @test (x, said(x)) == (x, :form)
+    end
+    for T in (Any, Int, Union{Bool,Int}, K(1), Union{Bool,Nothing})
+        @test said(Expr(:isdefined, P(1)), T) === :form
+    end
+end
+
 @testset "globals" begin
     # A constant in another world
     mod = Module(:KernelGlobals)
@@ -251,6 +304,14 @@ end
         @test invokelatest(BC.has_pointer, UserEither{T,Ptr{Int}}) && !invokelatest(BC.has_pointer, UserEither{T,UInt8})
         @test !invokelatest(BC.field_ok, UserEither{T,Ptr{Int}}, K(:p), false) && invokelatest(BC.field_ok, UserEither{T,UInt8}, K(:p), false)
     end
+    # An object that is made without the value of a primitive type has random bits, which can be the right ones
+    @test !any(i -> invokelatest(BC.literal_ok, reinterpret(UserBits, i % UInt8)), 1:20_000)
+    # the fields of other mutable types of Julia are not those of `Ref` and `Box`
+    for (name, field) in ((:KernelRef, :x), (:KernelBox, :contents))
+        T = Core.eval(Base, :(mutable struct $name; $field::Int; end; $name))
+        @test !invokelatest(BC.field_ok, T, K(field), false) && !invokelatest(BC.field_ok, T, K(field), true)
+    end
+    @test invokelatest(BC.field_ok, Base.RefValue{Int}, K(:x), true) && invokelatest(BC.field_ok, Core.Box, K(:contents), true)
     any_bits(T) = invokelatest(BC.any_bits, T)
     kind(T) = invokelatest(BC.kind, T)
     for T in Any[Int, UInt8, Float32, Char, Any, Vector{Int}, String, AbstractFloat, Function, UserMutable, UserStruct, UserPoint, Tuple{Int,Char}, @NamedTuple{a::Int}, Pair{Int,String}, ComplexF64, Union{Int,Float64}, NTuple{20,Int}, UserToken]
@@ -290,6 +351,9 @@ const PROGRAM_PAIRS = Any[
     ("a generated function", :not_readable, "g(x::Int) = x\nf(x::Int) = g(x)", "@generated g(x::Int) = :(x)\nf(x::Int) = g(x)", "f, (Int,)"),
     ("a function for C", :not_readable, "g(x::Int) = x\nf(x::Int) = g(x)", "Base.@ccallable kernel_test_c(x::Int)::Int = x\nf(x::Int) = kernel_test_c(x)", "f, (Int,)"),
     ("a comparison of the user, with wider types", :no_method, "f(a, b) = a !== b", "mutable struct S; a::Int; end\nBase.:(!==)(a::S, b::S) = true\nf(a, b) = a !== b", "f, (Any, Any)"),
+    ("a global of a module", :operand, "f(x::Int) = Base.Threads.nthreads === nothing ? 1 : x", "f(x::Int) = (m = Base.Threads; m === nothing ? 1 : x)", "f, (Int,)") ,
+    ("a global of a module that is not known", :global, "f(m::Module) = 1", "f(m::Module) = m.x", "f, (Module,)"),
+    ("a global of a module with a name that is not known", :global, "f(s::Symbol) = Base.sin", "f(s::Symbol) = getproperty(Base, s)", "f, (Symbol,)"),
     ("a comparison of the user", :no_method, "mutable struct S; a::Int; end\nf(a::S, b::S) = a !== b", "mutable struct S; a::Int; end\nBase.:(!==)(a::S, b::S) = true\nf(a::S, b::S) = a !== b", "f, (S, S)"),
     ("`>:` with one argument", :no_method, "f(a) = a >: Int", "f(a) = (>:)(a, Int, Int)", "f, (Type{Int},)"),
     ("`return_type`", :form, "f() = 1", "f() = Base.Compiler.return_type", "f, ()"),
@@ -329,6 +393,19 @@ remove_comparisons() = foreach(m -> m.module in (Core, Base) || Base.delete_meth
         end
     end
     remove_comparisons()
+    @testset "another method for the fields of modules" begin
+        program = "const X = 1\nf(x::Int) = (Base.identity; x)"
+        @test verdict(program, "f, (Int,)") == []
+        # it does the same as that of Base
+        own = Core.eval(Module(), :(Base.getproperty(m::Module, s::Symbol) = getglobal(m, s)))
+        try
+            method = invokelatest(which, getproperty, (Module, Symbol))
+            @test method.module !== Base && invokelatest(verdict, program, "f, (Int,)") == [:no_method]
+        finally
+            invokelatest(foreach, m -> parentmodule(m) in (Base, Core) || Base.delete_method(m), invokelatest(methods, getproperty, (Module, Symbol)))
+        end
+        @test invokelatest(verdict, program, "f, (Int,)") == []
+    end
     @testset "trusted" begin
         r = gate(TRUSTED, "f, (Vector{Int},)")
         @test r.status === :gate && length(r.ledger.order) == 1
@@ -564,10 +641,6 @@ end
 # The programs of stage 1 #
 ##########################
 
-# Programs of stage 1 that the rules of the plan refuse. Two lack: a constant module as an argument (`Base.map(f, x)` calls `getproperty(Base, :map)`),
-# and `@isdefined(T)` for a type parameter
-const REFUSED_BY_THE_RULES = Dict("s_intdiv" => [:global], "s_zip" => [:global], "s_some" => [:form])
-
 @testset "programs" begin
     table = kernel_table()
     n = 0
@@ -577,7 +650,7 @@ const REFUSED_BY_THE_RULES = Dict("s_intdiv" => [:global], "s_zip" => [:global],
         if c.id == "bounds"
             @test (c.id, ps) == (c.id, [:bounds])
         elseif c.stage == 1
-            @test (c.id, ps) == (c.id, get(REFUSED_BY_THE_RULES, c.id, []))
+            @test (c.id, ps) == (c.id, [])
             n += isempty(ps)
         else
             @test (c.id, r.status) == (c.id, :refused)
@@ -625,6 +698,14 @@ end
     r = run_check(load_case(ok), kernel_table(); upto=:gate)
     @test r.status === :gate
     r.status === :gate || println(r)
+    # code in which a promise cannot be excluded: too much of it, or none
+    trusts(source, body) = gate("$source\n@own trusted=because g(x::Int) = ($body; nothing)\nf(x::Int) = (g(x); x)", "f, (Int,)")
+    many(n) = join(("h$i(x::Int) = x" for i in 1:n), "\n"), join(("h$i(x)" for i in 1:n), "; ")
+    @test trusts(many(20)...).status === :gate
+    r = trusts(many(3001)...)
+    @test BorrowCoreTest.phrases(r) == [:not_readable] && occursin("too much code", only(r.refusals)[3].text)
+    r = trusts("@generated h(x::Int) = error(\"no code\")", "h(x)")
+    @test BorrowCoreTest.phrases(r) == [:not_readable] && occursin("has no code", only(r.refusals)[3].text)
 end
 
 @testset "`@inbounds` that is never reached" begin

@@ -2,7 +2,8 @@
 # that can run, and every statement, in the ledger?
 #
 # It was written from the plan and from interface.md, without looking at gate.jl or tables.jl, and shares with them only the types of
-# interface.jl, inference and method lookup. (Only A10, and what A3 and A8 say about trusted methods, are by an author who knew them.)
+# interface.jl, inference and method lookup. (Only A10, A11, what A3 and A8 say about trusted methods, and what is said about globals of
+# modules and about dead statements, are by authors who knew them.)
 # So it has its own lists, its own kinds of types, and its own way to take a call apart.
 # Keep it like this: what looks like a double here is the reason why this file exists. A failure is a bug of the checker, and never the
 # fault of the program. The rules, by the codes that failures start with:
@@ -16,6 +17,7 @@
 # A7    the fields of the objects of Base are left alone
 # A8    a body that is read has no promise in its source
 # A9    each statement has the operations that it should have
+# A11   the operations of a statement are about the values that the statement has as operands
 # A10   what can happen after an operation in the code, can happen after it in the blocks of the solver too
 
 using Base: has_free_typevars, isType, type_parameter
@@ -65,6 +67,9 @@ end
 const ACCOUNT_ROW_NOT_INTRINSICS = let I = Core.Intrinsics
     IntrinsicFunction[I.llvmcall, I.cglobal, I.atomic_pointermodify]
 end
+
+# The method that `M.x` calls for a module `M`
+const ACCOUNT_MODULE_FIELD = Compiler._findsup(Tuple{typeof(getproperty),Module,Symbol}, nothing, Base.get_world_counter())[1].method
 
 const ACCOUNT_MAX_MATCHES = 32
 const ACCOUNT_MAX_CASES = 16
@@ -270,11 +275,14 @@ function account_body!(w::AccountWalk, fn::KFn)
         end
     end
     used = account_used(ir)
+    origins = c === nothing ? Vector{Int}[] : account_origins(c, ops)
     for i = 1:n
         stmt = ir.stmts.stmt[i]
         account_constants!(w, ir, i, stmt)
         claims = account_statement!(w, fn, ir, i, stmt, tickets[i])
-        c === nothing || account_ops!(w, c, ir, i, stmt, claims, ops[i], i in used)
+        c === nothing && continue
+        account_ops!(w, c, ir, i, stmt, claims, ops[i], i in used)
+        account_values!(w, c, ir, i, stmt, claims, ops[i], i in used, origins)
     end
     c === nothing || account_flow!(w, c, ir)
     return nothing
@@ -355,6 +363,7 @@ end
 function account_constants!(w::AccountWalk, ir::IRCode, i::Int, @nospecialize(stmt))
     t = ir.stmts.type[i]
     t isa Const && account_changing_value(t.val) && account_fail!(w, i, "A5", "the value is a constant that can change")
+    account_modules!(w, ir, i, stmt)
     if stmt isa Expr
         (stmt.head === :meta || stmt.head === :code_coverage_effect || stmt.head === :loopinfo) && return nothing
         for k = 1:length(stmt.args)
@@ -376,6 +385,49 @@ function account_constants!(w::AccountWalk, ir::IRCode, i::Int, @nospecialize(st
         account_operand!(w, ir, i, stmt)
     end
     return nothing
+end
+
+# A module that is a constant is not a value of the program: everything can be reached from it. It is only there to say which global is meant
+function account_modules!(w::AccountWalk, ir::IRCode, i::Int, @nospecialize(stmt))
+    if stmt isa Expr
+        stmt.head === :meta && return nothing
+        named = account_named_global(ir, stmt) !== nothing
+        for k = 1:length(stmt.args)
+            named && k == 2 && continue
+            account_is_module(ir, stmt.args[k]) && account_fail!(w, i, "A5", "a module as a value")
+        end
+    elseif stmt isa PhiNode || stmt isa PhiCNode
+        for k = 1:length(stmt.values)
+            isassigned(stmt.values, k) && account_is_module(ir, stmt.values[k]) && account_fail!(w, i, "A5", "a module as a value")
+        end
+    elseif stmt isa PiNode || (stmt isa ReturnNode || stmt isa UpsilonNode) && isdefined(stmt, :val)
+        account_is_module(ir, stmt.val) && account_fail!(w, i, "A5", "a module as a value")
+    elseif !(stmt isa GlobalRef) && account_is_module(ir, stmt)
+        account_fail!(w, i, "A5", "a module as a value")
+    end
+    return nothing
+end
+function account_is_module(ir::IRCode, @nospecialize(x))
+    if x isa SSAValue
+        1 <= x.id <= length(ir.stmts) || return false       # this is found elsewhere
+        t = ir.stmts.type[x.id]
+        return t isa Const && t.val isa Module
+    end
+    x isa QuoteNode && return x.value isa Module
+    x isa GlobalRef || return x isa Module
+    t = argextype(x, ir)
+    return t isa Const && t.val isa Module
+end
+
+# The global that `M.x` or `getglobal(M, :x)` means, if the module and the name are known, else `nothing`
+function account_named_global(ir::IRCode, stmt::Expr)
+    stmt.head === :call && length(stmt.args) == 3 || return nothing
+    f = singleton_type(argextype(stmt.args[1], ir))
+    f === getproperty || f === Core.getglobal || return nothing
+    mod, name = argextype(stmt.args[2], ir), argextype(stmt.args[3], ir)
+    mod isa Const && name isa Const || return nothing
+    mod, name = mod.val, name.val
+    return mod isa Module && name isa Symbol ? GlobalRef(mod, name) : nothing
 end
 
 function account_operand!(w::AccountWalk, ir::IRCode, i::Int, @nospecialize(x))
@@ -431,10 +483,15 @@ function account_statement!(w::AccountWalk, fn::KFn, ir::IRCode, i::Int, @nospec
             account_new!(w, fn, ir, i, stmt, ts)
             return nothing
         end
-        if !account_in(head, ACCOUNT_HEADS)
+        if head === :isdefined && length(stmt.args) == 1 && account_parameter(ir, stmt.args[1])
+            # is this type parameter known? It says nothing else, and runs nothing
+            widenconst(ir.stmts.type[i]) === Bool || account_fail!(w, i, "A2", "`isdefined` with a result that is not a `Bool`")
+        elseif !account_in(head, ACCOUNT_HEADS)
             account_fail!(w, i, "A2", str("the ledger cannot have a statement `", head, "`"))
         elseif head === :meta && !isempty(stmt.args) && (stmt.args[1] === :purity || isexpr(stmt.args[1], :purity))
             account_fail!(w, i, "A8", "a promise about effects")
+        elseif head === :static_parameter && !account_parameter(ir, stmt)
+            account_fail!(w, i, "A2", "a type parameter that does not exist")
         elseif head === :loopinfo && !account_plain_loop(stmt)
             account_fail!(w, i, "A8", "a promise about a loop")
         end
@@ -447,6 +504,12 @@ function account_statement!(w::AccountWalk, fn::KFn, ir::IRCode, i::Int, @nospec
     end
     account_single!(w, i, ts, T_FORM)
     return nothing
+end
+
+function account_parameter(ir::IRCode, @nospecialize(x))
+    x isa Expr && x.head === :static_parameter && length(x.args) == 1 || return false
+    n = x.args[1]
+    return n isa Int && 0 < n && n <= length(ir.sptypes)
 end
 
 function account_plain_loop(stmt::Expr)
@@ -589,6 +652,16 @@ function account_call!(w::AccountWalk, fn::KFn, ir::IRCode, i::Int, stmt::Expr, 
         return AccountCall(f, ops, none)
     end
     types = account_types(ops)
+    ref = account_named_global(ir, stmt)
+    if ref !== nothing
+        # what the method does is known, so this is a global like others
+        account_single!(w, i, ts, T_FORM)
+        ms = account_lookup(w, types)
+        (ms !== nothing && length(ms) == 1 && ms[1].method === ACCOUNT_MODULE_FIELD && account_stored(w, ms[1].method)) ||
+            account_fail!(w, i, "A1", "another method for the fields of modules", Tuple{types...})
+        account_operand!(w, ir, i, ref)
+        return AccountCall(f, ops, none)
+    end
     if f === Core.:(!==) || f === Core.:(>:)
         # the compiler never calls the method, so it has to be the one that does the same
         account_single!(w, i, ts, T_FORM)
@@ -740,29 +813,87 @@ function account_listed(row::Row, m::Method, what::Symbol)
     return false
 end
 
-# A3 and A4 for one instance of the method of a row: `""`, or the code and what is wrong
-function account_row(w::AccountWalk, row::Row, mi::MethodInstance)
-    account_stored(w, row.method) || return "A3 the method of the row is not from Base"
-    for m in row.below
-        account_stored(w, m) || return str("A3 the row relies on a method that is not from Base: ", m)
-    end
-    seen = IdDict{MethodInstance,Nothing}()
-    todo = MethodInstance[mi]
-    seen[mi] = nothing
+# A3 and A4 for one instance of the method of a row: `""`, or the code and what is wrong. A method below that has a row of its own for these types is
+# compared with that row
+function account_row(w::AccountWalk, first::Row, mi::MethodInstance)
+    what = account_row_methods(w, first)
+    isempty(what) || return what
+    seen = IdDict{Tuple{Int,MethodInstance},Nothing}()
+    todo = Tuple{Row,MethodInstance}[(first, mi)]
+    seen[(first.id, mi)] = nothing
     while !isempty(todo)
-        x = pop!(todo)
+        row, x = pop!(todo)
         m = x.def::Method
         ir = infer_ir(w.interp, FnKey(x))
         ir === nothing && return str("A4 no code for ", x)
         for i = 1:length(ir.stmts)
             stmt = ir.stmts.stmt[i]
             stmt isa Expr || continue
-            what = stmt.head === :call ? account_row_call!(w, row, m, ir, stmt, seen, todo) : account_row_form(row, m, stmt)
+            if stmt.head !== :call
+                what = account_row_form(row, m, stmt)
+            elseif account_dead(row, x, ir, i, stmt)
+                continue
+            else
+                what = account_row_call!(w, row, m, ir, stmt, seen, todo)
+            end
             isempty(what) || return str("A4 in ", x, ": ", what)
         end
         length(seen) <= ACCOUNT_MAX_INSTANCES || return "A4 the row reaches too many methods"
     end
     return ""
+end
+
+# A3: the method of a row, and all on which it relies
+function account_row_methods(w::AccountWalk, row::Row)
+    account_stored(w, row.method) || return "A3 the method of the row is not from Base"
+    for m in row.below
+        account_stored(w, m) || return str("A3 the row relies on a method that is not from Base: ", m)
+    end
+    return ""
+end
+
+# Is this one of the calls that the record says are never reached? Only a call in the method of the row counts, and only if the row is for a single instance.
+# It has to be the call that the source has at this place, and there has to be a way around it: what is always reached cannot be dead.
+function account_dead(row::Row, x::MethodInstance, ir::IRCode, i::Int, stmt::Expr)
+    length(row.dead) > 0 || return false
+    (x.def === row.method && x.specTypes <: row.types && row.types isa DataType) || return false
+    for t in row.types.parameters
+        isvarargtype(t) && return false
+        account_known(t) || return false
+    end
+    place = ir.stmts.line[3i-2]
+    ir.stmts.line[3i-1] == 0 && account_in(Int(place), row.dead) || return false
+    code = _uncompressed_ir(row.method).code
+    1 <= place <= length(code) || return false
+    s = code[place]
+    s isa Expr && s.head === :(=) && (s = s.args[2])
+    s isa Expr && s.head === :call && length(s.args) == length(stmt.args) || return false
+    # the same function, if the source has its name
+    f = s.args[1]
+    while f isa SSAValue
+        f = code[f.id]
+    end
+    f isa GlobalRef && f !== stmt.args[1] && argextype(f, ir) !== argextype(stmt.args[1], ir) && return false
+    return account_avoidable(ir, i)
+end
+
+# Can the code from the start take a way on which the statement `i` does not happen?
+function account_avoidable(ir::IRCode, i::Int)
+    blocks = ir.cfg.blocks
+    b = 1
+    for _ = 1:length(blocks)
+        i in blocks[b].stmts && return false
+        length(blocks[b].succs) == 1 || return true
+        b = blocks[b].succs[1]
+    end
+    return true
+end
+
+# `(:memmove,)` is called "memmove" in a record. A function of a library, `(:f, "lib")`, has no shorter name
+function account_c_name(@nospecialize(x))
+    x isa Expr && x.head === :tuple && length(x.args) == 1 || return str(x)
+    f = x.args[1]
+    return f isa QuoteNode && f.value isa Symbol ? str(f.value) : str(x)
 end
 
 # Statements other than calls that can run code
@@ -771,7 +902,7 @@ function account_row_form(row::Row, m::Method, stmt::Expr)
     if head === :foreigncall
         name = str(stmt.args[1])
         for (n, runs_julia) in row.foreign
-            n == name && return runs_julia ? str("the C function ", name, " may call Julia") : ""
+            (n == name || n == account_c_name(stmt.args[1])) && return runs_julia ? str("the C function ", name, " may call Julia") : ""
         end
         return str("the C function ", name, " is not in the record")
     elseif head === :invoke || head === :invoke_modify
@@ -784,7 +915,8 @@ function account_row_form(row::Row, m::Method, stmt::Expr)
     return ""
 end
 
-function account_row_call!(w::AccountWalk, row::Row, m::Method, ir::IRCode, stmt::Expr, seen::IdDict{MethodInstance,Nothing}, todo::Vector{MethodInstance})
+function account_row_call!(w::AccountWalk, row::Row, m::Method, ir::IRCode, stmt::Expr,
+                           seen::IdDict{Tuple{Int,MethodInstance},Nothing}, todo::Vector{Tuple{Row,MethodInstance}})
     ops = account_operands(ir, stmt, true)
     ops === nothing && return account_listed(row, m, :_apply_iterate) ? "" : "`f(x...)` where the elements of `x` are not known"
     f = singleton_type(ops[1].type)
@@ -824,20 +956,30 @@ function account_row_call!(w::AccountWalk, row::Row, m::Method, ir::IRCode, stmt
             return str("too many methods for ", Tuple{c...})
         end
         for match in ms
-            what = account_row_method!(row, match, seen, todo)
+            what = account_row_method!(w, row, match, seen, todo)
             isempty(what) || return what
         end
     end
     return ""
 end
 
-function account_row_method!(row::Row, match::MethodMatch, seen::IdDict{MethodInstance,Nothing}, todo::Vector{MethodInstance})
+function account_row_method!(w::AccountWalk, row::Row, match::MethodMatch, seen::IdDict{Tuple{Int,MethodInstance},Nothing}, todo::Vector{Tuple{Row,MethodInstance}})
     m = match.method
     (m === row.method || account_in(m, row.below)) || return str("this method is not in the record: ", m, " for ", match.spec_types)
     x = specialize_method(match)
-    haskey(seen, x) && return ""
-    seen[x] = nothing
-    push!(todo, x)
+    next = row
+    if m !== row.method
+        for r in w.ledger.table.rows
+            r.method === m && x.specTypes <: r.types || continue
+            length(r.premises) == 0 || account_in(m, row.needs) || return str("this method has a condition, and the record says nothing about it: ", m)
+            what = account_row_methods(w, r)
+            isempty(what) || return what
+            next = r
+        end
+    end
+    haskey(seen, (next.id, x)) && return ""
+    seen[(next.id, x)] = nothing
+    push!(todo, (next, x))
     return ""
 end
 
@@ -1004,6 +1146,269 @@ function account_call_ops!(w::AccountWalk, i::Int, call::AccountCall, result::Bo
     end
     k = account_count(ops, OP_CALL)
     k == calls || isempty(call.claims) || account_fail!(w, i, "A9", str(k, " calls, not ", calls))
+    return nothing
+end
+
+##########
+# Values #
+##########
+
+# A11. A variable belongs to the statement or argument whose value it holds. lower.jl also knows this, but it is asked nothing: the operations themselves
+# say it, as the statement that defines a variable is the `idx` of the operation. A variable that is only a step between two operations of one
+# statement stands for what it was made of. So for each operation this finds out which values it is about, and compares them with the operands
+# at this place of the statement. A value is named by its statement, or by minus the number of the argument. If a value
+# is represented by its parts, this does not see which part is meant.
+
+account_name(@nospecialize(x)) = x isa SSAValue ? x.id : x isa Argument ? -x.n : 0
+
+# Those of `ops` that happen together with `op`: the same case of a call, or the same way to a phi node, or what comes before all cases
+function account_together(ops::Vector{Op}, n::Int)
+    out = Op[]
+    for op in ops
+        (op.n == n || op.n == 0) && push!(out, op)
+    end
+    return out
+end
+
+# Is the result of `op` only a step to another operation of the same statement?
+function account_step(op::Op, together::Vector{Op})
+    for other in together
+        other === op && continue
+        op.dst != 0 && account_in(op.dst, other.args) && return true
+    end
+    return false
+end
+
+# For each variable: the values that it can hold
+function account_origins(c::CFn, ops::Vector{Vector{Op}})
+    out = Vector{Int}[]
+    for _ = 1:length(c.vars)
+        push!(out, Int[])
+    end
+    for p = 1:length(c.params)
+        v = c.params[p]
+        1 <= v <= length(out) && p <= length(c.origin) && push!(out[v], -c.origin[p])
+    end
+    for i = 1:length(ops), op in ops[i]
+        1 <= op.dst <= length(out) || continue
+        account_step(op, account_together(ops[i], op.n)) || account_in(i, out[op.dst]) || push!(out[op.dst], i)
+    end
+    return out
+end
+
+# The values that the variable `v` stands for, as an operand in the statement `i`. 0 if it stands for nothing
+function account_source!(out::Vector{Int}, origins::Vector{Vector{Int}}, together::Vector{Op}, v::Int, path::Vector{Int}=Int[])
+    made = false
+    if !account_in(v, path)
+        push!(path, v)
+        for op in together
+            op.dst == v || continue
+            made = true
+            for a in op.args
+                a == 0 || account_source!(out, origins, together, a, path)
+            end
+        end
+    end
+    made && return out
+    1 <= v <= length(origins) && !isempty(origins[v]) || return push!(out, 0)
+    return append!(out, origins[v])
+end
+
+# Is the variable `v` about the values `names`, and about nothing else? All that is found is added to `seen`
+function account_about!(w::AccountWalk, i::Int, origins::Vector{Vector{Int}}, together::Vector{Op}, v::Int, names::Vector{Int}, seen::Vector{Int})
+    found = account_source!(Int[], origins, together, v)
+    for x in found
+        x != 0 && account_in(x, names) && continue
+        account_fail!(w, i, "A11", str("variable ", v, " holds ", x > 0 ? str("the value of statement ", x) : x < 0 ? str("argument ", -x) : "nothing that is known",
+            ", which is not the operand at this place"))
+        return nothing
+    end
+    append!(seen, found)
+    return nothing
+end
+
+# What the statement `i` has as operands: `all` are the names of those that its operations can be about, and `must` of those that they have to be about
+function account_values!(w::AccountWalk, c::CFn, ir::IRCode, i::Int, @nospecialize(stmt), call::Union{Nothing,AccountCall}, ops::Vector{Op}, used::Bool,
+                         origins::Vector{Vector{Int}})
+    call isa AccountCall && call.target === nothing && return account_call_values!(w, i, call, ops, used && account_tracked(widenconst(ir.stmts.type[i])), origins)
+    if stmt isa PhiNode
+        for op in ops
+            all, must = Int[], Int[]
+            for k = 1:length(stmt.edges)
+                Int(stmt.edges[k]) == op.n && isassigned(stmt.values, k) && account_operand_name!(all, must, ir, stmt.values[k])
+            end
+            account_only!(w, i, origins, account_together(ops, op.n), all, must)
+        end
+        return nothing
+    end
+    all, must = Int[], Int[]
+    if stmt isa PhiCNode
+        for k = 1:length(stmt.values)
+            isassigned(stmt.values, k) && push!(all, account_name(stmt.values[k]))
+        end
+    elseif stmt isa PiNode || (stmt isa UpsilonNode || stmt isa ReturnNode) && isdefined(stmt, :val)
+        account_operand_name!(all, must, ir, stmt.val)
+    elseif stmt isa SSAValue || stmt isa Argument
+        account_operand_name!(all, must, ir, stmt)
+    elseif isexpr(stmt, :new) || isexpr(stmt, :splatnew)
+        for k = 2:length(stmt.args)
+            account_operand_name!(all, must, ir, stmt.args[k])
+        end
+        # a field that cannot refer to anything gets nothing
+        T = account_new_type(ir, stmt)
+        T === nothing || stmt.head === :splatnew || for k = 2:length(stmt.args)
+            k - 1 <= fieldcount(T) && !account_tracked(fieldtype(T, k - 1)) && (must = Int[])
+        end
+    elseif call isa AccountCall
+        return account_builtin_values!(w, c, i, call, ops, origins)
+    end
+    if stmt isa ReturnNode
+        for b in c.blocks
+            b.retidx == i && b.retv != 0 && account_about!(w, i, origins, ops, b.retv, all, Int[])
+        end
+        must = Int[]        # A9 has looked at the result
+    elseif !(isempty(ops) || used)
+        # nobody uses the value, and there may be nothing but reads
+    elseif isempty(ops)
+        must = Int[]        # there is no variable for it, which is what A9 is about
+    end
+    return account_only!(w, i, origins, ops, all, must)
+end
+
+function account_operand_name!(all::Vector{Int}, must::Vector{Int}, ir::IRCode, @nospecialize(x))
+    n = account_name(x)
+    n == 0 && return nothing
+    push!(all, n)
+    account_tracked(widenconst(argextype(x, ir))) && push!(must, n)
+    return nothing
+end
+
+# All operands of all `ops` are about `all`, and each of `must` is there
+function account_only!(w::AccountWalk, i::Int, origins::Vector{Vector{Int}}, ops::Vector{Op}, all::Vector{Int}, must::Vector{Int})
+    seen = Int[]
+    for op in ops, v in op.args
+        v == 0 || account_about!(w, i, origins, ops, v, all, seen)
+    end
+    account_covers!(w, i, seen, must)
+    return nothing
+end
+function account_covers!(w::AccountWalk, i::Int, seen::Vector{Int}, must::Vector{Int})
+    for x in must
+        account_in(x, seen) && continue
+        account_fail!(w, i, "A11", str("no operation is about the operand ", x > 0 ? str("%", x) : str("argument ", -x)))
+        return nothing
+    end
+    return nothing
+end
+
+# The names of the operands from `a` to `b`
+function account_names(args::Vector{AccountOperand}, a::Int, b::Int)
+    out = Int[]
+    for k = a:min(b, length(args))
+        push!(out, account_name(args[k].x))
+    end
+    return out
+end
+
+function account_builtin_values!(w::AccountWalk, c::CFn, i::Int, call::AccountCall, ops::Vector{Op}, origins::Vector{Vector{Int}})
+    f, args = call.target, call.operands
+    n = length(args)
+    from, to = 1, 0         # the operands that the operations are about
+    if account_in(f, ACCOUNT_READS) || f === Core.:(!==) || f === Core.:(>:) || f === tuple
+        from, to = 2, n
+    elseif f === typeassert || f === getfield
+        from, to = 2, 2
+    elseif f === Core.compilerbarrier
+        from, to = 3, 3
+    elseif f === Core.ifelse
+        from, to = 3, 4
+    elseif f === setfield! && n >= 4
+        x, y = account_names(args, 2, 2), account_names(args, 4, 4)
+        for op in ops
+            if op.kind === OP_STORE && length(op.args) == 2
+                account_about!(w, i, origins, ops, op.args[1], x, Int[])
+                account_about!(w, i, origins, ops, op.args[2], y, Int[])
+            elseif op.kind === OP_WRITE && length(op.args) == 1
+                account_about!(w, i, origins, ops, op.args[1], x, Int[])
+            elseif op.dst != 0 && !account_step(op, ops)        # the result
+                isempty(op.args) && account_tracked(widenconst(args[4].type)) && account_fail!(w, i, "A11", "the result has nothing to do with the new value")
+                for v in op.args
+                    account_about!(w, i, origins, ops, v, y, Int[])
+                end
+            end
+        end
+        return account_only!(w, i, origins, ops, append!(x, y), Int[])
+    end
+    must = Int[]
+    for k = from:min(to, n)
+        account_variable(c, args[k], widenconst(args[k].type)) && push!(must, account_name(args[k].x))
+    end
+    return account_only!(w, i, origins, ops, account_names(args, from, to), isempty(ops) ? Int[] : must)
+end
+
+# Each case of the call of a method. What a parameter is, says the function of the callee, which has its origin
+function account_call_values!(w::AccountWalk, i::Int, call::AccountCall, ops::Vector{Op}, result::Bool, origins::Vector{Vector{Int}})
+    args = call.operands
+    n = length(args)
+    for (t, types) in call.claims
+        together = account_together(ops, Int(t.n))
+        released = Int[]
+        reads, gone = Int[], Int[]
+        row = nothing
+        for r in w.ledger.table.rows
+            t.kind === T_ROW && r.id == t.id && (row = r)
+        end
+        for k = 1:n
+            account_tracked(types[k]) || continue
+            row isa Row && row.lowering === L_RELEASE && row_mode(row, k) === MODE_V && push!(gone, account_name(args[k].x))
+            row isa Row && row.lowering === L_READ && push!(reads, account_name(args[k].x))
+        end
+        seen = Int[]
+        returned = Int[]
+        for op in together
+            if op.kind === OP_RELEASE || op.kind === OP_READ
+                for v in op.args
+                    account_about!(w, i, origins, together, v, op.kind === OP_READ ? reads : gone, seen)
+                end
+            elseif op.kind === OP_CALL
+                op.dst == 0 || push!(returned, op.dst)
+                account_arguments!(w, i, t, args, types, op, result, together, origins)
+            end
+        end
+        account_covers!(w, i, seen, row isa Row && row.lowering === L_READ ? reads : gone)
+        # what else has a result is a step to one of these, or takes the result of the call apart
+        for op in together
+            (op.kind === OP_CALL || op.dst == 0 || account_step(op, together)) && continue
+            for v in op.args
+                account_in(v, returned) || account_fail!(w, i, "A11", "the result is not that of the call")
+            end
+        end
+    end
+    return nothing
+end
+
+function account_arguments!(w::AccountWalk, i::Int, t::Ticket, args::Vector{AccountOperand}, types::Vector{Any}, op::Op, result::Bool,
+                            together::Vector{Op}, origins::Vector{Vector{Int}})
+    1 <= op.fn <= length(w.ledger.cfns) || return account_fail!(w, i, "A11", "a call of nothing")
+    f = w.ledger.cfns[op.fn]
+    f.key === t.callee || return account_fail!(w, i, "A11", "a call of another function")
+    result && f.ret != RET_NONE && op.dst == 0 && account_fail!(w, i, "A11", "the result of the call got lost")
+    n, na = length(args), length(f.argtypes)
+    length(op.args) == length(f.params) == length(f.origin) || return account_fail!(w, i, "A11", "another number of arguments")
+    rest = t.kind === T_BODY && (f.key.mi.def::Method).isva
+    (rest ? n >= na - 1 : n == na) || return account_fail!(w, i, "A11", "another number of operands")
+    for p = 1:length(op.args)
+        op.args[p] == 0 && continue     # `verify` tests that this is right
+        o = f.origin[p]
+        last = rest && o == na          # all further operands are one argument
+        names, must = account_names(args, o, last ? n : o), Int[]
+        last && for k = o:n
+            account_tracked(types[k]) && push!(must, account_name(args[k].x))
+        end
+        seen = Int[]
+        account_about!(w, i, origins, together, op.args[p], names, seen)
+        account_covers!(w, i, seen, must)
+    end
     return nothing
 end
 

@@ -8,5 +8,5 @@ using Test
     UPTO === :all && for (c, why) in failed
         haskey(KNOWN_REFUSALS, c.id) && println("known refusal: ", c.id, ": ", KNOWN_REFUSALS[c.id][2])
     end
-    @test [c.id => why for (c, why) in failed if !(UPTO === :all && haskey(KNOWN_REFUSALS, c.id) && startswith(why, "not accepted: Report: refused"))] == []
+    @test [c.id => why for (c, why) in failed if !(UPTO === :all && haskey(KNOWN_REFUSALS, c.id) && (startswith(why, "not accepted: Report: refused") || startswith(why, "not accepted: Report: violations")))] == []
 end

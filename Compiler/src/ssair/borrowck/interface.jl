@@ -279,6 +279,16 @@ struct Row
     needs::Vector{Method}               # those of `below` whose safety depends on this caller
     foreign::Vector{Tuple{String,Bool}} # C functions that are reached, and if they may run Julia code
     listed::Vector{Tuple{Method,Symbol}}# calls that `closed` cannot follow, but the record explains: in which method, of what
+    dead::Vector{Int}                   # calls in the source of `method` itself, by number, that are never reached for `types`, which is one signature then
+end
+
+# Is this the signature of a call that has exactly one instance, without any variable or abstract type?
+function is_exact_call(@nospecialize(types))
+    types isa DataType && types.name === Tuple.name && !isempty(types.parameters) || return false
+    for t in types.parameters
+        t isa Type && t !== Union{} && (isdispatchelem(t) || Base.isType(t) && !Base.has_free_typevars(t)) || return false
+    end
+    return true
 end
 
 struct Maker
@@ -299,6 +309,10 @@ struct RowTable
     makers::Vector{Maker}
     needs::Vector{Need}
     function RowTable(rows::Vector{Row}, makers::Vector{Maker}, needs::Vector{Need})
+        for r in rows
+            isempty(r.dead) || is_exact_call(r.types) ||
+                throw(ArgumentError("RowTable: a statement can only be dead for exact types"))
+        end
         for i = 1:length(rows), j = 1:(i - 1)
             a, b = rows[i], rows[j]
             a.id == b.id && throw(ArgumentError("RowTable: two rows with one id"))
@@ -337,7 +351,8 @@ end
 # or the number of an argument. In `premises`, argument 0 is the called object. The last mode is repeated for further arguments of a method with varargs.
 function mkrow(id::Int, method::Method, @nospecialize(types::Type), lowering::UInt8, modes::Tuple, @nospecialize(ret);
                premises::Vector{Tuple{UInt8,Int}}=Tuple{UInt8,Int}[], below::Vector{Method}=Method[], needs::Vector{Method}=Method[],
-               foreign::Vector{Tuple{String,Bool}}=Tuple{String,Bool}[], listed::Vector{Tuple{Method,Symbol}}=Tuple{Method,Symbol}[])
+               foreign::Vector{Tuple{String,Bool}}=Tuple{String,Bool}[], listed::Vector{Tuple{Method,Symbol}}=Tuple{Method,Symbol}[],
+               dead::Vector{Int}=Int[])
     ms, gs = UInt8[MODE_VALUE], Int8[0]
     for i = 1:length(modes)
         mode = modes[i]::Symbol
@@ -362,7 +377,7 @@ function mkrow(id::Int, method::Method, @nospecialize(types::Type), lowering::UI
             throw(ArgumentError("mkrow: unknown result"))
     end
     ps = Tuple{UInt8,Int}[(p[1], p[2] + 1) for p in premises]
-    return Row(id, method, types, lowering, ms, gs, r, ps, below, needs, foreign, listed)
+    return Row(id, method, types, lowering, ms, gs, r, ps, below, needs, foreign, listed, dead)
 end
 
 # The mode and group of an argument at a call, for methods with varargs too

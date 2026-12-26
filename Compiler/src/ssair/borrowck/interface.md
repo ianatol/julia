@@ -48,7 +48,7 @@ A program is a list of bodies. A body is a `FnKey`: a `MethodInstance`, and the 
 
 | `kind` | statement | `n` | `id` | `callee` |
 |:--|:--|:--|:--|:--|
-| `T_FORM` | everything that is not a call; calls of `!==`, `>:` | 0 | 0 | `nothing` |
+| `T_FORM` | everything that is not a call; calls of `!==`, `>:`; `M.x` for a constant module `M` | 0 | 0 | `nothing` |
 | `T_BUILTIN` | call of a builtin | 0 | 0 | `nothing` |
 | `T_INTRINSIC` | call of an intrinsic function | 0 | 0 | `nothing` |
 | `T_MAKER` | `:new`, `:splatnew` that is only allowed because of the maker | 0 | maker | `nothing` |
@@ -68,6 +68,15 @@ For each case, with the method `m` that dispatch finds and its instance `mi` (`s
 4. a refusal: `:needs` if `m` is in `table.needs`, else `:not_readable`. `sig` is `mi.specTypes`.
 
 `m` is the method of a maker: that is step 3, and the maker only matters for the `new` in its body. Each lookup adds a `Lookup` to `L.evidence`, and each global a `BindingUse`.
+
+**Globals of modules.** `M.x` is a call of `getproperty(M, :x)`. If `M` is a constant that is a module, `:x` is a constant `Symbol`, there is no other argument, and dispatch finds exactly the method `getproperty(::Module, ::Symbol)`
+of Base (`MODULE_GETPROPERTY`, the method itself and not its name), then this call is treated like the operand `GlobalRef(M, :x)`, by the same function: the binding has to be constant, with a value that `literal_ok` allows, or a violation if it can change. If
+somebody has replaced this method, the call is refused with `:no_method`. `getglobal(M, :x)` has the same rules for `M` and `x`, but is a builtin. If module or name is not known, both are refused (`getproperty` in its body).
+
+A module does not get anywhere else. As an operand it is only allowed as the module of these two calls. A statement whose value is a constant module (a `GlobalRef` or one of these two calls, as in `Base.Iterators.zip`) is only allowed if all its uses are such operands (`only_accessed`).
+Otherwise the refusal is `:global` at this statement, or `:operand` if inference has put the module into the call.
+
+**Type parameters.** `Expr(:isdefined, Expr(:static_parameter, i))` is allowed for a type parameter `i` that exists, with a result of the type `Bool`, and has no operation. All other forms of `:isdefined` are refused with `:form`. `Expr(:static_parameter, i)` alone also needs an `i` that exists.
 
 ### Functions of the kernel
 
@@ -108,13 +117,15 @@ stage 1 as test data (`stage1_table()`). They are not audited.
 * `listed`: `(method, what)` allows a call in the code of `method` that `closed` cannot follow. `what` is `:invoke`, `:invokelatest`, `:modifyfield!`, `:finalizer`, `:_task`, `:opaque_closure`, `:_apply_iterate`, or `:dynamic` for the call of
   something that is not known.
 
+* `dead`: numbers of calls in the source of `method` itself that are never reached for the types of the row. See "Calls that are never reached".
+
 ### Records
 
 `base/borrowck_audit.jl` only has calls of these three functions, with literals, types and names as arguments. `records.jl` reads them.
 
 ```julia
 audit(; id::Int, stage::Int, mod::Symbol, name::Symbol, file::String, line::Int, types::Type, lowering::Symbol, modes::Tuple, ret, premises=(),
-      claim::String, visible::String, after_throw::String, unsafe=(), promises=(), needs=(), foreign=(), listed=(), inv=(), fp::UInt64, below=(), env=(),
+      claim::String, visible::String, after_throw::String, unsafe=(), promises=(), needs=(), foreign=(), listed=(), dead=(), inv=(), fp::UInt64, below=(), env=(),
       tests::Symbol, by::String, second::String)
 maker(; id, stage, mod, name, file, line, types, makes::Symbol, invariant::String, fp, by, second)
 needs(; mod, name, file, line, types, text::String)
@@ -123,6 +134,52 @@ needs(; mod, name, file, line, types, text::String)
 `lowering` is `:call`, `:read`, `:release` or `:move`. `premises` are pairs like `(:any_bits, 1)`. `needs`, `foreign` and `listed` have a reason for each entry: `"key" => "reason"`. `below` and `env` are pairs of a string and a fingerprint.
 The method is one of the function that `types` calls, in this `file`, with `types <: m.sig` and the fingerprint `fp`. If that is not exactly one, the record makes no row. `row_table(records, world, why)` returns the table, and never throws because of a
 record. Ids are unique over rows and makers.
+
+### Calls that are never reached
+
+`closed` and rule A4 go through the code that inference leaves. Nothing is evaluated, so a branch on `isprimitivetype(T)` stays there with both sides, although only one of them can happen for the types of the row. For
+`reinterpret(::Type{UInt}, ::Int)` the other side is `_reinterpret`, which reaches more than 400 methods and a generated function. Then no record is possible. A record can say that such a call is never reached:
+
+```julia
+      dead = (
+          "17: _reinterpret(Out, x)" => ("why, by the first reader", "why, by the second reader"),),
+```
+
+The line is the number of the statement in the lowered code (as `Base.uncompressed_ir(method)` prints it) and its text as in `unsafe`. Both walks then do not enter this statement. **This is a claim like the others**: only the two readers know that it is right, and if it is wrong,
+nobody has looked at the code behind it. What makes sure that it is used for nothing else:
+
+| the entry does not count | because |
+|:--|:--|
+| for other types | `types` has to be the type of exactly one call: a concrete type or `Type{T}` for each argument, no variable, union, `Vararg` or abstract type (`is_exact_call`). Otherwise there is no row, and `RowTable` throws. Both walks also compare the instance |
+| for other code | the number and the text have to fit the method with the fingerprint `fp` |
+| for another method | a walk only uses it in the method object of the row, not in methods below it, even if they have the same call at the same place |
+| in another row | each walk goes on with the row of a method, if it has one, and only that row's entries count there. The method of a row that calls itself with other types is another instance |
+| for something that is not a call, or that was changed by inference | the statement is found by the number that inference keeps for it, and has to be a call with as many operands as in the source |
+| without the second reader | there are two reasons, both filled in, and not the same |
+| if every run gets to the call | rule A4: there has to be a way through the code on which the call does not happen |
+
+So it belongs into **a small row of its own for the method that has the branch**, and not into the rows that reach it. This is why a row for `getindex(::Matrix{T}, ::Int, ::Int) where T` cannot have such an entry: `reinterpret` could be
+reached there with other types.
+
+`contrib/borrowck/audit.jl` helps:
+
+* `new audit ID TYPES` fails if something below has no text, and prints the way that leads there. Look for the call on this way that is never reached, and make a record for exactly the types with which its method is called.
+* If TYPES is the type of one call, `new audit ID TYPES` first prints the candidates: each call in the method itself that can be avoided, and without which less is below: `# if this is never reached, ... 17: _reinterpret(Out, x)`.
+  This is a hint where to look, and does not say that the call is dead.
+* `--dead=N` (more than once) with `new audit` makes the record with this line, both reasons as `TODO`, and `below`, `listed` and so on without what is behind the call.
+* `code ID` shows the line to the second reader without the reasons.
+* `renew ID` keeps the reasons if the method did not change. Otherwise it marks them, or reports the line as gone if there is another call at this place.
+
+The three rows of stage 1 that need this are made in this order (`test/borrowck/core/dead.jl` does it with reasons that are not real):
+
+```
+julia contrib/borrowck/audit.jl --dead=17 new audit 22 'Tuple{typeof(reinterpret), Type{UInt}, Int}'
+julia contrib/borrowck/audit.jl new audit 4 'Tuple{typeof(getindex), Array{T,2}, Int, Int} where T'
+julia contrib/borrowck/audit.jl new audit 6 'Tuple{typeof(Base._setindex!), Array{T,2}, T, Int, Int} where T'
+julia contrib/borrowck/audit.jl new audit 13 'Tuple{Type{StepRange{Int,Int}}, Int, Int, Int}'
+```
+
+The first one has to be complete, with both readers, in the file of records before the others are made. They have `reinterpret` in `below` and in `needs` (the record is not for all types of the method, so this needs a reason), and its `bitcast` in `unsafe`.
 
 ## Functions and operations
 
@@ -239,8 +296,7 @@ function: `refusal(op.idx, :solution, "R3 main#1: ...")`. `verify_rules(L)` test
 
 `C0` is an exception inside of `verify`. It is a refusal like the others.
 
-What `verify` cannot see: whether an operation is missing or belongs to another statement (this is A9 of `account`), whether the blocks are those of the code (A10), and whether a trusted function or a row does what it says.
-Nobody checks that a variable in an operation is that of the right operand; C6 only sees one that is missing.
+What `verify` cannot see: whether an operation is missing or belongs to another statement (this is A9 of `account`), whether a variable is that of the right operand (A11; C6 only sees one that is missing), whether the blocks are those of the code (A10), and whether a trusted function or a row does what it says.
 
 ### What `account` tests
 
@@ -248,9 +304,17 @@ Section 9 of the plan has the rules A1 to A9. It is only asked if there are no r
 
 * A5: no constant of the kind `K_TRACKED` occurs, since that is a violation, which would have ended the check before.
 * A8: also a trusted method has no promise about effects itself. A3: it does not belong to Julia.
+* A2: `:isdefined` is only right for a type parameter that exists, with a result of the type `Bool`.
+* A1, A5: `M.x` has the ticket `T_FORM`, and `getproperty(::Module, ::Symbol)` has to be the method of Base, from a list of its own. The global then has to be allowed as an operand. A constant module as any other operand is an error of A5.
+* A4: goes on with the row of a method below, if it has one for these types, as `closed` does.
 * A9: the operations with the `idx` of a statement are at least those in the table above. The operations of all blocks together count. A value that may be represented by parts is not looked at.
 * A10, which the plan does not have: the control flow. An event is a statement with operations, a `return`, or the phi nodes of a block for one way to it. For each place where an event stands in the blocks, each event that can
   come next in the code can come next there, a statement in a `try` can go to its handler, and the block of an event has a handler if and only if the statement has one.
+
+* A11, which the plan does not have either: the operands. Each variable in an operation stands for the value of a statement or for an argument: that of the statement (or the parameter) that defines it, and if this is only a step of the same statement, that of which it was made.
+  These have to be operands of the statement of the operation, at the right place: for `setfield!` the object and the new value, for `Core.ifelse` the last two operands, for a call the operand of this parameter in this case, for a phi node
+  the value for this edge, for a `return` the value. Each tracked operand has to be there, and the result of a statement with a call has to come from this call. A variable with an unknown origin is an error. Limits: variables that are parts of one value, or elements of one splatted tuple, are not told apart, as they have the same
+  origin.
 
 `account_freeze!()` has to be called once, at the end of the build of Base. Without this, each row fails with A3.
 
@@ -262,13 +326,12 @@ It can only push to `violations` and `lints`. `no_signature` is for a body of th
 
 Programs that the plan expects in stage 1, and that are refused because a rule of the plan does not suffice. No special case was made for them.
 
-* A module is only allowed as an operand of `getglobal`, and `FnKey` has only constants of the type `Symbol`. But `Base.x` in the code of a method is a call of `getproperty(::Module, ::Symbol)`, with the module in a
-  statement of its own. So `div` with a rounding mode, `rem`, `mod` (`s_intdiv`) and `zip` (`s_zip`) are refused, and also `Core.Intrinsics.f(x)` and `getglobal(M, :x)` in programs.
-* `Expr(:isdefined, Expr(:static_parameter, 1))` in `eltype` (`s_some`: `pairs` of a vector).
+* `s_zip`: `zip(v, w)` returns one object that refers to both arrays, and a call returns at most one region. So `v` and `w` get into one region, which is the violation `signature` for `@borrowck f(v, w)`. With `w=into(v)` in the signature the program is
+  accepted.
 
 ## Tests
 
-Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `mutants.jl` (slow), `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl`, `records.jl`, `evidence.jl`, and
+Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `mutants.jl` (slow), `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl`, `records.jl`, `dead.jl` (records with `dead`, and the three rows that need it), `evidence.jl`, and
 
 `julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
 

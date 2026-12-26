@@ -150,6 +150,7 @@ end
 
 A body with these statements and inferred types (`Any` or `Const` and so on), followed by `return nothing`. Refer to values with `SSAValue(i)`,
 and to arguments with `Argument(i)`, where `argtypes[1]` is the called object. Jump targets are numbers of blocks.
+The method has one type parameter.
 For `authorize!(Kernel(world, table), fn, idx)`.
 """
 function small_fn(stmts::Vector{Any}, types::Vector{Any}; argtypes::Vector{Any}=Any[], flags::Union{Nothing,Vector{UInt32}}=nothing)
@@ -163,7 +164,7 @@ function small_fn(stmts::Vector{Any}, types::Vector{Any}; argtypes::Vector{Any}=
         s.flag[i] = i < n && flags !== nothing ? flags[i] : UInt32(0)
     end
     cfg = C.CFG(C.BasicBlock[C.BasicBlock(C.StmtRange(1, n))], Int[])
-    ir = C.IRCode(s, cfg, C.DebugInfoStream(s.line), argtypes, Expr[], C.VarState[])
+    ir = C.IRCode(s, cfg, C.DebugInfoStream(s.line), argtypes, Expr[], C.VarState[C.VarState(DataType, 0, false)])
     mi = C.specialize_method(C._findsup(Tuple{typeof(_dummy)}, nothing, Base.get_world_counter())[1])
     return invokelatest(BC.KFn, invokelatest(BC.FnKey, mi), 1, ir)
 end

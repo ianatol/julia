@@ -309,8 +309,6 @@ const PROGS = Case[
         """),
 ]
 
-# Not accepted, although the plan counts them for stage 1. See interface.md, "Known refusals"
+# Not accepted, although the plan counts them for stage 1: the phrase of the refusal, and the cause. See interface.md, "Known refusals"
 const KNOWN_REFUSALS = Dict(
-    "s_intdiv" => (:global, "`Base.x` in a method of Base: a module as a value"),
-    "s_zip" => (:global, "`Base.x` in a method of Base: a module as a value"),
-    "s_some" => (:form, "`@isdefined(T)` for a type parameter, in `eltype`"))
+    "s_zip" => (:signature, "`zip(v, w)` puts both arrays into one object that is the result of a call, so `v` and `w` are linked"))

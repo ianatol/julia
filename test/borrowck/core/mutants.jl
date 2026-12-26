@@ -1,10 +1,10 @@
 # T2, second half: takes one condition of the kernel away and looks if a test of kernel.jl fails.
 #
-#     julia test/borrowck/core/mutants.jl [--list] [--files=tables,kinds,gate] [--only=gate.jl:81,kinds.jl:13] [--from=N]
+#     julia test/borrowck/core/mutants.jl [--list] [--files=tables,kinds,gate] [--only=gate.jl:81,kinds.jl:13] [--from=N] [--tests=dead.jl]
 #
 # In `a && b` and `a || b` each side that is not a `return` is replaced by the value that makes it vanish. In tables.jl the conditions of the
 # entries are made weaker, and each function that has to be refused is removed.
-# A change that no test notices is printed as "survives". Without a limit some changes never end: stop the program then, and go on with the next number.
+# A change that no test notices is printed as "survives". The conditions about `dead` (`is_dead`, `source_call`) are only tested by dead.jl. Without a limit some changes never end: stop the program then, and go on with the next number.
 #
 
 using Test
@@ -88,6 +88,8 @@ function define(m::Mutant, changed::Bool)
     return nothing
 end
 
+const TESTS = (i = findfirst(startswith("--tests="), ARGS); i === nothing ? "kernel.jl" : ARGS[i][9:end])
+
 # `nothing` if all tests pass, or what failed first
 function run_tests()
     ENV["JULIA_TEST_FAILFAST"] = "1"
@@ -97,7 +99,7 @@ function run_tests()
         redirect_stdio(stdout=io, stderr=io) do
             try
                 @testset failfast=true "mutant" begin
-                    include(joinpath(@__DIR__, "kernel.jl"))
+                    include(joinpath(@__DIR__, TESTS))
                 end
                 true
             catch e

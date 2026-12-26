@@ -105,7 +105,7 @@ end
 # A constant that refers to objects that can change is allowed here. `lower!` makes a violation of each use
 constant_ok(@nospecialize(x)) = kind(Core.Typeof(x)) === K_TRACKED || literal_ok(x)
 
-# `nothing`, or why this operand is refused: a phrase. Modules are only allowed as the first argument of `getglobal`
+# `nothing`, or why this operand is refused: a phrase. Modules are only allowed where a global of them is read, see `module_access`
 function operand(K::Kernel, @nospecialize(x), module_ok::Bool=false)
     x isa Union{SSAValue,Argument} && return nothing
     phrase = :operand
@@ -139,6 +139,33 @@ function constant_type(@nospecialize(t))
 end
 
 constant_symbol(@nospecialize(t)) = t isa Const && t.val isa Symbol
+
+# `getproperty(M, :x)`, which is how `M.x` is written in code, or `getglobal(M, :x)`, with a module and a name that are constants: the global
+# `x` of `M`. Otherwise `nothing`
+function module_access(ir::IRCode, @nospecialize(stmt))
+    isexpr(stmt, :call) && length(stmt.args) == 3 || return nothing
+    f = singleton_type(argextype(stmt.args[1], ir))
+    f === Base.getproperty || f === getglobal || return nothing
+    m, x = argextype(stmt.args[2], ir), argextype(stmt.args[3], ir)
+    return m isa Const && m.val isa Module && constant_symbol(x) ? GlobalRef(m.val, x.val) : nothing
+end
+
+# Is the value of this statement only used as the module of `module_access`?
+function only_accessed(ir::IRCode, idx::Int)
+    value = SSAValue(idx)
+    for i = 1:length(ir.stmts)
+        stmt = ir.stmts[i][:stmt]
+        n = 0
+        for use in Compiler.userefs(stmt)
+            n += use[] === value
+        end
+        n == 0 || n == 1 && module_access(ir, stmt) !== nothing && stmt.args[2] === value || return false
+    end
+    return true
+end
+
+# A global as the value of the statement `idx`. This is the same for a `GlobalRef` and the two calls. `nothing` or a phrase
+global_value(K::Kernel, ir::IRCode, idx::Int, ref::GlobalRef) = operand(K, ref, only_accessed(ir, idx))
 
 ##############
 # Statements #
@@ -178,10 +205,12 @@ function form(K::Kernel, ir::IRCode, idx::Int, @nospecialize(stmt))
     stmt isa PiNode && return operand(K, stmt.val)
     stmt isa UpsilonNode && return Core.isdefined(stmt, :val) ? operand(K, stmt.val) : nothing
     stmt isa EnterNode && return Core.isdefined(stmt, :scope) ? :form : nothing
-    stmt isa GlobalRef && return operand(K, stmt)
+    stmt isa GlobalRef && return global_value(K, ir, idx, stmt)
     stmt isa Expr || return :form
     head, args = stmt.head, stmt.args
-    head === :static_parameter && return nothing
+    head === :static_parameter && return is_static_parameter(ir, stmt) ? nothing : :form
+    # `@isdefined(T)` for a type parameter
+    head === :isdefined && return length(args) == 1 && is_static_parameter(ir, args[1]) && is_bool(SSAValue(idx), ir) ? nothing : :form
     (head === :leave || head === :pop_exception) && return only_tokens(ir, args) ? nothing : :form
     head === :throw_undef_if_not && return length(args) == 2 && operand(K, args[2]) === nothing && is_bool(args[2], ir) ? nothing : :form
     head === :the_exception && return only_inspected(ir, idx) ? nothing : :form
@@ -193,6 +222,9 @@ function form(K::Kernel, ir::IRCode, idx::Int, @nospecialize(stmt))
         (length(args) == 1 || length(args) == 2 && args[2] === nothing) ? nothing : :form
     return :form
 end
+
+is_static_parameter(ir::IRCode, @nospecialize(x)) =
+    isexpr(x, :static_parameter) && length(x.args) == 1 && x.args[1] isa Int && 1 <= x.args[1] <= length(ir.sptypes)
 
 # `:leave` and `:pop_exception` refer to the start of a handler
 function only_tokens(ir::IRCode, args::Vector{Any})
@@ -311,9 +343,10 @@ end
 function authorize_call!(K::Kernel, fn::KFn, idx::Int, stmt::Expr)
     ir = fn.ir::IRCode
     isempty(stmt.args) && return refusal(idx, :form)
-    is_getglobal = singleton_type(argextype(stmt.args[1], ir)) === getglobal
+    ref = module_access(ir, stmt)
+    takes_module = ref !== nothing || singleton_type(argextype(stmt.args[1], ir)) === getglobal
     for i = 1:length(stmt.args)
-        phrase = operand(K, stmt.args[i], i == 2 && is_getglobal)
+        phrase = operand(K, stmt.args[i], i == 2 && takes_module)
         phrase === nothing || return refusal(idx, phrase, str("operand ", i))
     end
     ops = call_operands(ir, stmt)
@@ -328,6 +361,13 @@ function authorize_call!(K::Kernel, fn::KFn, idx::Int, stmt::Expr)
         return Ticket[Ticket(idx, T_BUILTIN)]
     end
     types = Any[dispatch_type(o.type) for o in ops]
+    if ref !== nothing
+        match = only_match(K, types)
+        match !== nothing && match.method === MODULE_GETPROPERTY || return refusal(idx, :no_method, "`M.x` for a module `M` calls another method")
+        phrase = global_value(K, ir, idx, ref)
+        phrase === nothing || return refusal(idx, phrase, str("`", ref.name, "` of a module"))
+        return Ticket[Ticket(idx, T_FORM)]
+    end
     for (g, m) in EXACT_FORMS
         f === g || continue
         match = length(ops) == 3 ? only_match(K, types) : nothing
@@ -369,7 +409,7 @@ function builtin(K::Kernel, ir::IRCode, idx::Int, @nospecialize(f), ops::Vector{
         c === B_SIZEOF && return constant_type(t) !== nothing || kind(t) === K_PLAIN ? nothing : :builtin
         if c === B_GLOBAL
             t isa Const && t.val isa Module && constant_symbol(ops[3].type) || return :global
-            return operand(K, GlobalRef(t.val, ops[3].type.val))
+            return global_value(K, ir, idx, GlobalRef(t.val, ops[3].type.val))
         end
         c === B_BARRIER && return constant_symbol(t) ? nothing : :builtin
         return :builtin
@@ -516,11 +556,35 @@ function walk_closed(K::Kernel, row::Row, mi::MethodInstance)
         ir = infer_ir(K.interp, FnKey(mi))
         ir === nothing && return str("no code for ", name_of(mi.def))
         for idx = 1:length(ir.stmts)
+            is_dead(row, mi, ir, idx) && continue
             why = follow!(K, todo, row, mi, ir, ir.stmts[idx][:stmt])
             why === nothing || return str(why, ", in ", name_of(mi.def))
         end
     end
     return nothing
+end
+
+# Does the record say that this statement is never reached? It speaks only for calls in the method of the row itself, and only for the types of the
+# row, of which there is one instance. What stands below the row is always followed.
+function is_dead(row::Row, mi::MethodInstance, ir::IRCode, idx::Int)
+    isempty(row.dead) && return false
+    mi.def === row.method && mi.specTypes <: row.types || return false
+    n = source_call(mi.def, ir, idx)
+    for k in row.dead
+        k == n && return true
+    end
+    return false
+end
+
+# The number that the call `idx` has in the source of the method, or 0
+function source_call(m::Method, ir::IRCode, idx::Int)
+    stmt = ir.stmts[idx][:stmt]
+    n, edge, _ = ir.stmts[idx][:line]
+    code = _uncompressed_ir(m).code
+    isexpr(stmt, :call) && edge == 0 && 1 <= n <= length(code) || return 0
+    s = code[n]
+    isexpr(s, :(=)) && (s = s.args[2])
+    return isexpr(s, :call) && length(s.args) == length(stmt.args) ? Int(n) : 0
 end
 
 function follow!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, mi::MethodInstance, ir::IRCode, @nospecialize(stmt))

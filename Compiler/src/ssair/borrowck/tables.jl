@@ -137,6 +137,8 @@ const CONVERSIONS = ConversionRule[
 const EXACT_FORMS = Any[
     (Core.:(!==), Compiler._findsup(Tuple{typeof(Core.:(!==)),Any,Any}, nothing, Base.get_world_counter())[1].method),
     (Core.:(>:), Compiler._findsup(Tuple{typeof(Core.:(>:)),Any,Any}, nothing, Base.get_world_counter())[1].method)]
+# `M.x` calls this method, if `M` is a module. It does what a `GlobalRef` does, so with a constant module and name the call is the same as one
+const MODULE_GETPROPERTY = Compiler._findsup(Tuple{typeof(Base.getproperty),Module,Symbol}, nothing, Base.get_world_counter())[1].method
 const COMPILER_KNOWS = Any[UnionAll, TypeVar, Tuple, Core.typename, Core._hasmethod, Core.OptimizedGenerics.KeyValue.get,
     Core.OptimizedGenerics.KeyValue.set]        # and `return_type`, see `Compiler.is_return_type`
 
