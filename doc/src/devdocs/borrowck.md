@@ -223,6 +223,27 @@ Trusted functions without a model, and broadcasting, take no internal functions.
 (`sdiv_int`, ...) count as such a promise in Base, as only the public functions that use them do the check. A few functions that work on the
 names of keywords, and `supertype`, have the promise and are fine for all arguments (`BCK_HARMLESS`).
 
+A method that is trusted because Base marks it with `@own trusted=:reason`, such as those of `Owned`, must not call a method of others, like an entry of the
+table: a `sizeof` for the type of the element could be wrong.
+
+A program can also bind a name of Base again: `@eval Core const typemax_Int = -1` turns off a check in `Matrix{T}(undef, m, n)`. What is known about a method
+of Base holds for the names that it had when Julia was built. So a method of Base is `unsupported` if a name in its code has another binding
+since then (`bck_is_rebound`): `a name of Base that was bound again`. This is asked for the methods whose code is checked, and for those that a trusted function
+or a pure call can reach.
+
+### [Values that are types](@id borrowck-types)
+
+At run time, a method is found by the type of each argument, and that of the type `Int` is `DataType`, unless a signature asks for `Int` itself. For a constant,
+inference does the same (its type there is `Core.TypeEgal{Int}`). For a value of which only the type `Type{X}` is known, such as `h.t` with a field `t::Type{Vector{Int}}`,
+it does not: in `f(x::T) where T` it takes `T` for `Type{X}`, but the code that runs has `DataType` there, or `UnionAll` for some types
+that are equal to `X`. Then the types of the result and of everything that depends on it are wrong, and an integer can be used as an object without any unsafe
+function in the program. (This is a bug of inference. The checker cannot correct it, as it uses the same types.)
+
+So a type is only accepted as an operand of a call if it is constant, or if its type is `DataType`, `Any` or another type of which `Type{X}` is no part. The same holds for the arguments of the
+entry point; `check_program(f, (Core.Typeof(Int),))` is for a call `f(Int)`. If nobody looks at the code of the function (trusted, pure, or replaced by a
+model), then no argument and no result may hold such a value either, in a field or as an element. If a trusted function of the program calls a method for which `T` is
+such a type, it is refused as well. All of this is `unsupported`: `a type that is not constant`. Builtin functions, such as `===`, `isa`, `getfield` and `tuple`, take any type.
+
 ### Promises of others
 
 Nothing shows that an `@assume_effects` outside of Base is true, and with a false one inference may evaluate a call while it compiles, or remove
@@ -660,6 +681,10 @@ loads are ordered by the call itself: it is an opaque foreign call, elements are
 are read, and neither the data, `m.ptr` nor `m.length` are marked `invariant.load`. No LLVM intrinsic is needed. Data
 read with `const_memoryrefget` is the exception, and gets no hint.
 
+Nothing that the compiler inserts may be a call of a generic function, nor may it call one: a program can define a method for its own type of element, for example of `elsize`, and
+the hint would run it. So `_release_hint`, `_release_large_hint`, `_growth_hint` and `_finalize_hint` only call builtin and C functions. What they need to know about a type, the
+size of an element, is a constant that the compiler gives to them. (A finalizer that a hint starts is code of the program, and was checked.)
+
 The inserted Julia code compares the size with 2000, and calls `jl_gc_release_memory` for more, so that it folds away
 for small constant sizes, and does not keep LLVM from removing the allocation.
 
@@ -860,7 +885,8 @@ The intended guarantee assumes that
 * the rules are right, and the checker applies them as they are described here;
 * the operations describe the Julia code faithfully, including the kinds of types;
 * inference with its effects, the optimizer, codegen, LLVM, the collector and the C runtime are correct;
-* trusted functions keep their signatures, and do the same as their models;
+* trusted functions keep their signatures, and do the same as their models. That their code gives no type that is not constant to a method that depends on it (see
+  [Values that are types](@ref borrowck-types)) is looked at for those of the program, but not for those of Base;
 * hints for buffers that are not in the abstract program are right, by the arguments above;
 * the caller of the entry point keeps its signature;
 * `stdout` and `stderr` are streams of Julia itself that have a lock;

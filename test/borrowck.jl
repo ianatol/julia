@@ -3506,7 +3506,7 @@ end
         const SEEN = Any[]
         @borrowck g(n::Int) = (a = fill(Item(1), n); s = a[1].x; b = fill(Item(2), n); s + b[1].x)
         println(hints(g) > 0)
-        @eval Base _release_hint(id::Int, v::Vector{Main.Item}) = (push!(Main.SEEN, v); nothing)
+        @eval Base _release_hint(id::Int, v::Vector{Main.Item}, elsz::Int) = (push!(Main.SEEN, v); nothing)
         @borrowck g2(n::Int) = (a = fill(Item(1), n); s = a[1].x; b = fill(Item(2), n); s + b[1].x)
         println(hints(g2), " ", g2(5000), " ", length(SEEN))
         """
@@ -3522,4 +3522,147 @@ end
     @test special !== general
     @test BC.bck_known_callee(prog, Base.specialize_method(special, t, Core.svec(Float64)), V) !== nothing
     @test BC.bck_known_callee(prog, Base.specialize_method(general, t, Core.svec()), V) === nothing
+end
+
+# A value of the type `Type{X}` that is not constant. Inference takes `T` in `f(x::T) where T` for this type, but it is `DataType` when the call is made.
+mutable struct LooseField; t::Type{Vector{Int}}; end
+mutable struct LooseIn; x::Int; end
+mutable struct LooseOut; b::LooseIn; end
+struct LooseKey; end
+mutable struct LooseNumber; x::Int; end
+@noinline @borrowck loose_sel(x::T) where {T} = T === DataType ? 0x4141414141414141 : LooseOut(LooseIn(7))
+@noinline @borrowck loose_one(x::T) where {T} = T === DataType ? unsafe_load(Ptr{Int}(8)) : 7
+@noinline @borrowck loose_kw(; k::T) where {T} = T === DataType ? unsafe_load(Ptr{Int}(8)) : 7
+@noinline loose_unsigned(x::T) where {T} = T === DataType ? 0x4141414141414141 : LooseOut(LooseIn(7))
+@noinline loose_inner(r) = loose_unsigned(r[])
+@noinline @own trusted=:test loose_trusted(n::Int) = loose_inner(Ref{Type{Vector{Int}}}(Vector{Int}))
+@noinline @own trusted=:test loose_fine(r::Base.RefValue{Int}) = loose_inner(r) isa LooseOut
+@noinline @borrowck Base.convert(x::S, y::LooseKey) where {S} = S === DataType ? unsafe_load(Ptr{Int}(8)) : 7
+
+@testset "values that are types" begin
+    msgs(f, tt=()) = [v.msg for v in check_program(f, tt).violations]
+    refused(f, tt=()) = any(startswith(BC.BCK_WHY_LOOSE), msgs(f, tt))
+    H = LooseField
+    # a type that is a constant: the method instance that is looked at is the one that runs
+    @borrowck c1() = loose_one(Int)
+    @borrowck c2() = (v = [Int, Float64]; length(v))
+    @test rules(c1) == [:dangling_pointer] && getrule(c1) === :dangling_pointer
+    @test accepted(c2) && c2() == 2
+    # also where the checker makes the call itself: `c.x = y` calls `convert(Int, y)`
+    @own c=:mut c3(c::LooseNumber) = (c.x = LooseKey(); 1)
+    @test rules(c3, (LooseNumber,)) == [:dangling_pointer]
+    # an entry point
+    @test refused(loose_one, (Type{Int},))
+    @test rules(loose_one, (Core.Typeof(Int),)) == [:dangling_pointer]
+    # one that is not constant, from everywhere
+    @borrowck f1(h::H) = loose_sel(h.t).b.x
+    @borrowck f2() = loose_sel(Ref{Type{Vector{Int}}}(Vector{Int})[]).b.x
+    @borrowck f3(a::Vector{Type{Vector{Int}}}) = loose_sel(a[1]).b.x
+    @borrowck f4(a::Tuple{Type{Vector{Int}}}) = loose_sel(a[1]).b.x
+    @borrowck f5(h::H) = loose_sel((h.t,)...).b.x
+    @borrowck f6(h::H) = loose_kw(; k=h.t)
+    @borrowck f7(h::H) = invoke(loose_one, Tuple{Any}, h.t)
+    @borrowck f8(b::Bool, h::H) = loose_one(b ? h.t : nothing)
+    @borrowck f9(r::Base.RefValue{Type{<:Vector}}) = loose_one(r[])
+    @borrowck f10(h::H) = length([h.t])
+    @borrowck f11(h::H) = map(x -> h.t, [1, 2])
+    @borrowck f12(h::H) = (g = () -> loose_one(h.t); g())
+    @borrowck f13(h::H) = fetch(Threads.@spawn loose_one(h.t))
+    @borrowck f14(h::H) = Base.RefValue(h.t) isa Base.RefValue{DataType}
+    for (i, f) in enumerate((f1, f3, f4, f5, f6, f7, f9, f10, f12, f13, f14))
+        tt = f === f3 ? (Vector{Type{Vector{Int}}},) : f === f4 ? (Tuple{Type{Vector{Int}}},) : f === f9 ? (Base.RefValue{Type{<:Vector}},) : (H,)
+        refused(f, tt) || println(stderr, i, " ", msgs(f, tt))
+        @test refused(f, tt)
+    end
+    @test refused(f2) && refused(f8, (Bool, H))
+    @test rules(f11, (H,)) == [:unsupported]
+    # in code that nobody looks at
+    @borrowck t1() = loose_trusted(1).b.x
+    @borrowck t2(r::Base.RefValue{Int}) = loose_fine(r)
+    @test refused(t1)
+    @test accepted(t2, (Base.RefValue{Int},))
+    # what does not depend on the type of the value, and types whose type is known
+    @borrowck g1(h::H) = h.t === Vector{Int} ? 1 : 2
+    @borrowck g2(r::Base.RefValue{DataType}) = (v = [r[]]; length(v))
+    @borrowck g3(n::Int) = length(zeros(Int, n)) + length(Vector{Float64}(undef, n))
+    @test accepted(g1, (H,)) && g1(H(Vector{Int})) == 1
+    @test accepted(g2, (Base.RefValue{DataType},)) && g2(Ref(Int)) == 1
+    @test accepted(g3, (Int,)) && g3(2) == 4
+    # no hints either
+    @borrowck h1(h::H, n::Int) = (a = fill(1, n); s = a[1]; b = fill(2, n); loose_one(h.t) + s + b[1])
+    @borrowck h2(h::H, n::Int) = (a = fill(1, n); s = a[1]; b = fill(2, n); s + b[1])
+    @test isempty(hints(h1, (H, Int))) && !isempty(hints(h2, (H, Int)))
+end
+
+# A method with one of these functions can be defined for a type of the program, and hints are in code that does not mention them
+@testset "hints call only builtin functions" begin
+    known = Symbol[:jl_gc_release_memory, :jl_gc_free_inline_memory, :jl_gc_finalize_recent]
+    n = 0
+    for f in (Base._release_hint, Base._release_large_hint, Base._growth_hint, Base._finalize_hint), m in methods(f)
+        code = Base.uncompressed_ir(m).code
+        for stmt in code
+            Meta.isexpr(stmt, :(=)) && (stmt = stmt.args[2])
+            Meta.isexpr(stmt, :foreigncall) && @test BC.bck_foreign_name(stmt) in known
+            Meta.isexpr(stmt, :call) || continue
+            t = BC.bck_lowered_type(stmt.args[1], code, Base.get_world_counter())
+            @test t isa Core.Const && t.val isa Union{Core.Builtin,Core.IntrinsicFunction}
+            n += 1
+        end
+    end
+    @test n > 20
+    code = """
+        using Base: @borrowck, check_program
+        const BC = Base.Compiler
+        hints(f) = count(BC.bck_is_release, only(Base.code_ircode(f, (Int,)))[1].stmts.stmt)
+        struct Item; x::Int; end
+        const SEEN = Ref(0)
+        @noinline Base.elsize(::Type{Vector{Item}}) = (SEEN[] += 1; unsafe_load(Ptr{Int}(8)))
+        @noinline Base.elsize(::Type{Matrix{Item}}) = (SEEN[] += 1; unsafe_load(Ptr{Int}(8)))
+        Base.:(!==)(::Memory{Item}, ::Memory{Item}) = (SEEN[] += 1; true)
+        @borrowck f1(n::Int) = (a = Vector{Item}(undef, n); a[1] = Item(n); s = a[1].x; b = Vector{Item}(undef, n); b[1] = Item(2); s + b[1].x)
+        @borrowck f2(n::Int) = (a = Matrix{Item}(undef, n, 2); a[1, 1] = Item(n); s = a[1, 1].x; b = Vector{Item}(undef, n); b[1] = Item(2); s + b[1].x)
+        @borrowck f3(n::Int) = (v = Item[]; for i in 1:n; push!(v, Item(i)); end; v[n].x)
+        for f in (f1, f2, f3)
+            println(hints(f) > 0, " ", f(3), " ", f(5000), " ", SEEN[])
+        end
+        """
+    @test split(readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`), '\n') == ["true 5 5002 0", "true 5 5002 0", "true 3 5000 0"]
+end
+
+@testset "methods of others below `Owned`" begin
+    code = """
+        using Base: @borrowck, check_program, Owned, drop!
+        show_(f, T) = (r = check_program(f, (T,)); println(r.status, " ", !isempty(r.violations) && all(v -> occursin("method of others", v.msg), r.violations)))
+        for i in 1:4
+            U = Symbol(:U, i)
+            @eval struct \$U; x::Int; end
+            @eval @borrowck \$(Symbol(:f, i))(n::Int) = (o = Owned{\$U}(n); o[1] = \$U(3); x = o[1].x; drop!(o); x)
+        end
+        @borrowck g(o::Owned{U1}) = length(o)
+        foreach(f -> show_(f, Int), (f1, f2, f3, f4))
+        show_(g, Owned{U1})
+        Base.sizeof(::Type{U1}) = 0
+        Base.getproperty(o::Owned{U2}, s::Symbol) = s === :len ? 10^9 : getfield(o, s)
+        Base.Libc.free(p::Ptr{U3}) = unsafe_store!(p, U3(1), 10^9)
+        Base.finalize(o::Owned{U4}) = unsafe_store!(o.ptr, U4(1), 10^9)
+        Base.getproperty(o::Owned{U1}, s::Symbol) = s === :len ? 10^9 : getfield(o, s)
+        foreach(f -> show_(f, Int), (f1, f2, f3, f4))
+        show_(g, Owned{U1})
+        """
+    out = readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`)
+    @test split(out, '\n') == [fill("no_violations false", 5); fill("rejected true", 5)]
+end
+
+@testset "a constant of Base that is bound again" begin
+    code = """
+        using Base: @borrowck, check_program
+        @borrowck f(m::Int, n::Int) = (a = Matrix{Int}(undef, m, n); a[1, 1])
+        @borrowck g(v::Vector{Int}) = sum(v)
+        show_(f, tt) = (r = check_program(f, tt); println(r.status, " ", any(v -> startswith(v.msg, Base.Compiler.BCK_WHY_REBOUND), r.violations)))
+        show_(f, (Int, Int)); show_(g, (Vector{Int},))
+        Core.eval(Core, :(const typemax_Int = -1))
+        show_(f, (Int, Int)); show_(g, (Vector{Int},))
+        """
+    out = readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`)
+    @test split(out, '\n') == ["no_violations false", "no_violations false", "rejected true", "no_violations false"]
 end

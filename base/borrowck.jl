@@ -258,7 +258,8 @@ mutable struct Owned{T}
     ptr::Ptr{T}
     len::Int
     global function _new_owned(::Type{T}, n::Int) where {T}
-        isbitstype(T) || throw(ArgumentError("Owned{$T}: the element type has to be plain data"))
+        # (Without the name of the type, as methods of others could be called to print it.)
+        isbitstype(T) || throw(ArgumentError("Owned: the element type has to be plain data"))
         n >= 0 || throw(ArgumentError("Owned: the length has to be >= 0"))
         nb = Core.checked_dims(max(sizeof(T), 1), n)
         p = Libc.malloc(max(nb, 1) % UInt)
@@ -381,50 +382,58 @@ end
 # method. The extra operand of the foreign call is a root of a constant, which has no effect; it keeps the number.
 # `_release_hint` is for arrays that were allocated by the method or a callee, and `_release_large_hint` for those in fields.
 # Memory of at most 2000 bytes is in one cell of a pool with its header. That is freed for more than 500 bytes, below which it does not pay off.
-for f in (:_release_hint, :_release_large_hint)
-    release(size) = quote
-        if slt_int(2000, $size)
-            $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id))
-        elseif $(f === :_release_hint) && slt_int(500, $size)
-            $(Expr(:foreigncall, QuoteNode(:jl_gc_free_inline_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id))
-        end
-    end
-    @eval function $f(id::Int, m::Memory)
-        @inline
-        size = Core.sizeof(m)
-        $(release(:size))
-        return nothing
-    end
-    @eval function $f(id::Int, a::Array)
-        @inline
-        m = getfield(getfield(a, :ref), :mem)
-        size = Core.sizeof(m)
-        $(release(:size))
-        return nothing
-    end
-    # Look at the size of the array, and load its buffer only if that is large. Otherwise LLVM keeps the header of a small array that
-    # it could have removed. Only builtin functions can be used here, since no other call is inlined.
-    for (N, len) in ((1, :(getfield(getfield(a, :size), 1))), (2, :(mul_int(getfield(getfield(a, :size), 1), getfield(getfield(a, :size), 2)))))
-        @eval function $f(id::Int, a::Array{T,$N}) where {T}
-            @inline
-            size = mul_int($len, elsize(typeof(a)))
-            if slt_int(500, size)
-                m = getfield(getfield(a, :ref), :mem)
-                $(release(:size))
+# These run in checked code that does not mention them, so nothing in here may be a method that somebody can define, for their own type of element for
+# example. Only builtin functions and runtime functions are called, each named in the module where it is made, as even `Core.sizeof` is a call of `getproperty`.
+let getfield = GlobalRef(Core, :getfield), size_of = GlobalRef(Core, :sizeof), less = GlobalRef(Core.Intrinsics, :slt_int),
+    times = GlobalRef(Core.Intrinsics, :mul_int), egal = GlobalRef(Core, :(===))
+    buffer = :($getfield($getfield(a, :ref), :mem))
+    for f in (:_release_hint, :_release_large_hint)
+        release = quote
+            if $less(2000, size)
+                $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id))
+            elseif $(f === :_release_hint) && $less(500, size)
+                $(Expr(:foreigncall, QuoteNode(:jl_gc_free_inline_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id))
             end
+        end
+        @eval function $f(id::Int, m::Memory)
+            @inline
+            size = $size_of(m)
+            $release
             return nothing
         end
+        @eval function $f(id::Int, a::Array)
+            @inline
+            m = $buffer
+            size = $size_of(m)
+            $release
+            return nothing
+        end
+        # Look at the size of the array, and load its buffer only if that is large. Otherwise LLVM keeps the header of a small array that
+        # it could have removed. `elsz` is the size of an element, which the compiler knows.
+        for (N, len) in ((1, :($getfield($getfield(a, :size), 1))),
+                         (2, :($times($getfield($getfield(a, :size), 1), $getfield($getfield(a, :size), 2)))))
+            @eval function $f(id::Int, a::Array{<:Any,$N}, elsz::Int)
+                @inline
+                size = $times($len, elsz)
+                if $less(500, size)
+                    m = $buffer
+                    $release
+                end
+                return nothing
+            end
+        end
     end
-end
-# After a call that may have given the array `a` another buffer than `m`. That `a` is an operand tells the check of the
-# optimized code which kind of hint this is.
-@eval function _growth_hint(id::Int, m::Memory, a::Array)
-    @inline
-    # In this order LLVM can remove both for the path on which the array did not grow, if that is inlined.
-    if m !== getfield(getfield(a, :ref), :mem) && slt_int(2000, Core.sizeof(m))
-        $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id, :a))
+    # After a call that may have given the array `a` another buffer than `m`. That `a` is an operand tells the check of the
+    # optimized code which kind of hint this is.
+    @eval function _growth_hint(id::Int, m::Memory, a::Array)
+        @inline
+        # In this order LLVM can remove both for the path on which the array did not grow, if that is inlined.
+        if $egal(m, $buffer)
+        elseif $less(2000, $size_of(m))
+            $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id, :a))
+        end
+        return nothing
     end
-    return nothing
 end
 # Unlike `finalize`, this takes constant time. A finalizer that it does not find runs after the object was collected.
 @noinline _finalize_hint(id::Int, @nospecialize(x)) = (ccall(:jl_gc_finalize_recent, Cint, (Any,), x); nothing)
