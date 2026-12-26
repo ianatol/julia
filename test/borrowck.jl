@@ -2522,6 +2522,21 @@ mutable struct Partial; n::Int; v::Vector{Int}; Partial() = new(); end
     end
 end
 
+const IMPROPER_STEP = reinterpret(StepRange{Int,Int}, (1, 2, 100))
+const IMPROPER_SUB = @eval $(Expr(:new, SubString{String}, "abc", 1, 3))
+const PROPER_SUB = SubString("abc", 2, 3)
+@testset "bits as a value in constant globals" begin
+    @borrowck f1() = map(x -> x + 1, IMPROPER_STEP)
+    @borrowck f2() = String(IMPROPER_SUB)
+    @borrowck f3() = codeunit(IMPROPER_SUB, 3)
+    @borrowck f4() = codeunit(getglobal(@__MODULE__, :IMPROPER_SUB), 3)
+    for f in (f1, f2, f3, f4)
+        @test refused("bits as a value", f)
+    end
+    @borrowck g1() = String(PROPER_SUB)
+    @test accepted(g1) && g1() == "bc"
+end
+
 @testset "bits as a value" begin
     @borrowck f1() = length(collect(reinterpret(StepRange{Int,Int}, (1, 2, 4))))
     @borrowck f2() = (w = zeros(Int, 4); fill!(view(w, reinterpret(UnitRange{Int}, (2, typemin(Int)))), 7); 0)
@@ -3291,6 +3306,16 @@ Base.@assume_effects :foldable Base.isless(a::Num, b::Num) = (v = [1]; GC.@prese
 # with a hint, if the call with the promise was not seen
 @borrowck h1(n::Int) = (a = fill(1, n); s = a[1]; evil(1); quiet([1], 1); b = fill(2, n); s + b[1])
 @borrowck h2(n::Int) = (a = fill(1, n); s = a[1]; b = fill(2, n); s + b[1])
+# trusted methods do not vouch for the promises of what they call
+Base.@assume_effects :foldable :nothrow wipe0(v) = (fill!(v, 7.0); nothing)
+@own trusted=:test v=:mut wipe!(v::Vector{Float64}) = wipe0(v)
+@own trusted=:test v=:mut wipe2!(v::Vector{Float64}) = foreach(wipe0, (v,))
+@own trusted=:test wide(x::Int16) = Int(widemul(x, x))
+@own trusted=:test shown(x::Int) = (println(devnull, x); nothing)
+@borrowck f13(n::Int) = (v = zeros(n); wipe!(v); sum(v))
+@borrowck f14(n::Int) = (v = zeros(n); wipe2!(v); sum(v))
+@borrowck f15(x::Int16) = wide(x)
+@borrowck g3(n::Int) = (shown(n); n)
 # what Base evaluates for constants is still understood
 @borrowck kw(v::Vector{Int}; k::Int=1, l::Int=2) = v[1] + k + l
 @borrowck g1(n::Int) = kw([n]; l=3) + Base.Math.div(n, 2) + Int(Base.Checked.checked_add(1, 2))
@@ -3304,6 +3329,8 @@ end
     @test refused(why, P.f3, (Vector{Int}, Int)) && refused(why, P.f7, (Int,)) && refused(why, P.f9, (Int16,))
     @test refused("method of others in Base", P.f10, (Int,)) && refused(why, P.f11, (Int,)) && refused("an internal function of Base", P.f12)
     @test rules(P.h1, (Int,)) == [:unsupported]
+    @test refused(why, P.f13, (Int,)) && refused(why, P.f14, (Int,)) && refused(why, P.f15, (Int16,))
+    @test accepted(P.g3, (Int,))
     @test compiled_hints(P.h1, (Int,)) == (0, 0) && compiled_hints(P.h2, (Int,))[1] == 2
     @test P.h1(5000) == 3 && P.f7(3) in (0, 21)
     @test accepted(P.g1, (Int,)) && accepted(P.g2, (Int,)) && P.g1(4) == 4 + 1 + 3 + 2 + 3 && P.g2(4) == 5
@@ -3327,6 +3354,7 @@ end
         @test unchecked(@eval(@borrowck $(name(2))(a::Int) = $op(a, 0)), (Int,))
         @test unchecked(@eval(@borrowck $(name(3))(a::Int) = $op(a, -1)), (Int,))
         @test accepted(@eval(@borrowck $(name(4))(a::Int) = $op(a, 3)), (Int,))
+        @test unchecked(@eval(@borrowck $(name(5))(a::UInt8) = $op(a, 0xff)), (UInt8,)) # -1 for the signed ones
     end
     @borrowck f1(v::Vector{Int}, a::Int, b::Int) = (q = Core.Intrinsics.sdiv_int(a, b); b == 0 && return -1; v[q])
     @test unchecked(f1, (Vector{Int}, Int, Int))
@@ -3359,6 +3387,14 @@ mutable struct AtomicName; @atomic s::String; @atomic n::Int; end
         return k
     end
     @test refused(why, f2, (Int,))
+    # Without an order, it is `:unordered`
+    @borrowck f3(a::AtomicName) = length(a.s)
+    @borrowck f4(a::AtomicName) = length(getfield(a, :s))
+    @test refused(why, f3, (AtomicName,)) && refused(why, f4, (AtomicName,))
+    @borrowck g1(a::AtomicName) = length(@atomic a.s) + length(@atomic :acquire a.s)
+    @borrowck g2(a::AtomicName) = a.n
+    @test accepted(g1, (AtomicName,)) && g1(AtomicName("abc", 0)) == 6
+    @test accepted(g2, (AtomicName,)) && g2(AtomicName("abc", 4)) == 4
 end
 
 macro loopinfo(x) esc(Expr(:loopinfo, x)) end

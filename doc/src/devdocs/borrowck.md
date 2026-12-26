@@ -168,7 +168,7 @@ gets no hints, but it can be called. The messages start with a fixed phrase, so 
 | phrase | refused | accepted |
 |:--|:--|:--|
 | `values that are not initialized` | `Vector{T}(undef, n)`, `Memory{T}(undef, n)`, `Owned{T}(n)`, `similar`, `resize!`, `Ref{T}()`, and `new` that leaves out a field, if `T` holds plain bits that need not be a proper value: `Bool`, ranges, and all types of Base that are not listed, also inside of other types | numbers, `Char`, primitive types and structs from outside of Base, `Tuple`, `NamedTuple`, `Complex`, `Pair`, `CartesianIndex`, `Some` of these. All references, as they are null at first, and reading that throws. The constant length 0. `Vector{Bool}(undef, n)`, if the next statement is `fill!(v, x)` with a `Bool` |
-| `bits as a value` | `reinterpret` to such a type, and constants of a range type that its constructor would not make | `reinterpret` between numbers, and to `Char` |
+| `bits as a value` | `reinterpret` to such a type, and literals and constant globals that are, or have in an immutable field, a range or a `SubString` that its constructor would not make | `reinterpret` between numbers, and to `Char` |
 | `an internal function of Base` | a call of a function that returns such a type and is not public, as `Base.unchecked_oneto`, also if it is only a value there: `map(Base.unchecked_oneto, v)` | the same call in Base, if the code there names the function |
 | `a function of Base that is not listed` | a pure function that returns such a type and is not in the list below, although it is public. Nobody looks at its code, nor at functions that are given to it, as in `f ∘ g` | the functions in the list. A public function that is not pure is checked as a part of the program |
 | `a field of an object of Base` | use of a field of a type of Base whose objects can change, by code outside of Base. Also in Base: fields of `Locked`, and changes of `Array`, `IOBuffer`, `Dict`, `ReentrantLock`, `Channel` and others | `Ref(x).x`, the value of an `Atomic`, captured variables. Fields of immutable objects |
@@ -184,7 +184,7 @@ function makes proper values for all proper arguments of these types. The compil
 If an argument has a union or an abstract type, then each of these rules applies if the value could be of the type in question.
 
 The array that `take!` returns never gets a hint, as a method may be called with any `IOBuffer` if the whole program was not
-checked. Arguments of the entry point, and results of code that is not checked, are taken to be proper values.
+checked. Arguments of the entry point, results of code that is not checked, and what objects that can change held before are taken to be proper values.
 
 ## Fully annotated program
 
@@ -227,13 +227,13 @@ names of keywords, and `supertype`, have the promise and are fine for all argume
 
 Nothing shows that an `@assume_effects` outside of Base is true, and with a false one inference may evaluate a call while it compiles, or remove
 it. So a method that has one is `unsupported`, whether it is for the whole method or for one call in it, wherever the program gets to it, even if the method is
-trusted. The same goes for the other ways to promise something about a computation:
+trusted, or if a trusted method calls the one with the promise. (Where inference does not know what a trusted method calls, it removes nothing either.) The same goes for the other ways to promise something about a computation:
 
-* `sdiv_int`, `udiv_int`, `srem_int` and `urem_int` check nothing. They are only accepted with a constant divisor other than 0 and -1. (`div`, `rem` and
+* `sdiv_int`, `udiv_int`, `srem_int` and `urem_int` check nothing. They are only accepted with a constant divisor other than 0 and -1, or all bits set. (`div`, `rem` and
   the like are fine.)
 * `@simd ivdep` promises that a loop has no dependencies, and is refused, like each `loopinfo` that is not known. `@simd` alone promises nothing about memory.
 * An atomic access with an explicit order that is weaker than `:acquire` for a load or `:release` for a store. Another task could see an object that is not
-  finished. The order must be constant.
+  finished. The order must be constant. `x.f` has no order, which is weaker still, so it is refused unless the field is plain bits: use `@atomic x.f`.
 
 ### Calls without keywords
 

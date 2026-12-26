@@ -709,6 +709,7 @@ function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller,
         bck_link_params!(fn)
         fn.fins = fn.ret == RET_NEW && bck_is_finalized(rt)
         fn.done = true
+        bck_is_base(m) || (why = bck_calls_override(prog, mi); why === nothing || bck_violation!(fn, :unsupported, 0, why))
         push!(prog.trusted, (m.name, mi.specTypes, reason))
     end
     return fn
@@ -1711,11 +1712,17 @@ function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=
     end
     # A result that nobody uses needs no variable. (Inference gives it the type `Any`.)
     used = falses(n)
+    for idx = 1:n
+        x = ir.stmts[idx][:stmt]
+        isa(x, GlobalRef) && bck_proper_global!(st, idx, x)
+    end
     for idx = 1:n, u in userefs(ir.stmts[idx][:stmt])
         x = u[]
         if isa(x, SSAValue)
             used[x.id] = true
-        elseif !(isa(x, Argument) || isa(x, GlobalRef) || isa(x, Expr))
+        elseif isa(x, GlobalRef)
+            bck_proper_global!(st, idx, x)
+        elseif !(isa(x, Argument) || isa(x, Expr))
             isa(x, QuoteNode) && (x = x.value)
             bck_proper_value(x) || bck_violation!(fn, :unsupported, idx, bck_bits_msg(typeof(x)))
         end
@@ -1728,6 +1735,15 @@ function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=
     end
     # A few operations fix regions that are not changed any more
     bck_ret_regions!(fn)
+    return nothing
+end
+
+# A constant global of others may have been made with bits that no constructor checked, just like a literal
+function bck_proper_global!(st::BckExtract, idx::Int, x::GlobalRef)
+    bck_is_base(x.mod) && return nothing
+    t = argextype(x, st.ir)
+    isa(t, Const) && !bck_proper_value(t.val) &&
+        bck_violation!(st.fn, :unsupported, idx, bck_str(bck_bits_msg(typeof(t.val)), ", in the global `", x.name, "`"))
     return nothing
 end
 
@@ -2194,6 +2210,10 @@ function bck_getfield!(st::BckExtract, args::Vector{Any}, dst::Int)
             if !isfieldatomic(t, f) && !isconst(t, f)
                 return bck_bad!(st, :unsupported, bck_str("the field `", fieldname(t, f), "` of a `", t, "` is accessed without synchronization"), args)
             end
+            # Without an order, the load is `:unordered`. That is enough for plain bits.
+            if isfieldatomic(t, f) && !isbitstype(fieldtype(t, f)) && (length(args) < 4 || widenconst(bck_type(st, args[4])) !== Symbol)
+                return bck_bad!(st, :unsupported, bck_str(bck_order_msg("read", "acquire"), ". Use `@atomic x.", fieldname(t, f), "`"), args)
+            end
         end
     end
     if dst > 0
@@ -2231,6 +2251,7 @@ bck_order_msg(how::String, order::String) = bck_str("the order of an atomic acce
 function bck_global!(st::BckExtract, dst::Int)
     t = st.ir.stmts[st.idx][:type]
     isa(t, Const) || return bck_bad!(st, :shared_state, "a global that is not constant is read")
+    bck_proper_value(t.val) || return bck_bad!(st, :unsupported, bck_bits_msg(typeof(t.val)))
     c = bck_constvar(st, t.val)
     c == V_GLOBAL || return bck_fresh!(st, dst)
     st.vars[st.idx] = V_GLOBAL
@@ -2325,7 +2346,8 @@ for name in (:abs_float, :add_float, :add_float_fast, :add_int, :add_ptr, :and_i
 end
 # These check nothing: LLVM takes it for granted that the divisor is not 0, and not -1 if the number is the smallest one
 const BCK_DIVISION = Any[Intrinsics.sdiv_int, Intrinsics.udiv_int, Intrinsics.srem_int, Intrinsics.urem_int]
-bck_divides_fine(@nospecialize divisor) = isa(divisor, Const) && isa(divisor.val, Base.BitInteger) && !(divisor.val in (0, -1))
+bck_divides_fine(@nospecialize divisor) = isa(divisor, Const) && isa(divisor.val, Base.BitInteger) &&
+    divisor.val != 0 && divisor.val != ~zero(divisor.val) # the signed functions take an unsigned number with all bits set for -1
 
 function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{Any}, @nospecialize(info::CallInfo), dst::Int)
     if isa(f, IntrinsicFunction)
@@ -2541,6 +2563,9 @@ function bck_proper_value(@nospecialize(x), depth::Int=0)
     elseif isa(x, StepRange{Int,Int})
         x.step == 0 && return false
         return x.stop === Base.steprange_last(x.start, x.step, x.stop)
+    elseif isa(x, SubString)
+        n = ncodeunits(x.string)
+        return x.offset >= 0 && x.ncodeunits >= 0 && x.offset <= n && x.ncodeunits <= n - x.offset
     end
     t = typeof(x)
     (depth > 8 || ismutabletype(t) || isa(x, Type)) && return true
@@ -2842,6 +2867,34 @@ function bck_has_override(m::Method)
     src = isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
     mask = (one(UInt32) << NUM_EFFECTS_OVERRIDES - one(UInt32)) << NUM_IR_FLAGS
     return Base.any(flag -> flag & mask != 0, src.ssaflags)
+end
+# Why a promise of others may be behind this method, which nobody checks, or `nothing`. This follows the edges, but not from code that was
+# valid before there were any methods of others.
+function bck_calls_override(prog::BckProgram, start::MethodInstance)
+    seen = IdSet{Any}()
+    todo = BckReached[BckReached(start, false, false)]
+    while !isempty(todo)
+        code = pop!(todo).code
+        mi = isa(code, CodeInstance) ? get_ci_mi(code) : code::MethodInstance
+        mi in seen && continue
+        push!(seen, mi)
+        length(seen) > 1000 && return bck_str(BCK_WHY_PROMISE, ": `", (start.def::Method).name, "` can reach too many methods to look for one")
+        m = mi.def
+        isa(m, Method) || continue
+        bck_is_base(m) || !bck_has_override(m) || return bck_str(BCK_WHY_PROMISE, ": `", m.name,
+            "` has one, and nothing shows that it is true. The trusted `", (start.def::Method).name, "` calls it")
+        ci = isa(code, CodeInstance) ? code : get(code_cache(prog.interp), mi, nothing)
+        if isa(ci, CodeInstance) && isdefined(ci, :edges)
+            ci.min_world <= BCK_OWN_WORLD[] && continue
+            edges = ci.edges
+        else
+            frame = typeinf_frame(prog.interp, mi, false)
+            frame === nothing && continue
+            edges = materialize_inference_edges(frame.edges)
+        end
+        bck_push_edges!(todo, prog, edges, false)
+    end
+    return nothing
 end
 const BCK_WHY_PROMISE = "a promise of `@assume_effects`"
 
@@ -3422,7 +3475,7 @@ function bck_special!(st::BckExtract, idx::Int, what::Symbol, @nospecialize(f), 
         end
     end
     if what === :getproperty
-        (na == 2 && bck_default_method(info)) || return false
+        (na == 2 || na == 3 && isa(bck_type(st, args[4]), Const)) && bck_default_method(info) || return false
         isa(bck_type(st, args[3]), Const) || return false
         bck_getfield!(st, args, dst)
         return true
