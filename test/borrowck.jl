@@ -18,7 +18,7 @@ end
 hints(@nospecialize(f), @nospecialize(tt=())) = Set((h.func, h.variable) for h in check_program(f, tt).hints)
 getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.rule : rethrow() end
 
-@testset "example $file" for file in filter(endswith(".jl"), readdir(joinpath(@__DIR__, "borrowck")))
+@testset "example $file" for file in filter(contains(r"^\d\d_.*\.jl$"), readdir(joinpath(@__DIR__, "borrowck")))
     path = joinpath(@__DIR__, "borrowck", file)
     header = Dict{String,Vector{String}}()
     for l in eachline(path)
