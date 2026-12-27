@@ -21,6 +21,7 @@
 # A11   the operations of a statement are about the values that the statement has as operands
 # A12   no code that the compiler makes for more types than those of the call depends on a type that it does not know. Below a trusted method, no method of the program has a
 #       promise about its effects, and each call is known
+# A13   the type of each statement follows from those of its operands, and the code has everything that can run (typecheck.jl)
 # A10   what can happen after an operation in the code, can happen after it in the blocks of the solver too
 
 using Base: isvatuple, type_parameter, unwrapva
@@ -170,9 +171,10 @@ mutable struct AccountWalk
     const calls::Vector{Tuple{FnKey,FnKey}}     # which code calls which, bodies and all other
     const globals::IdDict{Int,String}           # rows, and what is wrong with their globals
     name::String                                # the body that is looked at
+    const types::TypeCheck
 end
 AccountWalk(world::UInt, L::Ledger) = AccountWalk(world, L, KernelInterpreter(world), Refusal[], FnKey[], IdDict{FnKey,Nothing}(),
-    IdDict{MethodInstance,String}(), IdDict{Method,Bool}(), IdDict{MethodInstance,String}(), IdDict{MethodInstance,String}(), Tuple{FnKey,FnKey}[], IdDict{Int,String}(), "")
+    IdDict{MethodInstance,String}(), IdDict{Method,Bool}(), IdDict{MethodInstance,String}(), IdDict{MethodInstance,String}(), Tuple{FnKey,FnKey}[], IdDict{Int,String}(), "", TypeCheck(world, KernelInterpreter(world)))
 
 function account_fail!(w::AccountWalk, idx::Int, code::String, text::String, @nospecialize(sig)=nothing)
     push!(w.found, refusal(idx, :accounting, str(code, " ", isempty(w.name) ? "program" : w.name, ": ", text), sig))
@@ -205,6 +207,7 @@ function account_program!(w::AccountWalk, mi::MethodInstance)
         (fn.number == i && get(L.fns, fn.key, nothing) === fn) || account_fail!(w, 0, "A2", str("body ", i, " is not in both lists of bodies"))
     end
     isempty(w.found) || return nothing      # the rest relies on this
+    account_types!(w)
     account_visit!(w, FnKey(mi))
     while !isempty(w.todo)
         key = pop!(w.todo)
@@ -217,6 +220,52 @@ function account_program!(w::AccountWalk, mi::MethodInstance)
         haskey(w.seen, L.order[i].key) || account_fail!(w, 0, "A2", str("nothing calls body ", cfn_name(L.order[i].key, i)))
     end
     account_recursion!(w)
+    return nothing
+end
+
+# A13: the types of all bodies, tested by typecheck.jl. The claims are those of the ledger
+function account_type_key(key::FnKey)
+    known = Tuple{Int,Any}[]
+    for i = 1:nfields(key.consts)
+        k, x = Core.getfield(key.consts, i)
+        push!(known, (k, Const(x)))
+    end
+    return TypeKey(key.mi, (known...,), false)
+end
+function account_types!(w::AccountWalk)
+    for fn in w.ledger.order
+        fn.ir isa IRCode && (w.types.given[account_type_key(fn.key)] = fn.ir)
+    end
+    for fn in w.ledger.order
+        typecheck_node!(w.types, account_type_key(fn.key))
+    end
+    typecheck_solve!(w.types)
+    typecheck_native!(w.types)
+    for nd in w.types.order
+        key = nd.key
+        exact = isdispatchtuple(key.mi.specTypes) && key.known === ()
+        # Code of a program, of a row and of what a row or a trusted method calls: all that runs is of one of these instances
+        (key.native || exact) && !haskey(w.types.given, key) || continue
+        for (_, what) in typecheck_faults(nd, true)
+            account_fail!(w, 0, "A13", str(key.native ? "native code of " : "", key.mi, ": ", what))
+        end
+        what = key.native && key.known === () && isempty(nd.fault) ? typecheck_stored(w.types, nd) : ""
+        isempty(what) || account_fail!(w, 0, "A13", str("native code of ", key.mi, ": ", what))
+    end
+    # What a trusted method calls is known to its author. A12 says what has to be known there
+    roots, trusted = MethodInstance[], IdSet{MethodInstance}()
+    for fn in w.ledger.order
+        push!(roots, fn.key.mi)
+        for t in fn.tickets
+            t.kind === T_TRUSTED && t.callee !== nothing && push!(trusted, t.callee.mi)
+        end
+    end
+    for nd in typecheck_reached(w.types, roots, trusted)
+        nd.key.native || !isdispatchtuple(nd.key.mi.specTypes) || nd.key.known !== () || !isempty(nd.fault) || continue
+        for i in nd.open
+            account_fail!(w, 0, "A13", str("it is not known what `", (nd.ir::IRCode).stmts.stmt[i], "` calls in ", nd.key.mi))
+        end
+    end
     return nothing
 end
 
@@ -273,6 +322,10 @@ function account_body!(w::AccountWalk, fn::KFn)
     m isa Method || return account_fail!(w, 0, "A8", "it is not the body of a method")
     promise = account_promise(m)
     isempty(promise) || account_fail!(w, 0, "A8", promise)
+    nd = w.types.nodes[account_type_key(fn.key)]
+    for (i, what) in typecheck_faults(nd)
+        account_fail!(w, i, "A13", what)
+    end
     native = account_native(w, fn.key.mi)
     isempty(native) || account_fail!(w, 0, "A12", native)
     ir = infer_ir(w.interp, fn.key)
@@ -280,6 +333,7 @@ function account_body!(w::AccountWalk, fn::KFn)
     fn.ir isa IRCode || return account_fail!(w, 0, "A2", "the ledger has no code")
     idx = account_compare(ir, fn.ir)
     idx == -1 || return account_fail!(w, idx, "A2", "the ledger has other code")
+    claimed, ir = ir, isempty(nd.fault) ? typecheck_confirmed(nd) : ir      # from here on, only what is confirmed. (If nothing is, there is an A13 already)
     n = length(ir.stmts)
     tickets = Vector{Ticket}[]
     ops = Vector{Op}[]
@@ -307,7 +361,7 @@ function account_body!(w::AccountWalk, fn::KFn)
     origins = c === nothing ? Vector{Int}[] : account_origins(c, ops)
     for i = 1:n
         stmt = ir.stmts.stmt[i]
-        account_constants!(w, ir, i, stmt)
+        account_constants!(w, claimed, i, stmt)
         claims = account_statement!(w, fn, ir, i, stmt, tickets[i])
         c === nothing && continue
         account_ops!(w, c, ir, i, stmt, claims, ops[i], i in used)

@@ -1,0 +1,318 @@
+# The type checker (typecheck.jl of the core): that it notices a wrong claim, whatever statement it is about, and that it finds by itself the programs for which inference was wrong.
+#
+#     julia test/borrowck/core/typecheck.jl [--verbose] [--every]
+#
+# It is for a process of its own: the last part switches off the other tests that keep inference from being believed, and they stay off.
+using Test
+include("core.jl")
+using .BorrowCoreTest
+include("corpus/rows1.jl")
+include("corpus/corpus.jl")
+include("corpus/progs.jl")
+include("corpus/examples.jl")
+load_core()
+const BCT = BorrowCoreTest.CORE[]
+const CC = Base.Compiler
+const TABLE1 = core_table()
+const EVERY = "--every" in ARGS     # some minutes
+const SAYS = "--verbose" in ARGS
+exact(f, ts...) = CC.specialize_method(CC._findsup(Tuple{Core.Typeof(f),ts...}, nothing, Base.get_world_counter())[1])
+new_check() = BCT.TypeCheck(Base.get_world_counter(), BCT.KernelInterpreter(Base.get_world_counter()))
+
+# Forms that the small programs do not have
+module Forms
+mutable struct Mut; x::Int; const y::Any; end
+struct Two{T}; a::T; b::Any; end
+struct Fn{T}; t::T; end
+(f::Fn)(x) = f.t + x
+pick(x::Union{Int,Float64,Nothing}) = x === nothing ? 0 : x isa Int ? x + 1 : 2
+negated(x::Union{Int,Nothing}) = !(x isa Nothing) ? x : 1
+other(x::Union{Int,Nothing}) = x !== nothing ? x : 1
+loop(n::Int) = (s = 0; i = 0; while i < n; s += i; i += 1; end; s)
+handler(n::Int) = (y = 0; try; y = 1; loop(n); y = 2; catch e; return e isa ErrorException ? y : 7; end; y + 1)
+nested(n::Int) = (y = 0; try; try; loop(n); catch; y = 1; loop(y); end; catch; y += 2; end; y)
+finals(n::Int) = (y = 0; try; y = loop(n); finally; y += 1; end; y)
+unset(n::Int) = (local y; try; n > 1 && (y = 1.5); loop(n); catch; end; y)
+asks(n::Int) = (n > 1 && (y = 1.5); @isdefined(y) ? y : 2.5)
+asserts(x::Any) = (y = x::Int; y + 1)
+splat(t::Tuple{Int,Int}) = +(t...)
+choose(b::Bool, x::Int) = ifelse(b, x, nothing)
+makes(x::Int) = (m = Mut(x, 1.5); m.x = 3; m.x)
+gives(x::Int) = Two{Int}(x, "a").a
+param(x::Two{T}) where T = T
+known(x::Two{T}) where T = @isdefined(T)
+types(x::Int) = (typeof(x), Two{typeof(x)}, fieldtype(Two{Int}, 1), nfields((x, x)))
+fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)
+even(n::Int) = n == 0 ? true : odd(n - 1)
+odd(n::Int) = n == 0 ? false : even(n - 1)
+calls(x::Int) = Fn(2)(x)
+many(x::Int, r::Int...) = length(r) + x
+varargs(x::Int) = many(x, 1, x)
+checked(x::Int) = Core.Intrinsics.checked_sadd_int(x, 3)
+converts(x::Float64) = Core.Intrinsics.fptosi(Int32, x)
+memory(n::Int) = (m = Memory{Int}(undef, n); m[1] = 5; m[1])
+keyword(; a::Int=1) = a
+keywords(x::Int) = keyword() + x
+fails(x::Int) = x > 0 ? x : throw(ArgumentError("no"))
+end
+const FORMS = Any[(Forms.pick, Union{Int,Nothing}), (Forms.pick, Int), (Forms.negated, Union{Int,Nothing}), (Forms.other, Union{Int,Nothing}), (Forms.loop, Int), (Forms.handler, Int), (Forms.nested, Int),
+    (Forms.finals, Int), (Forms.unset, Int), (Forms.asks, Int), (Forms.asserts, Any), (Forms.splat, Tuple{Int,Int}), (Forms.choose, Bool, Int), (Forms.makes, Int), (Forms.gives, Int), (Forms.param, Forms.Two{Int}),
+    (Forms.known, Forms.Two{Int}), (Forms.types, Int), (Forms.fact, Int), (Forms.even, Int), (Forms.calls, Int), (Forms.varargs, Int), (Forms.checked, Int), (Forms.converts, Float64), (Forms.memory, Int),
+    (Forms.keywords, Int), (Forms.fails, Int)]
+
+# What is wrong with a node: a claim that did not stay, or another reason to refuse. `strict` is what native code needs
+bad(nd, strict) = !isempty(BCT.typecheck_faults(nd, strict))
+# Checks `nd` again, but with other code. All other code is what it was. In the small forms, which call themselves, all of it is checked again. Else this is about one node: the others keep what is confirmed
+function again(tc, nd, ir)
+    if !WHOLE[]
+        x = BCT.typecheck_new_node!(tc, nd.key, ir, nd.args)
+        BCT.typecheck_solve!(tc)
+        deleteat!(tc.order, findfirst(y -> y === x, tc.order))
+        return x
+    end
+    t = BCT.TypeCheck(tc.world, tc.interp)
+    for x in tc.order
+        x.ir === nothing || (t.given[x.key] = x.ir)
+    end
+    t.given[nd.key] = ir
+    x = BCT.typecheck_node!(t, nd.key)
+    BCT.typecheck_solve!(t)
+    return x
+end
+has_value(@nospecialize(s)) = !(s === nothing || s isa Union{Core.GotoNode,Core.GotoIfNot,Core.ReturnNode,Core.EnterNode} || Meta.isexpr(s, (:leave, :meta, :pop_exception, :throw_undef_if_not)))
+form(@nospecialize(s)) = s isa Expr ? s.head : nameof(typeof(s))
+# Types that a statement does not have: those that do not follow from what is confirmed of it
+function wrong_types(@nospecialize(t))
+    out = Any[]
+    for w in Any[Union{}, Core.Const(:planted), Nothing, Int, String, Core.TypeEgal{Int}, Core.Const(77)]
+        BCT.typecheck_le(t, w) || push!(out, w)
+    end
+    c = BCT.typecheck_const(t)
+    # nearly right: another value of the same type, and a type that is only a part
+    c === nothing || c.val isa Bool && push!(out, Core.Const(!c.val))
+    for u in Base.uniontypes(BCT.typecheck_widen(t))
+        BCT.typecheck_le(t, u) || push!(out, u)
+    end
+    BCT.typecheck_widen(t) === Bool && c === nothing && push!(out, Core.Const(true), Core.Const(false))
+    return out
+end
+
+# A planted type can be true: if nobody uses a result, inference says only `Any`. This asks inference about the call alone, and not the type checker
+function true_after_all(nd, @nospecialize(stmt), @nospecialize(w))
+    value(x) = BCT.typecheck_operand(CHECK[], nd, x)
+    stmt isa Core.UpsilonNode && isdefined(stmt, :val) && BCT.typecheck_const(value(stmt.val)) !== nothing && return BCT.typecheck_le(value(stmt.val), w)
+    Meta.isexpr(stmt, :call) || return false
+    f = BCT.typecheck_const(value(stmt.args[1]))
+    f === nothing || f.val isa Core.Builtin && return false
+    return Base.infer_return_type(f.val, Tuple{Any[BCT.typecheck_widen(value(x)) for x in stmt.args[2:end]]...}) <: BCT.typecheck_widen(w) && !(w isa Core.Const)
+end
+
+const FOUND = IdDict{Symbol,Vector{Int}}()  # for each form: how many claims were planted, and how many were noticed
+const MISSED = Any[]
+const RIGHT = Ref(0)
+function plant!(tc, nd, strict)
+    ir = nd.ir
+    for i in 1:length(ir.stmts)
+        stmt = ir.stmts.stmt[i]
+        has_value(stmt) && nd.types[i] !== Union{} || continue
+        for w in wrong_types(nd.types[i])
+            new = copy(ir)
+            new.stmts.type[i] = w
+            x = again(tc, nd, new)
+            noticed = bad(x, strict) || !strict && x.types[i] !== w
+            if !noticed && true_after_all(nd, stmt, w)
+                RIGHT[] += 1
+                continue
+            end
+            n = get!(() -> [0, 0], FOUND, form(stmt))
+            n[1] += 1
+            # noticed: it is refused, or something else than the claim is believed
+            noticed ? (n[2] += 1) : push!(MISSED, (nd.key.mi, i, stmt, nd.types[i], w))
+        end
+    end
+end
+# Code that is not that of the source
+const CHANGED = IdDict{Symbol,Vector{Int}}()
+const KEPT = Any[]
+function change!(tc, nd)
+    ir = nd.ir
+    function try_it(what, i, f)
+        new = copy(ir)
+        new.stmts.stmt[i] = f(copy_statement(new.stmts.stmt[i]))
+        x = again(tc, nd, new)
+        n = get!(() -> [0, 0], CHANGED, what)
+        n[1] += 1
+        bad(x, false) ? (n[2] += 1) : push!(KEPT, (nd.key.mi, what, i, ir.stmts.stmt[i], new.stmts.stmt[i]))
+    end
+    for i in 1:length(ir.stmts)
+        stmt = ir.stmts.stmt[i]
+        if Meta.isexpr(stmt, (:call, :new, :foreigncall, :leave, :pop_exception))
+            try_it(:deleted, i, s -> nothing)
+        end
+        if Meta.isexpr(stmt, (:call, :new))
+            for k in 1:length(stmt.args)
+                try_it(:operand, i, s -> (s.args[k] = :planted; s))
+                # the value of the statement before instead of the right one
+                i > 1 && stmt.args[k] !== Core.SSAValue(i - 1) && nd.types[i-1] !== nothing && !same_value(nd, stmt.args[k], Core.SSAValue(i - 1)) && try_it(:other_operand, i, s -> (s.args[k] = Core.SSAValue(i - 1); s))
+            end
+        elseif stmt isa Core.GotoIfNot
+            try_it(:condition, i, s -> Core.GotoIfNot(true, s.dest))
+            try_it(:no_jump, i, s -> nothing)
+        elseif stmt isa Core.ReturnNode && isdefined(stmt, :val)
+            try_it(:return, i, s -> Core.ReturnNode(:planted))
+            try_it(:unreachable, i, s -> Core.ReturnNode())
+        elseif stmt isa Core.PhiNode
+            for k in 1:length(stmt.edges)
+                try_it(:phi, i, s -> (isassigned(s.values, k) ? (s.values[k] = :planted) : (s.edges[k] = 0); s))
+            end
+        elseif stmt isa Core.EnterNode
+            try_it(:handler, i, s -> Core.EnterNode(0))
+        end
+    end
+end
+copy_statement(@nospecialize(s)) = s isa Expr ? copy(s) : s isa Core.PhiNode ? Core.PhiNode(copy(s.edges), copy(s.values)) : s
+# Is this the same value after all? Two constants, or a `pi` node
+function same_value(nd, @nospecialize(a), @nospecialize(b))
+    tc = CHECK[]
+    c, d = BCT.typecheck_const(BCT.typecheck_operand(tc, nd, a)), BCT.typecheck_const(BCT.typecheck_operand(tc, nd, b))
+    c !== nothing && d !== nothing && c.val === d.val && return true
+    return BCT.typecheck_root(nd.ir, a) === BCT.typecheck_root(nd.ir, b)
+end
+const CHECK = Ref{Any}()
+const WHOLE = Ref(true)
+
+const DONE = IdSet{Any}()
+function plant_all!(tc, nd, strict)
+    nd.key in DONE && return nothing
+    push!(DONE, nd.key)
+    @test isempty(BCT.typecheck_faults(nd, strict))
+    CHECK[] = tc
+    plant!(tc, nd, strict)
+    strict || change!(tc, nd)
+    return nothing
+end
+
+# Programs for which inference is wrong, or whose source has what only the compiler makes. Other tests refuse them (`infer_ir`, the gate, A12). Here these are switched off, so that inference is
+# believed: then the programs have to be accepted without A13, which shows that this is a test of it, and refused with it. The full measurement, with some hundred programs, is in interface.md
+const BADF = "@noinline @borrowck BAD() = 666\n@borrowck fine() = 1\n@borrowck deep(n::Int) = n <= 0 ? 0 : 1 + deep(n - 1)\n@own v=:move take(v::Vector{Int}) = (v[1] = 99; nothing)\nmacro obj(x) Core.eval(__module__, x) end\n"
+const BX = "struct Bx; x::(Tuple{Any, Union{Int8, Pair{Int,T}},Any} where T); end\n"
+const V4 = "struct V{T}; n::Int; end\n@borrowck @noinline g(x::T) where T = T === DataType ? BAD() : 5\n"
+const EARLIER = Any[ # name, what has to be switched off (1: `infer_ir`, 2: gate and A12 too), call, source, is it right?
+    ("typeintersect", 1, "f, (Bx,)", BX * "const B1 = Tuple{S,Any,Vector{S}} where S\n@borrowck f(b::Bx) = (x = b.x; if x isa B1; if x isa Union{Tuple{Vector{Int},Pair,Vector{Vector{Int}}},Type{Int}}; return x[2].second[1]; end; end; 0)", false),
+    ("typeintersect: right", 1, "f, (Bx,)", BX * "@borrowck f(b::Bx) = (x = b.x; if x isa Tuple{Vector{Int},Pair{Int,Int},Vector{Vector{Int}}}; return 1; end; 0)", true),
+    ("a parameter without a value", 1, "f, ()", BADF * "@borrowck @noinline h(x::Tuple{Type{T},Any}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h((Int, 1))", false),
+    ("a parameter without a value, in a try", 1, "f, ()", BADF * "@borrowck @noinline h(x::Tuple{Type{T},Any}) where T = (try; return T; catch; BAD(); end; Int)\n@borrowck f() = (h((Int, 1)); 1)", false),
+    ("a parameter without a value: right", 1, "f, ()", BADF * "@borrowck @noinline h(x::Tuple{T,Any}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h((Int, 1))", true),
+    ("the exception", 1, "f, (Int,)", BADF * "@borrowck f(n::Int) = try; deep(n); catch e; e isa StackOverflowError ? BAD() : 2; end", false),
+    ("the exception, after a move", 1, "f, (Int,)", BADF * "@borrowck f(n::Int) = (v = [1]; take(v); try; deep(n); catch e; e isa BorrowCheckError ? 1 : v[1]; end)", false),
+    ("an unassigned variable in a handler", 1, "f, (Int,)", "@borrowck f(x::Int) = (local y; try; x > 1 && (y = [5]); catch; end; y[1])", false),    # it is right, but inference is not
+    ("Argument", 1, "f, (Int,)", BADF * "@borrowck f(x::Int) = (z = @obj(Core.Argument(4)); w = 1; z)", false),
+    ("GotoNode", 1, "f, (Int,)", BADF * "@borrowck function f(x::Int)\n v = [1]\n if x > 1\n take(v); z = @obj(Core.GotoNode(4))\n end\n v[1]\nend", false),
+    ("ReturnNode", 1, "f, (Int,)", BADF * "@borrowck function f(x::Int)\n v = [1]\n if x > 1\n take(v); z = @obj(Core.ReturnNode())\n end\n v[1]\nend", false),
+    ("UpsilonNode", 1, "f, (Int,)", BADF * "@borrowck f(x::Int) = (y = @obj(Core.UpsilonNode(5)); x)", false),
+    ("wide native code", 2, "f, ()", BADF * "@borrowck @noinline h(@nospecialize(x::Type{<:Integer})) = typeof((x, 1)) === Tuple{DataType,Int} ? 7 : BAD()\n@borrowck f() = h(Int)", false),
+    ("fieldtype", 2, "f, ()", "@borrowck @noinline h(x::Type{<:Type{<:Integer}}) = fieldtype(x, 1) === Int ? 7 : 8\n@borrowck f() = h(Core.TypeEgal{Int})", false),
+    ("wide native code: right", 2, "f, ()", BADF * "@borrowck @noinline h(@nospecialize(x::Integer)) = x isa Int ? 7 : BAD()\n@borrowck f() = h(1)", true)]
+earlier(call, source) = invokelatest(run_check, load_case(Case("earlier", :may, 1, call, Symbol[], "", source)), TABLE1)
+
+@testset "typecheck" begin
+
+@testset "planted claims" begin
+    @testset "forms that are rare" begin
+        for (f, ts...) in FORMS, native in (false, true)
+            tc = new_check()
+            nd = BCT.typecheck_node!(tc, BCT.TypeKey(exact(f, ts...), (), native))
+            BCT.typecheck_solve!(tc)
+            bad(nd, native) && println("refused: ", f, " ", native, " ", nd.fault, " ", first(BCT.typecheck_faults(nd, native), 3))
+            plant_all!(tc, nd, native)
+        end
+    end
+    n = 0
+    WHOLE[] = false
+    @testset "all statements of the small programs" begin
+        for c in vcat(PROGS, example_cases(joinpath(@__DIR__, "..")))
+            c.stage == 1 && c.expect === :accepted && !haskey(known_refusals(), c.id) || continue
+            r = run_check(load_case(c), TABLE1)
+            @test (c.id, r.status) == (c.id, :accepted)
+            r.status === :accepted || continue
+            n += 1
+            w = BCT.AccountWalk(Base.get_world_counter(), r.ledger)
+            BCT.account_types!(w)
+            for fn in r.ledger.order
+                plant_all!(w.types, w.types.nodes[BCT.account_type_key(fn.key)], false)
+            end
+            # also the native code of all of it
+            for nd in (EVERY ? copy(w.types.order) : [])
+                nd.key.native && plant_all!(w.types, nd, true)
+            end
+        end
+    end
+    println(n, " programs, ", length(DONE), " bodies")
+    println(RIGHT[], " planted types were true after all")
+    println("wrong types, planted and noticed: ", sort!([k => (v...,) for (k, v) in FOUND]; by=first))
+    println("wrong statements, planted and noticed: ", sort!([k => (v...,) for (k, v) in CHANGED]; by=first))
+    for x in first(MISSED, SAYS ? 1000 : 20)
+        println("not noticed: ", x)
+    end
+    for x in first(KEPT, SAYS ? 1000 : 20)
+        println("not noticed: ", x)
+    end
+    @test n >= 40
+    @test isempty(MISSED)
+    @test isempty(KEPT)
+    for k in (:call, :new, :PhiNode, :PhiCNode, :UpsilonNode, :PiNode, :GlobalRef, :static_parameter)
+        @test get(FOUND, k, [0, 0])[1] > 0
+    end
+end
+
+@testset "without the other tests" begin
+    Core.eval(BCT, quote
+        meets(@nospecialize(a), @nospecialize(b), @nospecialize(r)) = true
+        parameters_known(mi::MethodInstance) = true
+        lowered(src::CodeInfo) = true
+        handlers_reached(frame::InferenceState) = true
+        same_with_exceptions(frame::InferenceState, native::InferenceState) = true
+        function Compiler.abstract_eval_basic_statement(interp::KernelInterpreter, @nospecialize(stmt), sstate::StatementState, sv::InferenceState, result::Union{Nothing,Future{RTEffects}})
+            invoke(Compiler.abstract_eval_basic_statement, Tuple{AbstractInterpreter,Any,StatementState,InferenceState,Union{Nothing,Future{RTEffects}}}, interp, stmt, sstate, sv, result)
+        end
+    end)
+    found = IdDict{Any,Any}()
+    second() = Core.eval(BCT, quote
+        widened(K::Kernel, mi::MethodInstance) = nothing
+        growing_recursion(K::Kernel) = nothing
+        is_vague_type(@nospecialize(t), any::Bool=false) = false
+        account_unsure(@nospecialize(t), wide::Bool=false) = false
+        account_native(w::AccountWalk, mi::MethodInstance) = ""
+        account_recursion!(w::AccountWalk) = nothing
+    end)
+    for level in 1:2
+        level == 2 && second()
+        for e in EARLIER
+            e[2] == level && (found[e] = earlier(e[3], e[4]))
+        end
+    end
+    Core.eval(BCT, quote
+        typecheck_faults(nd::TypeNode, strict::Bool=false) = Tuple{Int,String}[]
+        typecheck_confirmed(nd::TypeNode) = copy(nd.ir)
+        function account_types!(w::AccountWalk)
+            for fn in w.ledger.order
+                fn.ir isa IRCode && (w.types.given[account_type_key(fn.key)] = fn.ir)
+            end
+            for fn in w.ledger.order
+                typecheck_node!(w.types, account_type_key(fn.key)).fault = ""
+            end
+        end
+    end)
+    for e in EARLIER
+        with, without = found[e], earlier(e[3], e[4])
+        println(rpad(e[1], 40), with.status, ", without A13: ", without.status)
+        @test (e[1], without.status) == (e[1], :accepted)
+        if e[5] === true
+            @test (e[1], with.status) == (e[1], :accepted)
+        else
+            @test (e[1], with.status, any(x -> occursin(": A13 ", string(x[end])), with.refusals)) == (e[1], :accounting, true)
+        end
+    end
+end
+
+end

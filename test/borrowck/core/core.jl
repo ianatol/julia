@@ -9,7 +9,7 @@ const C = Base.Compiler
 const TREE = normpath(joinpath(@__DIR__, "..", "..", ".."))
 const COREDIR = joinpath(TREE, "Compiler", "src", "ssair", "borrowck")
 const COREFILES = ["interface.jl", "tables.jl", "kinds.jl", "gate.jl", "lower.jl", "solve.jl", "verify.jl", "policy.jl",
-    "account.jl", "records.jl"]
+    "typecheck.jl", "account.jl", "records.jl"]
 const CORE = Ref{Module}()
 
 """

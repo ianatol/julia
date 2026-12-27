@@ -484,6 +484,11 @@ ONLY_PARTS || @testset "account: programs" begin
                 break
             end
             parts || push!(made, name)
+            if name == "s_zip"
+                # The native code of `zip(::Vector, ::Vararg{Vector})` gives a type made of a type parameter that is not known there, which has no rule. The program is refused anyway
+                @test any(r -> occursin(": A13 ", r.text), audit(L))
+                continue
+            end
             # (this maker has no operations for parts, so a variable can come from nowhere)
             @test show_failures(filter(r -> !(parts && occursin(": A11 ", r.text)), audit(L))) == []
             n = sum(fn -> length(fn.tickets), L.order)
@@ -705,7 +710,7 @@ ONLY_PARTS || @testset "account: ledgers and tables" begin
     M = copy_ledger(P); M.order[2].ir = nothing; @test codes(M) == ["A2"]
     M = copy_ledger(L); M.order[1].ir = copy(M.order[1].ir); @test codes(M) == []
     ir = M.order[1].ir; k = findfirst(i -> ir.stmts[i][:stmt] isa Core.ReturnNode, 1:length(ir.stmts))
-    ir.stmts.stmt[k] = Core.ReturnNode(1); @test codes(M) == ["A2"]
+    ir.stmts.stmt[k] = Core.ReturnNode(1); @test codes(M) == ["A13", "A2"]
     M = copy_ledger(L); ir = M.order[1].ir = copy(M.order[1].ir); ir.stmts.type[k - 1] = Any; @test codes(M) == ["A2"]
     M = copy_ledger(L); M.order[1].ir = copy(M.order[1].ir); push!(M.order[1].ir.cfg.blocks[1].succs, 1); @test codes(M) == ["A2"]
     # a body that nobody calls, one that is missing, and lists that do not agree

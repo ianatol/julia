@@ -21,6 +21,7 @@ include("lower.jl")
 include("solve.jl")
 include("verify.jl")
 include("policy.jl")
+include("typecheck.jl")
 include("account.jl")
 include("records.jl")
 
