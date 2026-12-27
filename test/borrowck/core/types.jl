@@ -143,6 +143,9 @@ end
 define(code) = Base.include_string(Base, code, "bcktypes.jl")
 fn(name) = invokelatest(getglobal, Base, name)
 one(name) = only(invokelatest(methods, fn(name)))
+# mutants.jl runs this file again and again: nothing is left of the last time, also if it ended with a failure
+delete_methods(which_) = for m in invokelatest(collect, which_); Base.delete_method(m); end
+delete_functions(names...) = for n in names; invokelatest(isdefined, Base, n) && delete_methods(methods(fn(n))); end
 function both(row, table, ts)
     mi = C.specialize_method(C._findsup(exact_call(ts), nothing, Base.get_world_counter())[1])
     return invokelatest() do
@@ -156,6 +159,7 @@ refuses(x, code="A4") = x[1] isa String && startswith(x[2], code)
 known!(names...) = for n in names, m in invokelatest(methods, fn(n)); m in BC.ACCOUNT_METHODS || push!(BC.ACCOUNT_METHODS, m); end
 
 @testset "globals of audited code" begin
+    Base.delete_binding(Base, :_bckt_later)
     define("const _bckt_limit = 10\nconst _bckt_name = +\nglobal _bckt_later\n_bckt_below(x) = _bckt_name(x, 1)\n_bckt_a(x) = x === 0 ? _bckt_later : (_bckt_below(x); _bckt_limit)\n_bckt_b(x) = Base._bckt_limit")
     known!(:_bckt_a, :_bckt_b, :_bckt_below)
     plus = which(+, (Int, Int))
@@ -186,6 +190,7 @@ end
 @testset "calls that are not resolved" begin
     kinds(n) = "struct _BcktK{N}; end\n" * join(("_bckt_h$n(x::_BcktK{$i}) = $i" for i in 1:n), "\n") * "\n_bckt_o$n(x) = _bckt_h$n(x === 1 ? _BcktK{1}() : x === 2 ? _BcktK{2}() : x === 3 ? _BcktK{3}() : x === 4 ? _BcktK{4}() : _BcktK{5}())"
     for n in (5, 40)
+        delete_functions(Symbol(:_bckt_h, n))
         define(kinds(n))
         known!(Symbol(:_bckt_h, n), Symbol(:_bckt_o, n))
         f = Symbol(:_bckt_o, n)
@@ -212,6 +217,7 @@ end
 end
 
 @testset "calls of audited code with types that are not known" begin
+    delete_functions(:_bckt_none)
     define("struct _BcktI; t::Int; end\nstruct _BcktT; t::Type{Int}; end\n_bckt_w(x) = 1\n_bckt_v(x) = _bckt_w(getfield(x, :t))\n_bckt_none(x::String) = 1\n_bckt_u(x) = (x === 1 || _bckt_none(x); 1)")
     known!(:_bckt_w, :_bckt_v, :_bckt_u)
     alone(name, below...) = (r = BC.mkrow(1, one(name), Tuple{typeof(fn(name)),Any}, BC.L_READ, (:borrow,), :static; below=Method[below...]); (r, BC.RowTable(BC.Row[r], BC.Maker[], BC.Need[])))
@@ -225,7 +231,8 @@ end
     @test refuses(both(u..., Tuple{typeof(fn(:_bckt_u)),Int}))
 end
 
-@testset "`reinterpret(UInt, n)`" begin
+# With methods of `getproperty`, nearly everything has to be compiled again. This is too slow for mutants.jl
+haskey(ENV, "KERNEL_MUTANTS") || @testset "`reinterpret(UInt, n)`" begin
     RE, MAT = "f(n::Int) = reinterpret(UInt, n)", "f(n::Int) = (m = Matrix{Int}(undef, n, 2); m[1, 2] = 3; m[1, 2])"
     both_are(x) = (status("f, (Int,)", RE), status("f, (Int,)", MAT)) == (x, x)
     @test both_are(:accepted)

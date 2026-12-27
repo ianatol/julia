@@ -70,8 +70,19 @@ end
 # `typeintersect` takes two type variables for one if they stand in a `Union`, and the type of a tested value can then be too small
 @testset "intersections of types" begin
     B = "struct Bx; x::(Tuple{Any, Union{Int8, Pair{Int,T}},Any} where T); end\nstruct By; x::Tuple{Any,Any,Any}; end\n"
-    f(T, B1) = B * "@borrowck f(b::$T) = (x = b.x; if x isa $B1; if x isa Union{Tuple{Vector{Int},Pair,Vector{Vector{Int}}},Type{Int}}; return 1; end; end; 0)"
+    # The types are constants. A type that is written in the function would be made there, and that is refused for another reason
+    f(T, B1) = B * "const B1 = $B1\nconst B2 = Union{Tuple{Vector{Int},Pair,Vector{Vector{Int}}},Type{Int}}\n@borrowck f(b::$T) = (x = b.x; if x isa B1; if x isa B2; return 1; end; end; 0)"
     pair("two variables", "f, (Bx,)", f("Bx", "(Tuple{S,Any,Vector{S}} where S)"), f("Bx", "Tuple{Vector{Int},Pair{Int,Int},Vector{Vector{Int}}}"))
+    # With so many cases that inference takes them at once, a method can be found for too few of them, also if all types are concrete. Here Julia calls the second method for `(Int8(1), Int8[1], Int8(1))`
+    many(y) = """
+        struct M; x::Union{Int8,Vector{Int}}; y::Union{Vector{Vector{Int}},Vector{Int8}}; z::Union{Int8,Int16}; end
+        @borrowck @noinline h(x::Union{Nothing,S}, y::$y, z::Int8) where S = x isa Int8 ? 1 : 2
+        @borrowck @noinline h(x, y, z) = 3
+        @borrowck f(b::M) = h(b.x, b.y, b.z)
+        """
+    pair("many cases", "f, (M,)", many("Vector{S}"), many("Vector"))
+    # four cases are looked at one by one
+    @test attack(replace(many("Vector{S}"), "z::Union{Int8,Int16}" => "z::Int8"), "f, (M,)").status === :accepted
     # right, wrong: (a, b, the claim). Each wrong claim leaves out a value of both types
     for (a, b, right, wrong) in Any[(Integer, Union{Int,String}, Int, Union{}), (Tuple{Integer,Any}, Tuple{Any,String}, Tuple{Integer,String}, Tuple{Int,String}),
         (Union{Int,Vector{Int}}, AbstractVector, Vector{Int}, Union{}), (Core.TypeEgal{Int}, DataType, Core.TypeEgal{Int}, Union{}), (Core.TypeEgal{Int}, Union{Number,DataType}, Core.TypeEgal{Int}, Union{}),

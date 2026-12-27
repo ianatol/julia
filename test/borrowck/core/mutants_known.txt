@@ -283,3 +283,115 @@ account.jl account_rest!: b.handler == 0 -> false
     It would add block 0, which `account_after!` ignores.
 account.jl account_rest!: [b.retidx >= 1] -> true
     It would add 0, which is not the number of a statement.
+gate.jl walk_code: done <= MAX_BODIES -> true
+    Only without the variable `KERNEL_MUTANTS` walk_parts.jl looks at so much code that it needs this ("too much code"), as it takes long. A process of its own notices the change.
+gate.jl walk_code: Base.isdefined(m, :source) -> true
+    Implied: only a generated method has no field `source`, and the condition before takes those.
+gate.jl splatted_types: [isvarargtype(p)] -> true
+    Implied: `unwrapva` gives back a type that is no `Vararg`.
+gate.jl has_type_of_type: t === Any -> false
+    Implied: `Any` is no `Type`, and has no parameters, so the last line says the same.
+gate.jl has_type_of_type: has_type_of_type(t.var, depth + 1) -> false
+    Implied: a variable that does not occur in the body makes no `UnionAll`, and the walk of the body looks at its bounds too.
+gate.jl reached_case!: f isa Type -> true
+    Implied: the first type of a call is the type of the function, and never a `Vararg`.
+gate.jl methods_limit: [limit === nothing] -> true
+    Implied: a module can only ask for 1 to 4 methods (`Base.Experimental.@max_methods`), and 16 is the smallest limit here.
+gate.jl surely_matched: match.spec_types === sig -> false
+    Implied: `meets` says yes if the claim is one of the two types.
+gate.jl growing_recursion: j in edges[i] -> false
+    It only saves time: an edge would be followed twice.
+gate.jl growing_recursion: count[m]::Int > 1 -> true
+    It only saves time: with one instance, no other one can be found.
+gate.jl check: rethrow() -> true
+    Only for an interrupt by the user.
+interface.jl freeze_methods!: m isa Method -> true
+    Implied: only methods are visited.
+interface.jl Base.isdefined: Base.isdefined(Base, :end_base_include) -> true
+    It would only matter in the build of Base: `freeze_methods!` would be called too early, and its second call throws an error.
+interface.jl Base.isdefined: freeze_methods!() -> true
+    Every method would count as one of the user, and nearly nothing would be accepted. attacks.jl notices it in a process of its own, but not here, as the core is loaded already.
+interface.jl in_body: up isa InferenceState -> true
+    Implied: there is no semi-concrete evaluation (`concrete_eval_eligible` says `:none`), so no `IRInterpretationState`.
+interface.jl Compiler.abstract_call_builtin: sv isa InferenceState -> true
+    Implied, as in `in_body`: there is never an `IRInterpretationState`.
+interface.jl Compiler.abstract_eval_new: sv isa InferenceState -> true
+    Implied, as in `in_body`: there is never an `IRInterpretationState`.
+interface.jl narrows!: a === Union{} -> false
+    Implied: `Union{}` is a subtype of every type.
+interface.jl Compiler.abstract_call_builtin: !isvarargtype(ts[2]) -> true
+    Implied: a `Vararg` is the last type, and there is a third one.
+interface.jl Compiler.abstract_call_builtin: !isvarargtype(ts[4]) -> true
+    Implied: operands of an unknown number come from `f(x...)`, where all operands are elements of tuples, and there no `Conditional` is left.
+interface.jl Compiler.abstract_eval_new: !Base.isabstracttype(u) -> true
+    Implied: `datatype_fieldcount` gives `nothing` for an abstract type.
+interface.jl parameters_known: isvarargtype(t) -> true
+    Implied: `Type{T}` has a field `T` too, which is what the next line looks at. No other type has one.
+interface.jl parameters_known: Base.isdefined(t, :T) -> true
+    Implied: `Vararg` in a signature is `Vararg{Any}`, and has the field.
+interface.jl hides_type: hides_type(t.var, depth + 1) -> false
+    Implied: a variable that does not occur in the body makes no `UnionAll`, and the walk of the body looks at its bounds too.
+interface.jl hides_type: t !== Type -> true
+    The line is never reached with a `Type`, as `Type{T}` is no `DataType`. This is a mistake of the core, see "types that hide a type parameter" in inference_parts.jl.
+interface.jl hides_type: Base.has_free_typevars(t) -> false
+    The line is never reached with a `Type`, as `Type{T}` is no `DataType`. This is a mistake of the core, see "types that hide a type parameter" in inference_parts.jl.
+interface.jl meets: a <: r || b <: r -> false
+    It only saves time: the loop says the same for each piece.
+interface.jl meets: a <: r -> false
+    It only saves time: the loop says the same for each piece.
+interface.jl meets: b <: r -> false
+    It only saves time: the loop says the same for each piece.
+interface.jl pieces: [u isa Union] -> true
+    Implied: `uniontypes` gives a list with the type itself if it is no union.
+interface.jl elements: [Base.isdefined(ps[m], :T)] -> true
+    Implied: `Vararg` in a tuple type is `Vararg{Any}`, and has the field.
+interface.jl tuples_meet: xs === nothing || ys === nothing -> false
+    Implied: `meets` has asked `disjoint` before, which says yes if the number of elements cannot be the same.
+interface.jl tuples_meet: xs === nothing -> false
+    Implied: `meets` has asked `disjoint` before, which says yes if the number of elements cannot be the same.
+interface.jl tuples_meet: ys === nothing -> false
+    Implied: `meets` has asked `disjoint` before, which says yes if the number of elements cannot be the same.
+interface.jl tuples_meet: z === Union{} -> false
+    Implied: `meets` has asked `disjoint` before, which says yes if an element can have no value.
+interface.jl with_types: Base.has_free_typevars(t.var.ub) -> false
+    Implied: `t.var` is the outermost variable, so its bounds have no other one.
+interface.jl with_types: Base.has_free_typevars(t.var.lb) -> false
+    Implied: `t.var` is the outermost variable, so its bounds have no other one.
+interface.jl disjoint: !(a <: Type) -> true
+    Implied: a `DataType` below `Type` is a kind like `DataType`, which has no parameters, so `a != b` is false for two with one name.
+interface.jl disjoint: !(b <: Type) -> true
+    Implied: a `DataType` below `Type` is a kind like `DataType`, which has no parameters, so `a != b` is false for two with one name.
+interface.jl is_no_type: !(t <: Type) -> true
+    Implied: a `DataType` below `Type` is one of the kinds, which the next condition leaves out.
+interface.jl is_no_type: !Base.iskindtype(u) -> true
+    Implied: each kind is a subtype of `Type`, which the condition before leaves out.
+interface.jl has_supertype: t isa DataType -> true
+    Implied: the supertype of a `DataType` is always one.
+interface.jl infer_ir: ir === nothing -> false
+    Implied: `nothing` is returned at the end too.
+interface.jl infer_ir_or_throw: key.consts !== () -> false
+    Implied: inference has no result only if there is no source, which does not depend on the constants. Without them, it is called with the same source.
+interface.jl infer_ir_or_throw: frame === nothing -> false
+    Implied: the next line would throw an error, for which `infer_ir` returns `nothing` as well.
+interface.jl infer_ir_or_throw: Compiler.:⊑(widenslotwrapper(frame.bestguess), widenslotwrapper(general.bestguess)) -> true
+    No program is known for which inference finds a result with the constants that is not below the one without them.
+interface.jl infer_ir_or_throw: native === nothing -> false
+    Implied: the next line would throw an error, for which `infer_ir` returns `nothing` as well.
+interface.jl infer_ir_or_throw: [~IR_FLAGS_REMOVABLE] -> true
+    All flags except `@inbounds` would be lost, and nobody reads them.
+interface.jl infer_frame: [Compiler.is_inferred(frame)] -> true
+    Implied: `typeinf` only returns when the first body is inferred.
+interface.jl same_or_number: a === b -> false
+    Implied: a thing is below itself in the lattice.
+interface.jl same_with_exceptions: more = true -> false
+    Implied: a statement only uses statements before it, and for variables the next line sets `more`.
+interface.jl same_with_exceptions: isdefined(stmt, :val) -> true
+    Implied: in the source of a method, each `return` has a value (`lowered`).
+interface.jl same_with_exceptions: k >= 2 -> true
+    Implied: argument 1 would only be seen as a function that is allowed if the exception itself were one of these four.
+interface.jl same_with_exceptions: stmt.head === :call -> true
+    Implied: only in a call the first argument is a function.
+interface.jl same_with_exceptions: [f isa GlobalRef] -> true
+    It would throw an error for a variable that is called, which refuses the body, as a function that is not known does.
+interface.jl same_with_exceptions: [f isa GlobalRef] -> false
+    Lowering puts each function that is called in a statement of its own, so it is never a `GlobalRef` in the call.

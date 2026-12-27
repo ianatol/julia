@@ -5,12 +5,13 @@
 # The methods for these tests are defined in Base, as records are only for methods of Base and Core.
 
 using Test
-include("core.jl")
+# mutants.jl runs this file again and again, with a core that it has changed
+@isdefined(BorrowCoreTest) || include("core.jl")
 using .BorrowCoreTest
-load_core()
-include(joinpath(BorrowCoreTest.TREE, "contrib", "borrowck", "audit.jl"))
+isassigned(BorrowCoreTest.CORE) || load_core()
+@isdefined(BorrowAudit) || include(joinpath(BorrowCoreTest.TREE, "contrib", "borrowck", "audit.jl"))
 
-const BC = BorrowCoreTest.CORE[]
+@isdefined(BC) || const BC = BorrowCoreTest.CORE[]
 const BA = BorrowAudit
 @assert BA.BC === BC
 

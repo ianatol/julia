@@ -1,10 +1,12 @@
 # T2, second half, and T12: takes one condition of the core away and looks if a test notices it.
 #
-#     julia test/borrowck/core/mutants.jl [--list] [--files=tables,kinds,gate] [--only=gate.jl:81,kinds.jl:13] [--numbers=3,7] [--from=N] [--to=N] [--tests=kernel.jl] [--limit=SECONDS] [--dump=DIR] [--known] [--unknown]
+#     julia test/borrowck/core/mutants.jl [--list] [--files=tables,kinds,gate] [--only=gate.jl:81,kinds.jl:13] [--numbers=3,7] [--from=N] [--to=N] [--tests=kernel.jl] [--limit=SECONDS] [--every=N] [--dump=DIR] [--known] [--unknown]
 #
 # In `a && b` and `a || b` each side that is not a `return` is replaced by the value that makes it vanish. A condition of `if` is replaced by `true` and by `false`, and so is
 # a comparison that is returned or assigned with `&=`. In tables.jl the conditions of the entries are made weaker, and each function that has to be refused is removed.
 # `--files` can be any files of the core: `account` has the rules of the audit, and `verify` the lines of the validator.
+#
+# After each N changes (`--every`, 50 if it is not given) the tests run without a change, and "# fine" is printed. If they fail then, a change has left something behind, and what was said since the last "# fine" does not count.
 #
 # A change that no test notices is printed as "SURVIVES". The changes are made in this process, and the tests run in it again and again. With `--limit` the process
 # ends if a change needs more time of the processor, as some never end. mutants.sh goes on with the next one then, and tries what survives with further test files, each in a process of its own:
@@ -177,6 +179,7 @@ function main()
     start, stop = parse(Int, arg("from", "1")), parse(Int, arg("to", string(length(ms))))
     numbers = parse.(Int, split(arg("numbers", ""), ','; keepempty=false))
     limit, tests = parse(Int, arg("limit", "0")), split(arg("tests", "kernel.jl"), ',')
+    every = parse(Int, arg("every", "50"))
     if arg("dump", "") != ""
         for (i, m) in enumerate(ms)
             write(joinpath(arg("dump", ""), "$i.jl"), changed_text(m))
@@ -204,16 +207,18 @@ function main()
     function unchanged()
         r = invokelatest(run_tests, tests)
         r === nothing || error("the tests fail without a change: $r")
+        println("# fine"); flush(stdout)
     end
     # again later, to see that a run does not disturb the next one
     unchanged()
-    killed, known = 0, known_changes()
+    killed, tried, known = 0, 0, known_changes()
     for (i, m) in enumerate(ms)
         start <= i <= stop || continue
         isempty(numbers) || i in numbers || continue
         # the signal ends this process
         limit == 0 || set_limit(0)
-        i % 50 == 0 && unchanged()
+        tried > 0 && tried % every == 0 && unchanged()
+        tried += 1
         limit == 0 || set_limit(limit)
         println("# ", i); flush(stdout)
         t = time()
