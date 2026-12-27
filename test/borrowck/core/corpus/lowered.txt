@@ -1,0 +1,490 @@
+# What each body of LOWERED in lower_parts.jl becomes. `julia lower_parts.jl print` writes this again. It was read and compared with the table "What each statement
+# becomes" in interface.md, so a new text has to be read too.
+#
+# The first line of a function has its parameters: the variable, or `_`, then `!` for `:mut`, `~` for `:move`, `?` for a plain value, `:i` for a part of argument `i`, and `=i` for the
+# group. Then the result. `of:` has the statement (or minus the argument) for each variable. An operation has the variable for its result first, and then `@statement.case`.
+
+== values
+f1(_?, 1, 2) -> new
+  of: -2 -3 1 2 3 4 5
+  1: copy(3 1)@1 copy(4 3)@2 copy(5 1)@3 alloc(6)@4 alloc(7)@5 return 4 @8
+
+== a constant that can change
+f1(_?, 1, 2) -> new
+  of: -2 -3 1 2 0 0 0
+  1: alloc(5)@1 copy(3 5)@1 alloc(6)@2 copy(4 6)@2 alloc(7)@3 return 7 @3
+  shared_state@1: the global `OBJ` is an object that can be changed, and that everybody can reach
+  shared_state@2: a constant in the code is an object that can be changed, and that everybody can reach
+  shared_state@3: the global `OBJ` is an object that can be changed, and that everybody can reach
+
+== no return
+f1(_?, 1, 2)
+  of: -2 -3 1
+  1: copy(3 1)@1 throw @1
+
+== unreachable
+f1(_?, 1, 2)
+  of: -2 -3
+  1: throw @1
+
+== an empty block
+f1(_?, 1, 2) -> new
+  of: -2 -3
+  1: -> 2
+  2: -> 3
+  3: return 1 @2
+
+== forms
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3 4 5 6 7 8 9 10 11 12
+  1: alloc(3)@1 alloc(4)@2 alloc(5)@3 alloc(6)@4 alloc(7)@5 alloc(8)@6 alloc(9)@7 alloc(10)@8 alloc(11)@9 alloc(12)@10 alloc(13)@11 alloc(14)@12 return @13
+  unsupported@3: the statement `isdefined` has no meaning for the checker
+  unsupported@4: the statement `isdefined` has no meaning for the checker
+  unsupported@11: the statement `foreigncall` has no meaning for the checker
+  unsupported@12: the statement `foreigncall` has no meaning for the checker
+
+== tickets
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3 4 5 6 7
+  1: alloc(3)@1 alloc(4)@2 alloc(5)@3 alloc(6)@4 copy(7 1)@5 alloc(8)@6 alloc(9)@7 return @8
+  unsupported@1: a statement without a ticket
+  unsupported@2: a ticket that does not belong to this statement
+  unsupported@3: a ticket that does not belong to this statement
+  unsupported@4: a ticket that does not belong to this statement
+  unsupported@6: a ticket that does not belong to this statement
+  unsupported@7: a ticket that does not belong to this statement
+
+== parts
+f1(_?, 1, 2, _?) -> new
+  of: -2 -3 1 1 2 2 3 4 5 6 7 7 8 8 0 0 0
+  1: copy(3 1)@1 copy(4 2)@1 copy(5 3)@2 copy(6 4)@2 copy(7 6)@3 copy(8 5)@4 copy(15 5 6)@5 load(9 15)@5 copy(16 5 6)@6 load(10 16)@6 copy(11 7)@7 copy(12 7)@7 copy(13 1)@8 alloc(14)@8 copy(17 5 6)@9 return 17 @9
+
+== named fields
+f1(_?, 1, 2) -> new
+  of: -2 -3 1 1 2 4 5 6 7 7 7 8 8 9 9 0 0 0 0
+  1: copy(3 1)@1 copy(4 2)@1 copy(5 4)@2 copy(16 3 4)@4 load(6 16)@4 copy(17 3 4)@5 load(7 17)@5 copy(18 3 4)@6 load(8 18)@6 copy(9 3)@7 copy(10 4)@7 copy(11 1)@7 copy(12 9)@8 copy(13 10)@8 copy(14 9 10)@9 copy(15 9 10)@9 copy(19 9 10 11)@10 return 19 @10
+
+== one part
+f1(_?, 1, 2) -> new
+  of: -2 -3 1 2 4 4 4
+  1: copy(3 1)@1 load(4 3)@2 read(3)@3 load(7 1)@4 copy(5 7)@4 copy(6 7)@4 return 3 @5
+
+== no parts
+f1(_?, 1, 2)
+  of: -2 -3 1 2
+  1: copy(3 1 2)@1 alloc(4)@2 read(1)@4 return @6
+
+== fields of nothing
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3
+  1: alloc(3)@1 copy(4 3)@2 alloc(5)@3 return @5
+  unsupported@1: a field refers to something that the object does not refer to
+
+== new
+f1(_?, 1, 2)
+  of: -2 -3 1 2 4 4 5 5 6 6 7 8 9 11
+  1: alloc(3 1)@1 alloc(4)@2 read(1)@3 copy(5 1)@4 alloc(6)@4 alloc(7)@5 alloc(8)@5 alloc(9)@6 alloc(10)@6 alloc(11)@7 alloc(12)@8 alloc(13)@9 read(1)@10 read(2)@10 copy(14 1 2)@11 return @12
+  unsupported@5: the type of a new object is not known
+  unsupported@6: the type of a new object is not known
+  unsupported@7: the type of a new object is not known
+  unsupported@8: the type of a new object is not known
+  unsupported@9: the type of a new object is not known
+
+== splatnew
+f1(_?, 1, 2, 3)
+  of: -2 -3 -4 1 1 2 2 3 3 5 6 7 7
+  1: copy(4 1)@1 copy(5 2)@1 copy(6 4)@2 copy(7 5)@2 copy(8 3)@3 copy(9 3)@3 read(3)@4 alloc(10 4 5)@5 alloc(11 3)@6 alloc(12)@7 alloc(13)@7 read(4)@8 read(5)@8 return @9
+  unsupported@7: a new object with an unknown number of fields
+
+== comparisons
+f1(_?, 1, 2)
+  of: -2 -3 10
+  1: read(1)@1 read(2)@1 read(1)@2 read(1)@3 read(2)@3 read(1)@4 read(2)@4 read(1)@5 read(1)@6 read(1)@7 read(1)@8 read(1)@9 read(2)@9 read(1)@10 alloc(3)@10 read(1)@11 return @12
+
+== setfield!
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3 5 6 7 7 8 8 0
+  1: alloc(3)@1 store(3 1)@2 copy(4 1)@2 write(3)@3 alloc(5)@3 write(3)@4 alloc(6)@5 alloc(7)@6 copy(8 1)@7 copy(9 2)@7 copy(12 8 9)@8 store(3 12)@8 copy(10 8)@8 copy(11 9)@8 return @9
+  unsupported@5: a field of an unknown object is changed
+  unsupported@6: the function `setfield!` has no meaning for the checker
+
+== one of several
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3 6 7 8 9 10
+  1: copy(3 1)@1 copy(4 1 2)@2 copy(5 1)@3 read(1)@4 read(1)@5 alloc(6)@6 alloc(7)@7 alloc(8)@8 alloc(9)@9 alloc(10)@10 return @11
+  unsupported@7: the function `typeassert` has no meaning for the checker
+  unsupported@8: the function `ifelse` has no meaning for the checker
+  unsupported@9: the function `compilerbarrier` has no meaning for the checker
+  unsupported@10: the function `getfield` has no meaning for the checker
+
+== types
+f1(_?, 1, 2)
+  of: -2 -3 1 2 4 5 6 7 8 10 11
+  1: alloc(3)@1 alloc(4)@2 alloc(5)@4 alloc(6)@5 alloc(7)@6 copy(8 7)@7 alloc(9)@8 alloc(10)@10 copy(11 3)@11 return @13
+  unsupported@3: a ticket that does not belong to this statement
+  unsupported@6: the value of a global is not known
+  shared_state@8: a global is an object that can be changed, and that everybody can reach
+  unsupported@10: the function `swapfield!` has no meaning for the checker
+
+== intrinsics
+f1(_?, 1, 2)
+  of: -2 -3 2 5 6 7 9 10 11
+  1: alloc(3)@2 alloc(4)@5 alloc(5)@6 alloc(6)@7 alloc(7)@9 alloc(8)@10 alloc(9)@11 return @12
+  unsupported@3: an intrinsic function gets an object
+  unsupported@4: a ticket that does not belong to this statement
+  unsupported@5: a ticket that does not belong to this statement
+  unsupported@6: a ticket that does not belong to this statement
+  unsupported@7: a ticket that does not belong to this statement
+  unsupported@8: a ticket that does not belong to this statement
+  unsupported@9: a ticket that does not belong to this statement
+  unsupported@10: a ticket that does not belong to this statement
+  unsupported@11: a ticket that does not belong to this statement
+
+== getproperty
+f1(_?, 1, 2, _?)
+  of: -2 -3 1 2 3 4 5 6 7 8 0
+  1: alloc(11)@1 copy(3 11)@1 alloc(4)@2 alloc(5)@3 alloc(6)@4 alloc(7)@5 alloc(8)@6 alloc(9)@7 alloc(10)@8 return @9
+  shared_state@1: the global `OBJ` is an object that can be changed, and that everybody can reach
+  unsupported@3: a ticket that does not belong to this statement
+  unsupported@4: a ticket that does not belong to this statement
+  unsupported@5: a ticket that does not belong to this statement
+  unsupported@6: a ticket that does not belong to this statement
+  unsupported@7: a ticket that does not belong to this statement
+  unsupported@8: a ticket that does not belong to this statement
+
+== elements of tuples
+f1(_?, 1, 2, 3, _?, 4)
+  of: -2 -3 -4 -6 1 1 2 2 3 4 5 6 0
+  1: copy(5 1)@1 copy(6 2)@1 copy(7 5)@2 copy(8 6)@2 load(13 3)@3 copy(9 13 5 6)@3 alloc(10)@4 alloc(11)@5 alloc(12)@6 return @7
+  unsupported@5: the arguments of a call are not known
+  unsupported@6: a ticket that does not belong to this statement
+
+== an element that a tuple cannot have
+f1(_?, 1, _?)
+  of: -2 1
+  1: alloc(2)@1 return @2
+  unsupported@1: an element of a tuple refers to something that the tuple does not refer to
+
+== phi
+f1(_?, 1, 2) -> new
+  of: -2 -3 5 6 8
+  1: -> 2 3
+  2: copy(3 1)@5.2 alloc(4)@6.2 alloc(5)@8.2 -> 4
+  3: copy(3 2)@5.3 copy(4 2)@6.3 copy(5 1)@8.3 -> 4
+  4: return 3 @10
+
+== phi, two ways from one block
+f1(_?, 1, 2) -> new
+  of: -2 -3 3
+  1: -> 2 4
+  2: copy(3 2)@3.2 -> 3
+  3: return 3 @4
+  4: copy(3 1)@3.1 -> 3
+
+== a condition to the next block
+f1(_?, 1, 2) -> new
+  of: -2 -3 2
+  1: copy(3 1)@2.1 -> 2
+  2: return 3 @3
+
+== a condition that is no Bool
+f1(_?, 1, 2)
+  of: -2 -3
+  1: -> 2
+  2: return @2
+  unsupported@1: a condition is not a `Bool`
+
+== phis at once
+f1(_?, 1, 2) -> new
+  of: -2 -3 2 3 5 3 2 3
+  1: copy(3 1)@2.1 copy(4 2)@3.1 alloc(5)@5.1 -> 2
+  2: -> 3 4
+  3: return 3 @7
+  4: copy(6 4)@2.2 copy(7 3)@3.2 copy(8 4)@5.2 copy(3 6)@2.2 copy(4 7)@3.2 copy(5 8)@5.2 -> 2
+
+== phis one after the other
+f1(_?, 1, 2)
+  of: -2 -3 2 3
+  1: copy(3 1)@2.1 copy(4 2)@3.1 -> 2
+  2: -> 3 4
+  3: return @5
+  4: copy(3 2)@2.2 copy(4 2)@3.2 -> 2
+
+== a phi of parts
+f1(_?, 1, 2)
+  of: -2 -3 1 1 2 2 3 3 4 5 5 2 2 2 2 4
+  1: copy(3 1)@1 copy(4 2)@1 copy(5 3)@2.1 copy(6 4)@2.1 copy(7 3)@3.1 copy(8 4)@3.1 alloc(9)@4.1 alloc(10)@5.1 alloc(11)@5.1 -> 2
+  2: copy(12 5)@2.2 copy(13 6)@2.2 copy(14 5)@3.2 copy(15 6)@3.2 copy(16 9)@4.2 copy(5 12)@2.2 copy(6 13)@2.2 copy(7 14)@3.2 copy(8 15)@3.2 copy(9 16)@4.2 alloc(10)@5.2 alloc(11)@5.2 -> 2
+
+== a phi after a statement
+f1(_?, 1, 2)
+  of: -2 -3 1 2 4 5
+  1: copy(3 1)@1 -> 2
+  2: copy(5 1)@4 return @6
+
+== to a phi after a statement
+f1(_?, 1, 2)
+  of: -2 -3 3 4
+  1: -> 2 3
+  2: return @2
+  3: copy(3 1)@3 return @5
+
+== to the first block
+f1(_?, 1, 2)
+  of: -2 -3 1
+  1: -> 2
+  2: -> 3 4
+  3: copy(3 2)@1.2 -> 2
+  4: return @4
+
+== a condition to the first block
+f1(_?, 1, 2)
+  of: -2 -3
+  1: -> 2
+  2: -> 3 2
+  3: return @2
+
+== try
+f1(_?, 1, 2) -> new
+  of: -2 -3 1 3 7 8 10 10 12
+  1: copy(3 1)@1 -> 2
+  2 catch 4: copy(4 1)@3 copy(8 1)@4 alloc(8)@5 alloc(8)@6 alloc(5)@7 -> 5
+  3: return @9
+  4: copy(7 8)@10 alloc(9)@12 return 7 @13
+  5: copy(6 2)@8 -> 3
+
+== two for one
+f1(_?, _?, 3, 1:2, 2:2) -> new
+  of: -2 -2 -3 3 5 5 6 6 6 0
+  1: -> 2
+  2 catch 3: copy(6 1 2)@2 copy(9 1 2)@2 alloc(4)@3 -> 4
+  3: copy(5 6)@5 copy(7 9)@6 copy(8 9)@6 copy(10 7 8)@7 return 10 @7
+  4: return @4
+
+== a handler with a phi
+f1(_?, 1, 2)
+  of: -2 -3 1 3 5
+  1: -> 2
+  2 catch 3: alloc(4)@3 -> 4
+  3: return @7
+  4: return @4
+  unsupported@5: a handler that is reached in several ways
+
+== an empty last block
+f1(_?, 1, 2)
+  of: -2 -3 2 4
+  1: -> 2
+  2 catch 3: alloc(3)@2 -> 5
+  3: alloc(4)@4 -> 4
+  4: throw @0
+  5: -> 4
+
+== in a handler
+f1(_?, 1, 2)
+  of: -2 -3 3 4 6
+  1: -> 2
+  2 catch 4: copy(3 1)@3.2 -> 3
+  3 catch 4: alloc(4)@4 -> 5
+  4: alloc(5)@6 return @7
+  5: return @5
+
+== no handler
+f1(_?, 1, 2)
+  of: -2 -3 2 3
+  1: copy(3 1)@2 alloc(4)@3 return @4
+
+== read
+f1(_?, 1, 2)
+  of: -2 -3 1 3 4
+  1: read(1)@1.1 read(2)@1.1 read(1)@2.1 alloc(4)@3.1 copy(5 4)@4 return @6
+  unsupported@3: the type of a result is not known
+
+== release
+f1(_?, 1, 2)
+  of: -2 -3 2 3 4
+  1: release(1)@1.1 release(1)@3.1 alloc(4)@3.1 copy(5 4)@4 return @5
+
+== rows
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3 4 5 6 7 8 10 10 11 11 12 13 10
+  1: call2(3 _ 1 2)@1.1 call3(_ 1 2)@2.1 call3(_ 1 2)@3.1 alloc(5)@3.1 copy(6 5)@4 call4(_ 1 2)@5.1 alloc(8)@6.1 copy(9 8)@7 call5(10 _ 1 _)@8.1 call5(_ 1 _)@9.1 call2(17 _ 1 2)@10.1 copy(11 17)@10.1 copy(12 17)@10.1 copy(13 11)@11 copy(14 12)@11 call6(15 _ 1 2)@12.1 call5(16 _ 1 _)@13.1 return @14
+  unsupported@6: the type of a result is not known, but the signature of the function says that it is immutable
+f2(_?, 1!, 2!=2) -> 2 trusted row 3
+f3(_?, 1, 2~) trusted row 4
+f4(_?, 1, 2) trusted row 5
+f5(_?, 1~, _?) -> new trusted row 6
+f6(_?, 1~, 2?) -> new trusted row 6
+  unsupported@0: an argument of an audited method is of another kind than in its record
+
+== rows that are wrong
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3 4 5
+  1: alloc(3)@1.1 alloc(4)@2.1 alloc(5)@3.1 alloc(6)@4.1 alloc(7)@5.1 return @7
+  unsupported@1: the record of an audited method is not understood
+  unsupported@2: the record of an audited method contradicts itself
+  unsupported@3: a call of an audited method that is not in the table
+  unsupported@4: the number of arguments of a call is wrong
+  unsupported@5: the number of arguments of a call is wrong
+  unsupported@6: a call without a callee
+f2(_?, 1!, 2!=2) -> 2 trusted row 3
+
+== groups
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3 4
+  1: call2(3 _ 1 2 1)@1.1 alloc(4)@2.1 call3(5 _ _ 2 1)@3.1 call4(6 _ _ _ 1)@4.1 return @5
+  unsupported@2: a call of something that is not in the ledger
+f2(_?, 1, 2=2, 3!) -> 2 trusted row 9
+f3(_?, _?, 1, 2!) -> 3 trusted row 9
+f4(_?, _?, _?, 1!) -> new trusted row 9
+
+== cases
+f1(_?, 1, 2)
+  of: -2 -3 1
+  1: call2(3 _ 1 2)@1.1 read(1)@1.2 read(2)@1.2 call3(3 _ 1 2)@1.3 return @2
+f2(_?, 1!, 2!=2) -> 2 trusted row 3
+f3(_?, 1!, 2!=2) -> 2 trusted row 3
+
+== one method for two rows
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3
+  1: call2(3 _ 1 2)@1.1 alloc(4)@2.1 call2(5 _ 1 2)@3.1 return @4
+  unsupported@2: a call of something that is not in the ledger
+f2(_?, 1!, 2!=2) -> 2 trusted row 3
+
+== an unknown call
+f1(_?, 1, 2)
+  of: -2 -3 1
+  1: alloc(3)@1 return @2
+  unsupported@1: the arguments of a call are not known
+
+== an element
+f1(_?, 1, 2, _?, 3:4, 4:4)
+  of: -2 -3 -4 -4 1
+  1: alloc(5)@1.1 return @2
+  unsupported@1: the number of arguments of a call is wrong
+f2(_?, 1!, 2!=2) -> 2 trusted row 3
+
+== trusted
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3 4 5 6 7 8 9 10 11
+  1: call2(3 _ 1 2)@1.1 call3(_ 1 2)@2.1 alloc(5)@3.1 copy(6 5)@4 call4(7 _ 1 _)@5.1 call4(8 _ 1 _)@6.1 copy(9 8)@7 call5(10 _ 1 2)@8.1 alloc(11)@9.1 alloc(12)@10.1 call6(13 _ 1 2 _ 1)@11.1 call7(_ 1)@12.1 return @13
+  unsupported@3: the type of a result is not known, but the signature of the function says that it is immutable
+  signature@6: the result of `t_plain` refers to something, but the argument that its signature names does not
+  unsupported@9: a call of something that is not in the ledger
+  unsupported@10: a call of something that is not in the ledger
+f2(_?, 1!, 2!=2) -> 2 own trusted
+f3(_?, 1, 2) own trusted
+f4(_?, 1, _?) -> new own trusted
+f5(_?, 1, 2) -> new own trusted
+  signature@0: the signature has a mode for `x`, which is not the name of one argument
+f6(_?, 1, 2~, _?, 3~=3) -> new own trusted
+f7(_?, 1) -> new own trusted
+
+== a body
+f1(_?, 1, 2)
+  of: -2 -3 1 2 2 3 4 5 2
+  1: call2(3 _ 1 _ 2)@1.1 call2(9 _ 1 _ 2)@2.1 copy(4 9)@2.1 copy(5 9)@2.1 alloc(6)@3.1 call2(7 _ _ _ 2)@4.1 alloc(8)@5.1 return @6
+  unsupported@3: the number of arguments of a call is wrong
+  unsupported@5: a call of something that is not in the ledger
+f2(_?, 1, _?, 2) -> new
+  of: -2 -4
+  1: return 2 @1
+
+== a body without a result
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3
+  1: call2(_ 1 _ 2)@1.1 call2(_ 1 _ 2)@2.1 alloc(4)@2.1 copy(5 4)@3 return @4
+f2(_?, 1, _?, 2)
+  of: -2 -4 1
+  1: copy(3 1)@1 return @2
+
+== a body for parts
+f1(_?, 1, 2)
+  of: -2 -3 1 1 2 2 3 4 5 5 5 6 7 8 2 0 0
+  1: copy(3 1)@1 copy(4 2)@1 call2(15 _ _ 2 3 4)@2.1 copy(5 15)@2.1 copy(6 15)@2.1 call2(7 _ _ 2 1 1)@3.1 copy(16 5 6)@4.1 call2(8 _ _ 2 16 16)@4.1 copy(9 3)@5 copy(10 4)@5 copy(11 1)@5 call3(_ _ _ 9 10 11)@6.1 copy(17 3 4)@7.1 call3(_ _ _ 17 17 17)@7.1 call3(_ _ _ _ _ _)@8.1 return @9
+f2(_?, _?, 3, 1:2, 2:2) -> new
+  of: -2 -2 -3 0
+  1: copy(4 1 2)@1 return 4 @1
+f3(_?, _?, _?, 1:3, 2:3, 3:3)
+  of: -3 -3 -3
+  1: return @1
+
+== varargs
+f1(_?, 1, 2)
+  of: -2 -3 1 2 3 4 5 0
+  1: copy(8 2 1)@1.1 call2(3 _ 1 8)@1.1 call3(4 _ 1 _)@2.1 call4(5 _ 1 _)@3.1 alloc(6)@4.1 call2(7 _ 1 _)@5.1 return @6
+  unsupported@4: the number of arguments of a call is wrong
+f2(_?, 1, 2) -> new
+  of: -2 -3
+  1: return 2 @1
+f3(_?, 1, _?) -> new
+  of: -2
+  1: return 1 @1
+f4(_?, 1, _?) -> new
+  of: -2
+  1: return 1 @1
+
+== own
+f1(_?, 1!, 2) -> new own
+  of: -2 -3
+  1: return 1 @1
+f2(_?, 1!, 2) own
+  of: -2 -3
+  1: return @1
+f3(_?, 1~, 2) -> new own
+  of: -2 -3
+  1: return 1 @1
+f4(_?, 1~, 2) own
+  of: -2 -3
+  1: return @1
+f5(_?, 1, 2) -> 2 own
+  of: -2 -3
+  1: return 1 @1
+f6(_?, 1, 2) own
+  of: -2 -3
+  1: return @1
+f7(_?, _?, 1) -> new own
+  of: -3
+  1: return 1 @1
+  signature@0: the result cannot refer to `v`, which has no references
+f8(_?, _?, 1) own
+  of: -3
+  1: return @1
+f9(_?, 1, 2) -> new own
+  of: -2 -3
+  1: return 1 @1
+  signature@0: the signature says that the result is immutable, but its type does not
+f10(_?, 1, 2) own
+  of: -2 -3
+  1: return @1
+f11(_?, 1, 2) -> new own
+  of: -2 -3
+  1: return 1 @1
+  signature@0: `what` is not a mode for `v`
+f12(_?, 1!) own
+  of: -2
+  1: return @1
+  signature@0: the arguments of the method are not known
+f13(_?, 1!, 2) own
+  of: -2 -3
+  1: return @1
+
+== the end of a block
+f1(_?, 1, 2) -> new
+  of: -2 -3
+  1: -> 2 3
+  2: return 1 @2
+  3: return @3
+f2(_?, 1, 2)
+  of: -2 -3
+  1: -> 2 3
+  2: return @2
+  3: throw @3
+f3(_?, _?, 1)
+  of: -3 1
+  1: alloc(2)@1 return @2
+
+== the function has fields
+f1(_?, 3, 4, 1:1, 2:1) -> new
+  of: -1 -1 -2 -3 1 0
+  1: copy(5 1)@1 copy(6 1 2)@2 return 6 @2
