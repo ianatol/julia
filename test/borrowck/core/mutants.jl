@@ -192,7 +192,7 @@ function main()
         return println(join([i for i in (isempty(numbers) ? eachindex(ms) : numbers) if !haskey(known, label(ms[i]))], ","))
     end
     if "--known" in ARGS
-        labels, known = Set(label.(all_mutants(split(arg("files", "tables,kinds,gate,account,verify"), ',')))), known_changes()
+        labels, known = Set(label.(all_mutants(split(arg("files", "tables,kinds,gate,interface,account,records,lower,solve,verify"), ',')))), known_changes()
         foreach(k -> k in labels || println("there is no such change: ", k), sort!(collect(keys(known))))
         foreach(k -> isempty(known[k]) && println("no reason for ", k), sort!(collect(keys(known))))
         return println(length(known), " changes that no test can notice, of ", length(labels))

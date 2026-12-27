@@ -122,6 +122,14 @@ end
     @test BC.has_instance([key.mi], key.mi) && !BC.has_instance([other.mi], key.mi)
 end
 
+# What a C function gets matters for a trusted method alone. If one operand is known and the next one is not, the answer is no
+@testset "objects for C" begin
+    m = make("h(x) = 1\nall(x) = 0\n" * join(("struct T$i end\nall(::T$i) = $i" for i in 1:40), "\n") *
+        "\nf(@nospecialize(x::Integer)) = (ccall(:nothing_like_this, Cvoid, (Any,), all); 1)\ng(x::Int) = (ccall(:nothing_like_this, Cvoid, (Any, Any), h, all); 1)\nk(x::Int) = (ccall(:nothing_like_this, Cvoid, (Any, Any), h, h); 1)")
+    @test fine(walks(instance(m, :f, Int), false)) && says(walks(instance(m, :f, Int), true), "C function")
+    @test says(walks(instance(m, :g, Int), true), "C function") && fine(walks(instance(m, :k, Int), true))
+end
+
 @testset "too much code" begin
     n = BC.MAX_BODIES + 5
     m = make(join(("f$i(x) = f$(i + 1)(x)" for i in 1:n), "\n") * "\nf$(n + 1)(x) = 1")
@@ -197,6 +205,9 @@ end
     # something that has no method, but runs something
     @test unknown(reach(E(A(1), 1), true, Core.OpaqueClosure{Tuple{Int},Int})) && finds(reach(E(A(1), 1), false, Core.OpaqueClosure{Tuple{Int},Int}), 0)
     @test unknown(reach(E(A(1), 1), true, Core.Builtin)) && finds(reach(E(A(1), 1), false, Core.Builtin), 0)
+    # also if it is one of several
+    f1 = Union{typeof(Core.invokelatest),typeof(Core._apply_iterate)}
+    @test unknown(reach(E(A(1), 1), true, f1)) && finds(reach(E(A(1), 1), false, f1), 0)
     # a type that is not known
     V = Type{<:Integer}
     vague = "not known which one it is"
@@ -256,6 +267,12 @@ end
     limits(ts, by=user) = (invokelatest(BC.methods_limit, kernel(), by, ts), invokelatest(BC.account_limit, audit(instance(m, :user)), by, ts))
     @test limits(Any[T(get(m, :many)), Any]) == (16, 16) && limits(Any[T(get(m, :more)), Any]) == limits(kw(get(m, :more))) == (20, 20) && limits(kw(1, 2)) == (16, 16)
     @test limits(Any[T(get(m, :more)), Any, T(get(m, :many))]) == (20, 20)
+    # a module can ask for more. The macro only takes up to 4, but the expression can be written without it
+    for (n, limit) in ((3, 16), (30, 30))
+        asks = make("asks() = 1")
+        Core.eval(asks, Expr(:meta, :max_methods, n))
+        @test limits(Any[T(get(m, :many)), Any], only(methods(get(asks, :asks)))) == (limit, limit)
+    end
     matches(ts) = length(invokelatest(BC.inferred_matches, kernel(), user, ts))
     @test matches(Any[T(get(m, :many)), Any]) == 0 && matches(Any[T(get(m, :more)), Any]) == 20
 end
@@ -274,6 +291,60 @@ end
     end
 end
 
+# The audit alone: calls and tickets that the gate would have refused, so that no program gets that far
+@testset "the audit without the gate" begin
+    says_(w, x) = any(r -> occursin(x, r.text), w.found)
+    # a trusted method that calls something that is not allowed
+    m = make("$(P)promise(x) = x\n@eval bad(x::Int) = (\$(Expr(:meta, :own, :trusted, :why)); promise(x))\n@eval good(x::Int) = (\$(Expr(:meta, :own, :trusted, :why)); x)")
+    for (name, text) in (:bad => "A12", :good => nothing)
+        mi = instance(m, name, Int)
+        w, key = audit(mi), BC.FnKey(mi)
+        invokelatest(BC.account_claim!, w, key, 1, BC.Ticket(1, 1, BC.T_TRUSTED, 0, key), mi.def, key)
+        @test text === nothing ? isempty(w.found) : length(w.found) == 1 && says_(w, "A12 program: below a trusted method: ")
+    end
+    # with more cases than inference looks at, it uses what lookup says about all of them, and that is wrong here
+    m = make("h(x::Union{Nothing,S}, y::Vector{S}, z::Int8) where S = 1\nh(x, y, z) = 3")
+    h = get(m, :h)
+    for (Z, sure) in ((Int8, true), (Union{Int8,Int16}, false))
+        ts = Any[Union{Int8,Vector{Int}}, Union{Vector{Vector{Int}},Vector{Int8}}, Z]
+        fn = small_fn(Any[E(QuoteNode(h), A(1), A(2), A(3))], Any[Any]; argtypes=Any[Nothing, ts...])
+        w = audit(instance(m, :h, Int8, Vector{Int8}, Int8))
+        stmt = fn.ir.stmts.stmt[1]
+        cases = invokelatest(BC.account_cases, invokelatest(BC.account_types, invokelatest(BC.account_operands, fn.ir, stmt)))
+        tickets = BC.Ticket[BC.Ticket(1, n, BC.T_BODY, 0, BC.FnKey(instance(Tuple{c...}))) for (n, c) in enumerate(cases)]
+        invokelatest(BC.account_call!, w, fn, fn.ir, 1, stmt, tickets)
+        @test length(cases) == (sure ? 4 : 8) && says_(w, "not sure what can be called") == !sure && !says_(w, "further method")
+        # the gate says so itself
+        r = invokelatest(BC.authorize_call!, kernel(), fn, 1, stmt)
+        @test sure ? r isa Vector{BC.Ticket} && length(r) == 4 : r isa BC.Refusal && r.phrase === :cases
+    end
+    # the types of a method that lookup found
+    m = make("h(x::Int) = 1")
+    match(sig, spec, covers) = BC.account_right(sig, C.MethodMatch(spec, Core.svec(), only(methods(get(m, :h))), covers))
+    H = typeof(get(m, :h))
+    small, large, other = Tuple{H,Int}, Tuple{H,Union{Int,Char}}, Tuple{H,Char}
+    @test match(small, small, true) && match(large, small, false) && !match(large, Union{}, true) && !match(large, Union{}, false)
+    # the same question for a call in the method of a row
+    for (T, right) in (("Tuple{Any, Union{Int8, Pair{Int,T}},Any} where T", false), ("Tuple{Int,Int8,Vector{Int}}", true))
+        m = make("h(x::Tuple{S,Any,Vector{S}}) where S = 1\nconst X = $T")
+        mi = instance(m, :h, Tuple{Int,Int8,Vector{Int}})
+        row = invokelatest(BC.mkrow, 1, mi.def, Tuple{typeof(get(m, :h)),Any}, BC.L_READ, (:borrow,), :static)
+        ir = small_fn(Any[E(QuoteNode(get(m, :h)), A(1))], Any[Any]; argtypes=Any[Nothing, get(m, :X)]).ir
+        what = invokelatest(BC.account_row_call!, audit(mi), row, mi.def, ir, ir.stmts.stmt[1], IdDict{Tuple{Int,C.MethodInstance},Nothing}(), Tuple{BC.Row,C.MethodInstance}[], BC.FnKey(mi))
+        @test right ? what == "" : occursin("not sure what can be called", what)
+    end
+    # which code calls which, for the search for recursions
+    m = make("a(x) = b(x)\nb(x) = x")
+    mi = instance(m, :a, Int)
+    for trusted in (false, true)
+        K, w = kernel(), audit(mi)
+        invokelatest(BC.walk_code, K, mi, trusted); invokelatest(BC.account_reach, w, mi, trusted)
+        trusted && @test w.calls == [(BC.FnKey(mi), BC.FnKey(instance(m, :b, Int)))] && K.calls == [(mi, instance(m, :b, Int))]
+    end
+    # builtin functions that run no code, in each of the lists
+    @test all(invokelatest(BC.account_runs_nothing, f) for f in (isa, Core.memorynew, Core.swapfield!, Core.memoryrefunset!)) && !any(invokelatest(BC.account_runs_nothing, f) for f in (Core._apply_iterate, Core.modifyfield!, Core.invoke))
+end
+
 @testset "one code for `Union{}` and other types" begin
     m = make("h(x) = 1\nk(x::Type{T}) where T = 1\nv(xs...) = 1")
     larger(name, ts...) = (mi = instance(m, name, ts...); t = C.MethodInstance[]; (invokelatest(BC.add_widened!, t, mi), length(t), invokelatest(BC.account_larger, mi)))
@@ -283,6 +354,8 @@ end
     @test r[1] isa String && r[3] isa String
     r = larger(:v, ntuple(Returns(Int), 15)...)
     @test r[1] === nothing && r[2] == 1 && r[3] isa C.MethodInstance
+    # also if it is the method where the walk starts
+    @test all(t -> says(walks(instance(m, :h, none), t), "an argument is `Union{}`", "one code for `Union{}` and other types"), (true, false))
 end
 
 @testset "a type parameter" begin
@@ -298,7 +371,7 @@ end
     for (t, want) in ps
         @test (t, BC.is_any_type(t), BC.account_parameter_type(t)) == (t, want, want)
     end
-    @test !BC.is_any_type(Type{T} where T<:deep)
+    @test !BC.is_any_type(Type{T} where T<:deep) && !BC.account_parameter_type(Type{T} where T<:Tuple{ntuple(Returns(Int), 1100)...})
     @test !BC.has_type_of_type(Vararg) && !BC.has_type_of_type(Vararg{Int}) && BC.has_type_of_type(Vararg{Type{Int}})
 end
 

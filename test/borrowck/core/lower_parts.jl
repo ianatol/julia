@@ -139,7 +139,7 @@ v_(x) = x == 0 ? "_" : string(x)
 mode_(m) = m === BC.MODE_B ? "" : m === BC.MODE_M ? "!" : m === BC.MODE_V ? "~" : "?"
 function text(c, order)
     io = IOBuffer()
-    print(io, "f", c.number, "(", join((v_(c.params[i]) * mode_(c.mode[i]) * (c.origin[i] == i ? "" : ":$(c.origin[i])") * (c.group[i] in (i, 0) ? "" : "=$(c.group[i])") for i in eachindex(c.params)), ", "), ")")
+    print(io, "f", c.number, "(", join((v_(c.params[i]) * mode_(c.mode[i]) * (c.origin[i] == i ? "" : ":$(c.origin[i])") * (c.group[i] == (c.params[i] == 0 ? 0 : i) ? "" : "=$(c.group[i])") for i in eachindex(c.params)), ", "), ")")
     c.ret == BC.RET_NONE || print(io, " -> ", c.ret == BC.RET_NEW ? "new" : c.ret)
     c.annotated && print(io, " own")
     c.status === :checked || print(io, " ", c.status)
@@ -175,10 +175,14 @@ function phi_hole(edges, values, hole)
     return PHI(Int32[edges...], v)
 end
 
+phic_hole(x) = (v = Vector{Any}(undef, 2); v[2] = x; Core.PhiCNode(v))
+
 const LOWERED = Any[
     # what is no call
     "values" => body([(A(2), VI), (S(1), VI), (Core.PiNode(A(2), VI), VI), (Core.PiNode(1, Int), Any), (E(:static_parameter, 1), Any), (E(:boundscheck, true), Bool), (nothing, Nothing), r(S(2))]),
     "a constant that can change" => body([(G(@__MODULE__, :OBJ), Base.RefValue{Int}), (QuoteNode(OBJ), Any), r(G(@__MODULE__, :OBJ))]),
+    "nothing" => body([(nothing, Any), (nothing, VI), ret0]),
+    "a method of Base" => body([(Core.PiNode(A(2), VI), VI), ret0]; key_=key(copy, VI), args=Any[VI]),
     "no return" => body([(A(2), VI)]),
     "unreachable" => body([(Core.ReturnNode(), Any)]),
     "an empty block" => body([(GO(2), Any)], [], [r(A(2))]),
@@ -225,6 +229,7 @@ const LOWERED = Any[
     "to the first block" => body([(phi((2,), (A(3),)), VI), (IFN(true, 3), Any)], [(GO(1), Any)], [ret0]),
     "a condition to the first block" => body([(IFN(true, 1), Any)], [ret0]),
     "try" => body([(A(2), VI), (Core.EnterNode(4), Any)], [(A(2), VI), (Core.UpsilonNode(A(2)), Any), (Core.UpsilonNode(1), Any), (Core.UpsilonNode(), Any), (E(:leave, S(2)), Any), (A(3), VI)], [ret0], [(Core.PhiCNode(Any[S(4), S(5), S(6)]), Any), (Core.PhiCNode(Any[S(5)]), Int), (E(:pop_exception, S(2)), Any), r(S(10))]),
+    "a value that is not set" => body([(Core.EnterNode(3), Any)], [(Core.UpsilonNode(A(2)), Any), (E(:leave, S(1)), Any), ret0], [(phic_hole(S(2)), VI), (Core.PhiCNode(Any[1, S(2)]), VI), ret0]),
     "two for one" => body([(Core.EnterNode(3), Any)], [(Core.UpsilonNode(A(2)), Any), (E(:leave, S(1)), Any), ret0], [(Core.PhiCNode(Any[S(2)]), VI), (Core.PhiCNode(Any[S(2)]), T2), r(S(6))]; args=Any[T2, VI]),
     "a handler with a phi" => body([(phi((), ()), VI), (Core.EnterNode(3), Any)], [(E(:leave, S(2)), Any), ret0], [(phi((1,), (A(2),)), VI), (nothing, Nothing), ret0]),
     "an empty last block" => body([(Core.EnterNode(3), Any)], [(E(:leave, S(1)), Any), (GO(4), Any)], [(E(:pop_exception, S(1)), Any)], []),
@@ -252,6 +257,7 @@ const LOWERED = Any[
         body([r(A(2))]; args=Any[Two, VI], key_=key(f2, Two, VI)), body([r(1)]; args=Any[Int, Deep], key_=key(f2, Int, Deep))],
     "varargs" => [body([(call(fva, A(2), A(3), 1, A(2)), VI, body_(fva, VI, VI, Int, VI)), (call(fva, A(2)), VI, body_(fva, VI)), (call(fva, A(2), 1), VI, body_(fva, VI, Int)), (call(fva), VI, body_(fva, VI)), (call(fva, A(2), 1), VI, body_(fva, VI, VI, Int, VI)), ret0]),
         body([r(A(3))]; args=Any[VI, Tuple{VI,Int,VI}], key_=key(fva, VI, VI, Int, VI)), body([r(A(2))]; args=Any[VI, Tuple{}], key_=key(fva, VI)), body([r(A(2))]; args=Any[VI, Tuple{Int}], key_=key(fva, VI, Int))],
+    "varargs after parts" => body([ret0]; args=Any[T2, Tuple{VI,VI}], key_=key(fva, T2, VI, VI)),
     # bodies with a signature
     "own" => [body([r(A(2))]; key_=key(o_none, VI, VI)), body([ret0]; key_=key(o_none, VI, VI)), body([r(A(2))]; key_=key(o_new, VI, VI)), body([ret0]; key_=key(o_new, VI, VI)), body([r(A(2))]; key_=key(o_v, VI, VI)), body([ret0]; key_=key(o_v, VI, VI)), body([r(A(3))]; key_=key(o_v, Int, VI), args=Any[Int, VI]),
         body([ret0]; key_=key(o_v, Int, VI), args=Any[Int, VI]), body([r(A(2))]; key_=key(o_static, VI, VI)), body([ret0]; key_=key(o_static, VI, VI)), body([r(A(2))]; key_=key(o_wrong, VI, VI)), body([ret0]; key_=key(o_none, VI, VI), args=Any[VI]), body([ret0]; key_=key(o_none, Two, VI), args=Any[Two, VI])],

@@ -112,6 +112,20 @@ end
     end
     pair("a handler", "f, ()", bad * "@borrowck h(x::Tuple{Type{T},Any}) where T = (try; T; 1; catch; BAD(); end)\n@borrowck f() = h((Int, 1))", bad * "@borrowck h(x::Type{T}) where T = (try; T; 1; catch; 2; end)\n@borrowck f() = h(Int)")
     pair("it is known that there is none", "f, ()", bad * "@borrowck h(x::Union{Nothing,T}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h(nothing)", bad * "@borrowck h(x::Union{Nothing,T}) where T = @isdefined(T) ? 7 : 8\n@borrowck f() = h(nothing)")
+    # Broken: the program is accepted, but an error comes out of `f`, which catches all of them. `(Int, 1)` is a `Tuple{DataType,Int}` and has no `T`, but inference says that `h` does not throw.
+    # `hides_type` looks for this, but it only finds a `Type{T}` that is a `DataType`, which none is any more. If all types of the call are known, it is found in another way
+    h(sig) = """
+        mutable struct Any1; t::Any; end
+        const HIDDEN = Any1((Int, 1))
+        @noinline h($sig) where T = (Core.donotdelete(T); 1)
+        h(x) = 5
+        @own trusted=because g(x::Int) = h(HIDDEN.t)
+        @borrowck f(x::Int) = (try; return g(x); catch; return 2; end)
+        """
+    mi = load_case(Case("attack", :may, 1, "f, (Int,)", Symbol[], "", h("x::Tuple{Type{T},Any}")))
+    @test_throws UndefVarError invokelatest(invokelatest(getglobal, mi.def.module, :f), 1)
+    @test_broken run_check(mi, core_table()).status === :refused
+    @test attack(h("x::Tuple{T,Any}"), "f, (Int,)").status === :accepted
 end
 
 # Inference replaces the types in a recursion by larger ones to come to an end, also if they get smaller each time but another method lies between

@@ -286,7 +286,7 @@ account.jl account_rest!: [b.retidx >= 1] -> true
 gate.jl walk_code: done <= MAX_BODIES -> true
     Only without the variable `KERNEL_MUTANTS` walk_parts.jl looks at so much code that it needs this ("too much code"), as it takes long. A process of its own notices the change.
 gate.jl walk_code: Base.isdefined(m, :source) -> true
-    Implied: only a generated method has no field `source`, and the condition before takes those.
+    Implied: only generated methods, builtin functions and opaque closures have a method without the field `source`. The condition before takes the first, and the walk refuses a call of the others.
 gate.jl splatted_types: [isvarargtype(p)] -> true
     Implied: `unwrapva` gives back a type that is no `Vararg`.
 gate.jl has_type_of_type: t === Any -> false
@@ -295,8 +295,6 @@ gate.jl has_type_of_type: has_type_of_type(t.var, depth + 1) -> false
     Implied: a variable that does not occur in the body makes no `UnionAll`, and the walk of the body looks at its bounds too.
 gate.jl reached_case!: f isa Type -> true
     Implied: the first type of a call is the type of the function, and never a `Vararg`.
-gate.jl methods_limit: [limit === nothing] -> true
-    Implied: a module can only ask for 1 to 4 methods (`Base.Experimental.@max_methods`), and 16 is the smallest limit here.
 gate.jl surely_matched: match.spec_types === sig -> false
     Implied: `meets` says yes if the claim is one of the two types.
 gate.jl growing_recursion: j in edges[i] -> false
@@ -395,3 +393,127 @@ interface.jl same_with_exceptions: [f isa GlobalRef] -> true
     It would throw an error for a variable that is called, which refuses the body, as a function that is not known does.
 interface.jl same_with_exceptions: [f isa GlobalRef] -> false
     Lowering puts each function that is called in a statement of its own, so it is never a `GlobalRef` in the call.
+records.jl record_value: T === typeof(()) -> false
+    Implied: the type of `()` is a tuple type too.
+records.jl record_module_access: known -> true
+    Implied: of something that is not known, the value is `nothing`.
+records.jl record_bad_operand: known -> true
+    Implied: of something that is not known, the value is `nothing`.
+records.jl record_needs_reason: known -> true
+    Implied: of something that is not known, the value is `nothing`.
+records.jl record_show: known -> true
+    Implied: of something that is not known, the value is `nothing`.
+records.jl record_show: name_known -> true
+    Implied: of something that is not known, the value is `nothing`.
+records.jl record_promise_names: [i <= length(RECORD_PROMISES)] -> true
+    Implied: there is a name for each promise.
+records.jl record_collect_globals!: ref === nothing -> false
+    Implied: `nothing` is nothing in which a global could be.
+records.jl record_collect_env!: known -> true
+    Implied: of something that is not known, the value is `nothing`.
+records.jl record_from_expr: ex.args[1] isa Symbol -> true
+    Implied: only symbols are keys of `RECORD_KEYS`.
+records.jl RecordIndex: [m isa Method] -> true
+    Implied: only methods are visited.
+records.jl record_find: isempty(full) -> true
+    It only saves time: the key would be made again.
+records.jl record_constant: Base.isdefined(ref.mod, ref.name) -> true
+    Implied: a constant without a value is not `isconst`.
+records.jl record_types: record_error("`types` is not the type of a call") -> false
+    Implied: `record_operands` refuses the same, with the same words.
+records.jl record_types: types <: Tuple -> true
+    Implied: `record_operands` refuses the same, with the same words.
+records.jl record_types: types !== Union{} -> true
+    Implied: `record_operands` refuses the same, with the same words.
+records.jl record_maker: T isa Type -> true
+    Implied: `unwrap_unionall` of a value that is no type gives it back, and it is no `DataType`.
+records.jl record_cross: st.record.kind === :needs -> false
+    Implied: `needs` has the id 0, and all others a positive one.
+records.jl record_cross: other.record.kind === :needs -> false
+    Implied: `needs` has the id 0, and all others a positive one.
+records.jl record_cross: item isa Row -> true
+    Implied: only records for rows have methods in `below`.
+records.jl record_table: isempty(records) -> false
+    It only saves time: a table without records is made.
+records.jl record_table: [r.kind === :needs] -> false
+    Implied: `needs` has no `id`, so `record_get` throws an error, and 0 stays.
+records.jl record_table: rethrow() -> true
+    Only for an interrupt by the user.
+records.jl record_table: [item isa Need] -> true
+    Implied: a record that is right makes a row, a maker or a `Need`, and the other two come before.
+solve.jl is_fixed: c.status === :trusted -> false
+    Implied: a trusted function has no blocks, and no parameters for parts of an argument, so nothing would change its regions.
+solve.jl join!: c.ret = p -> true
+    Implied: `result_regions!` sets it again from the values that are returned.
+solve.jl call_regions!: g == 0 -> false
+    Implied: a variable for a parameter without one is the violation `unsupported`, whatever the regions are.
+solve.jl call_regions!: callee.mode[i] >= MODE_M -> true
+    Implied: no region has a mode below `MODE_B`.
+solve.jl call_regions!: is_fixed(callee) -> false
+    Implied: a function whose signature is fixed has no parameters for parts of an argument.
+solve.jl call_regions!: callee.group[i] != callee.group[j] -> true
+    Implied: `join!` does nothing if it is one region already.
+solve.jl result_regions!: b.term === TERM_RET -> true
+    Implied: only `TERM_RET` has a `retv`.
+solve.jl result_regions!: !is_fixed(c) -> true
+    Implied: `v` is only set if the signature is not fixed.
+solve.jl report!: v.rule === rule -> true
+    Implied: the same text always has the same rule.
+solve.jl need_same!: p == 0 || q == 0 -> false
+    Implied: `join!` made one region of the two, unless both have a parameter.
+solve.jl need_same!: p == 0 -> false
+    Implied: `join!` made one region of the two, unless both have a parameter.
+solve.jl need_same!: q == 0 -> false
+    Implied: `join!` made one region of the two, unless both have a parameter.
+solve.jl check_call!: mode >= MODE_M -> true
+    Implied: every region with a parameter has at least `MODE_B`.
+solve.jl check_function!: b.term === TERM_RET -> true
+    Implied: only `TERM_RET` has a `retv`.
+solve.jl work_after!: [s.changed] -> false
+    Implied: regions of a callee only change if two of its parameters become one region, and then its signature changes too. For the function itself, `solve!` looks at `changed` before.
+lower.jl count_parts: t isa DataType -> true
+    Implied: only a `DataType` is `isconcretetype`.
+lower.jl count_parts: !isprimitivetype(t) -> true
+    Implied: a primitive type has no fields, and the result is 1 as well.
+lower.jl whole!: x isa Parts -> true
+    Implied: the only variable of a value without parts is the value.
+lower.jl whole!: length(vs) <= 1 -> false
+    Implied: `Parts` have at least two variables (`has_parts`).
+lower.jl whole!: [isempty(vs)] -> true
+    Implied: `Parts` have at least two variables (`has_parts`).
+lower.jl whole!: [isempty(vs)] -> false
+    Implied: `Parts` have at least two variables (`has_parts`).
+lower.jl handler_block: [st.handlers === nothing] -> false
+    Implied: `gethandler(nothing, idx)` is `nothing`.
+lower.jl phis!: D === 0 -> false
+    Implied: if the result of a phi node is plain or shared, so are all its values.
+lower.jl new!: t isa DataType -> true
+    Implied: only a `DataType` is `isconcretetype`.
+lower.jl builtin!: f === getglobal -> true
+    The first of two such changes, the other one is noticed. Implied: the results of the other three are types and numbers, which are not tracked.
+lower.jl field_number: name isa Symbol -> true
+    Implied: no field has a name that is no `Symbol`.
+lower.jl arguments!: c.params[n] == 0 -> false
+    Implied: a tuple of plain values is plain, so `rest` is empty.
+solve.jl variable_name: s > length(ir.stmts) -> false
+    Implied: `assigned_name` finds nothing for a statement that `codelocs` does not have.
+lower.jl row_function: j == i -> false
+    Implied: with `j == i`, the two groups that are compared are the same.
+lower.jl lower!: stmt === nothing -> false
+    The first of two such changes, the other one is noticed. Implied: the next line gives `nothing` no value either, and it has no operands.
+account.jl account_right: match.fully_covers -> true
+    Implied by `meets`: if the types are those of the call, nothing is missing.
+account.jl account_reach: haskey(seen, (k, true)) -> false
+    It only saves time: the same code would be looked at again, with fewer questions.
+account.jl account_reach: isdefined(m, :source) -> true
+    Implied: only generated methods, builtin functions and opaque closures have a method without the field `source`. The condition before takes the first, and the walk refuses a call of the others.
+account.jl account_splat: [isvarargtype(e)] -> true
+    Implied: `unwrapva` gives back a type that is no `Vararg`.
+account.jl account_reach_call!: f isa Builtin -> true
+    The first of two such changes, the other one is noticed. Implied: the lists that `account_runs_nothing` looks at only have builtin functions.
+account.jl account_reach_call!: [isvarargtype(t)] -> true
+    Implied: `unwrapva` gives back a type that is no `Vararg`.
+account.jl account_parameter_type: x isa DataType -> true
+    Implied: a type that is no variable, `UnionAll`, `Union`, `Vararg` or `Type{T}` is a `DataType`, and those come before.
+account.jl account_recursion!: length(many[m]) > 1 -> true
+    It only saves time: with one instance, no other one can be found.

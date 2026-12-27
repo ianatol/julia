@@ -17,6 +17,16 @@ f1(_?, 1, 2) -> new
   shared_state@2: a constant in the code is an object that can be changed, and that everybody can reach
   shared_state@3: the global `OBJ` is an object that can be changed, and that everybody can reach
 
+== nothing
+f1(_?, 1, 2)
+  of: -2 -3
+  1: return @3
+
+== a method of Base
+f1(_?, 1) library
+  of: -2 1
+  1: copy(2 1)@1 return @2
+
 == no return
 f1(_?, 1, 2)
   of: -2 -3 1
@@ -253,6 +263,14 @@ f1(_?, 1, 2) -> new
   4: copy(7 8)@10 alloc(9)@12 return 7 @13
   5: copy(6 2)@8 -> 3
 
+== a value that is not set
+f1(_?, 1, 2)
+  of: -2 -3 3 5 5 6 6
+  1: -> 2
+  2 catch 3: copy(5 1)@2 copy(7 1)@2 alloc(3)@3 -> 4
+  3: copy(4 5)@5 copy(6 7)@6 return @7
+  4: return @4
+
 == two for one
 f1(_?, _?, 3, 1:2, 2:2) -> new
   of: -2 -2 -3 3 5 5 6 6 6 0
@@ -423,6 +441,11 @@ f3(_?, 1, _?) -> new
 f4(_?, 1, _?) -> new
   of: -2
   1: return 1 @1
+
+== varargs after parts
+f1(_?, _?, 3, 1:2, 2:2)
+  of: -2 -2 -3
+  1: return @1
 
 == own
 f1(_?, 1!, 2) -> new own
