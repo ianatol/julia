@@ -93,14 +93,15 @@ end
 @testset "statements in a `try`" begin
     m = make("""
         plain(x) = x + 1
-        try_(x) = try; x + 1; catch; 2; end
-        @noinline below(x) = (try; Base.donotdelete(x); catch; Base.donotdelete(x); end; nothing)
+        any(x) = Base.inferencebarrier(x)
+        try_(x) = try; any(x) + 1; catch; 2; end
+        @noinline below(x) = (try; any(x) + 1; catch; Base.donotdelete(x); end; nothing)
         @noinline calls(x) = below(x)
         calls2(x) = calls(x)
         """)
-    for (name, want) in ((:plain, false), (:try_, true), (:calls2, false))
+    for name in (:plain, :try_, :calls2)
         ir, K = infer(m, name, Int)
-        @test (name, ir !== nothing, K.handler[], K.native.handler[]) == (name, true, want, false)
+        @test (name, ir !== nothing) == (name, true)
     end
 end
 
@@ -110,13 +111,38 @@ end
         deep(n::Int) = n <= 0 ? 0 : 1 + deep(n - 1)
         any(x) = Base.inferencebarrier(x)       # so that the exception has the same type for both, `Any`
         # The compiler takes `deep(n)` for something that throws nothing, so it leaves out each handler. (There are calls of `throw`, as otherwise there would be no code that uses the exception.)
+        may() = (Base.inferencebarrier(false)::Bool && throw(Base.inferencebarrier(1)); nothing)  # can throw, also for the compiler
         a(n) = try; deep(n); catch; 2; end
-        a_number(n) = (z = 1; try; deep(n); catch; z = 2; end; z)
-        a_type(n) = (z = 1; try; deep(n); catch; z = "a"; end; z)
-        a_type_inside(n) = (z = 1; try; deep(n); catch; z = "a"; end; Base.donotdelete(z); 1)
-        a_result(n) = try; deep(n); catch; "a"; end
-        a_symbol(n) = (z = :a; try; deep(n); catch; z = :b; end; Base.donotdelete(z); 1)
-        a_pointer(n) = (z = Ptr{Int}(0); try; deep(n); catch; z = Ptr{Int}(8); end; Base.donotdelete(z); 1)
+        a_right(n) = try; may(); deep(n); catch; 2; end
+        a_empty(n) = (try; deep(n); catch; end; n)
+        a_finally(n) = (try; try; deep(n); finally; Base.donotdelete(1); end; catch; end; 1)
+        # What the variable is after the exception. For the compiler the call that throws nothing can be left out of it, but then it has a wrong idea of `z`: of its type, its value, or if it has one
+        a_number(n) = (z = 1; try; may(); z = 2; deep(n); z = 1; may(); catch; return z; end; 0)
+        a_number_right(n) = (z = n; try; may(); z = n + 1; deep(n); z = n; may(); catch; return z; end; 0)
+        # the compiler is right about these calls, but it might not be
+        a_number_varies(n) = (z = 1; try; may(); z = 2; may(); deep(n); z = 1; may(); catch; return z; end; 0)
+        a_undefined_varies(n) = (local z; try; may(); deep(n); z = 1; may(); z = 2; catch; return z; end; 0)
+        a_number_dead(n) = (z = 1; try; may(); z = 2; deep(n); z = 1; may(); catch; return 5; end; 0)
+        a_after(n) = (z = 1; try; may(); z = 2; deep(n); z = 1; may(); catch; end; z)
+        a_after_right(n) = (z = 1; try; may(); z = 2; deep(n); z = 1; may(); catch; end; z = n; z)
+        a_type(n) = (z = 1; try; may(); z = "a"; deep(n); z = 1; may(); catch; return z; end; 0)
+        a_symbol(n) = (z = :a; try; may(); z = :b; deep(n); z = :a; may(); catch; return z; end; :a)
+        a_pointer(n) = (z = Ptr{Int}(0); try; may(); z = Ptr{Int}(8); deep(n); z = Ptr{Int}(0); may(); catch; return z; end; z)
+        a_undefined(n) = (local z; try; deep(n); z = 1; may(); z = 2; catch; return z; end; 0)
+        a_undefined_right(n) = (local z; try; may(); deep(n); z = 1; may(); z = 2; catch; return 0; end; z)
+        a_isdefined(n) = (local z; try; deep(n); z = 1; may(); z = 2; catch; return @isdefined(z); end; true)
+        # a variable that is an operand, and only its type at this place is wrong: `getindex` gives an `Int` in both cases
+        struct S; x::Union{Int,Vector{Int}}; end
+        a_operand(n, s=S(n)) = (x = s.x; try; x isa Int ? deep(n) : may(); catch; return x[1]; end; 0)
+        # the code that is inferred for the constants of a call
+        hidden(m, n) = (x = [n]; try; m == 1 ? deep(n) : may(); catch; return n; end; x)
+        a_constant(n) = (x = hidden(1, n); x isa Int ? x : x[1])
+        a_constant2(n) = a_constant3(1, n)
+        a_constant3(m, n) = (x = hidden(m, n); x isa Int ? x : x[1])
+        a_constant_right(n) = (x = hidden(2, n); x isa Int ? x : x[1])
+        # the result of a test of the exception, as a value
+        a_test(n) = try; n > 1 && throw(E1()); deep(n); catch e; b = e isa E1; Base.donotdelete(b); 4; end
+        a_test_or(n) = try; n > 1 && throw(E1()); deep(n); catch e; b = e isa E1 || n > 5; b ? 3 : 4; end
         use(n, y) = (try; n > 1 && throw(E1()); catch e; e isa E1 && return 3; end; Base.donotdelete(y); 1)
         use_isa(n) = try; n > 1 && throw(E1()); 1; catch e; Base.isa(e, E1) ? 3 : 4; end
         @eval use_isa2(n) = try; n > 1 && throw(E1()); 1; catch e; \$(isa)(e, E1) ? 3 : 4; end
@@ -134,13 +160,26 @@ end
         # through other variables, one of them in a loop where the use stands first
         use_slot(n) = (x = 1; try; n > 1 && throw(any(E1())); catch e; x = e; end; y = x; Base.donotdelete(y); 1)
         use_loop(n) = (a = b = 1; while n > 0; Base.donotdelete(b); b = a; try; n > 1 && throw(any(E1())); catch e; a = e; end; n -= 1; end; 1)
+        # the same with an exception that the compiler knows
+        use_call1(n) = try; n > 1 && throw(E1()); 1; catch e; e(1); 1; end
+        use_tuple1(n) = try; n > 1 && throw(E1()); 1; catch e; Base.donotdelete((e, 1)); 1; end
+        @eval use_new1(n) = try; n > 1 && throw(E1()); 1; catch e; Base.donotdelete(\$(Expr(:new, :(Some{Any}), :e))); 1; end
+        use_return1(n) = try; n > 1 && throw(E1()); any(1); catch e; return e; end
+        use_assign1(n) = (try; n > 1 && throw(E1()); catch e; y = any(e); Base.donotdelete(y); end; 1)
+        use_slot1(n) = (x = 1; try; n > 1 && throw(E1()); catch e; x = e; end; y = x; Base.donotdelete(y); 1)
+        use_loop1(n) = (a = b = 1; while n > 0; Base.donotdelete(b); b = a; try; n > 1 && throw(E1()); catch e; a = e; end; n -= 1; end; 1)
         # a `try` without a statement: inference does not look at its handler. If there is something to compare, this is refused
         two(n) = (try; deep(n); catch; end; try; catch; Base.donotdelete(1); end; 1)
         no_statement(n) = (try; catch; Base.donotdelete(1); end; 1)
         """)
-    for (name, fine) in ((:a, true), (:a_number, true), (:a_type, false), (:a_type_inside, false), (:a_result, false), (:a_symbol, false), (:a_pointer, false), (:use_isa, true), (:use_isa2, true), (:use_isa3, true),
-                         (:use_typeof, false), (:use_typeof2, true), (:use_throw, true), (:use_rethrow, true), (:use_same, false), (:use_call, false), (:use_tuple, false), (:use_new, false), (:use_return, false), (:use_assign, false), (:use_slot, false),
-                         (:use_loop, false), (:no_statement, true), (:two, false))
+    for (name, fine) in ((:a, false), (:a_right, true), (:a_empty, false), (:a_finally, false), (:a_number, false), (:a_number_right, true), (:a_number_varies, false), (:a_undefined_varies, false), (:a_number_dead, true), (:a_after, false), (:a_after_right, true), (:a_type, false),
+                         (:a_symbol, false), (:a_pointer, false), (:a_undefined, false), (:a_undefined_right, true), (:a_isdefined, false), (:a_operand, false), (:a_constant, false), (:a_constant2, false),
+                         (:a_constant3, true), (:a_constant_right, true), (:a_test, false), (:a_test_or, false),
+                         (:use_isa, true), (:use_isa2, true), (:use_isa3, true), (:use_typeof, false), (:use_typeof2, true), (:use_throw, true), (:use_rethrow, true), (:use_same, false),
+                         # the compiler does not know what this exception is
+                         (:use_call, true), (:use_tuple, true), (:use_new, true), (:use_return, true), (:use_assign, true), (:use_slot, true), (:use_loop, true), (:use_call1, false), (:use_tuple1, false), (:use_new1, false),
+                         (:use_return1, false), (:use_assign1, false), (:use_slot1, false), (:use_loop1, false), (:no_statement, false), (:two, false))
+        name === :a_constant3 && (@test infer(m, name, Int, Int)[1] !== nothing; continue)
         ir, K = infer(m, name, Int)
         @test (name, ir !== nothing) == (name, fine)
         @test (name, K.why[]) == (name, fine ? "" : "what is done after an exception can depend on one that the compiler does not expect")
@@ -152,31 +191,68 @@ end
         return invokelatest(BC.infer_frame, K, key), invokelatest(BC.infer_frame, K.native, key)
     end
     same(x, y) = invokelatest(BC.same_with_exceptions, x, y)
-    x, y = frames(:a_number)
-    @test same(x, y) && BC.handlers_reached(x) && !BC.handlers_reached(y)
+    x, y = frames(:a_right)
+    @test same(x, y)
     enter = findfirst(s -> s isa Core.EnterNode, x.src.code)
     y.bestguess = String
     @test !same(x, y)
-    x, y = frames(:a_number)
+    x, y = frames(:a_right)
     push!(y.src.code, nothing)
     @test !same(x, y)
-    x, y = frames(:a_number)
+    x, y = frames(:a_right)
     push!(x.unreachable, 1)
     @test !same(x, y)
-    # a handler that is not looked at, but the `try` is not either; and a `try` without one
-    x, y = frames(:a_number)
-    push!(y.unreachable, enter)
-    @test BC.handlers_reached(y)
-    x, y = frames(:a_number)
+    # a handler that is not looked at, by one of them or by both; and a `try` without one
+    handler = x.src.code[enter].catch_dest
+    for (one, other) in ((true, false), (false, true), (true, true))
+        x, y = frames(:a_right)
+        one && push!(x.unreachable, handler)
+        other && push!(y.unreachable, handler)
+        @test !same(x, y)
+    end
+    x, y = frames(:a_right)
     push!(x.unreachable, 0)
     x.src.code[enter] = Core.EnterNode(0)
-    @test BC.handlers_reached(x)
+    @test same(x, y)
+    # the variables at the start of a block
+    for change in (v -> C.VarState(v.typ, v.ssadef, !v.undef), v -> C.VarState(Core.Const(77), v.ssadef, v.undef))
+        x, y = frames(:a_number_right)
+        live = invokelatest(BC.live_slots, x)
+        b, v = first((b, v) for b in reverse(eachindex(live)) for v in live[b] if y.bb_states[b] !== nothing)
+        vars = y.bb_states[b].vartable
+        vars[v] = change(vars[v])
+        @test !same(x, y)
+    end
     # two elements of the lattice
     PS(xs...) = C.PartialStruct(C.fallback_lattice, Tuple{Int,Int}, Any[xs...])
     K1(x) = Core.Const(x)
-    @test BC.same_or_number(K1(1), K1(2)) && BC.same_or_number(Int, K1(2)) && BC.same_or_number(PS(Int, K1(1)), PS(Int, K1(1))) && BC.same_or_number(Any, Any)
-    for (p, q) in Any[(Any, Int), (String, Any), (K1(1), K1(0x1)), (K1(:a), K1(:b)), (Symbol, K1(:b)), (K1(Ptr{Int}(0)), K1(Ptr{Int}(8))), (PS(Int, K1(1)), PS(Int, Int)), (Int, Union{Int,Int8})]
-        @test !BC.same_or_number(p, q) && !BC.same_or_number(q, p)
+    for x in (K1(1), Int, PS(Int, K1(1)), Any, Union{Int,Int8})
+        @test BC.same_type(x, x)
+    end
+    @test BC.same_type(PS(Int, K1(1)), PS(Int, K1(1))) && BC.same_type(Union{Int,Int8}, Union{Int8,Int})
+    for (p, q) in Any[(K1(1), K1(2)), (Int, K1(2)), (Bool, K1(true)), (Any, Int), (String, Any), (K1(1), K1(0x1)), (K1(:a), K1(:b)), (Symbol, K1(:b)), (K1(Ptr{Int}(0)), K1(Ptr{Int}(8))), (PS(Int, K1(1)), PS(Int, Int)), (Int, Union{Int,Int8})]
+        @test !BC.same_type(p, q) && !BC.same_type(q, p)
+    end
+end
+
+@testset "what is found does not depend on what was inferred before" begin
+    # The first call finds the code for the constants. It was once not looked at again, as the result is in the cache of inference
+    m = make("""
+        deep(n::Int) = n <= 0 ? 0 : 1 + deep(n - 1)
+        may() = (Base.inferencebarrier(false)::Bool && throw(Base.inferencebarrier(1)); nothing)
+        hidden(m, n) = (x = [n]; try; m == 1 ? deep(n) : may(); catch; return n; end; x)
+        f(s::Symbol, n) = (x = hidden(1, n); x isa Int ? x : x[1])
+        narrow(m, x) = m == 1 && x isa Signed ? 1 : 2
+        g(s::Symbol, x) = narrow(1, x)
+        """)
+    K = interpreter()
+    key = BC.FnKey(instance(m, :f, Symbol, Int), ((2, :a),))
+    for _ in 1:3
+        @test invokelatest(BC.infer_ir, K, key) === nothing && occursin("exception", K.why[])
+    end
+    K = interpreter()
+    for key in (BC.FnKey(instance(m, :g, Symbol, Integer)), BC.FnKey(instance(m, :g, Symbol, Integer), ((2, :a),)), BC.FnKey(instance(m, :g, Symbol, Integer), ((2, :b),)))
+        @test invokelatest(BC.infer_ir, K, key) !== nothing && (Integer, Signed) in K.narrowed
     end
 end
 
@@ -250,9 +326,14 @@ end
     for t in Any[W, Type, Type{Int}, Tuple{Type{Int}}, Tuple{Type,W}, Vector{W}, Int, 3, Vararg{Int}, Vararg, Tuple{Vararg{Any}}, Union{Int,W}, Vector{<:Integer}]
         @test (t, BC.hides_type(t)) == (t, false)
     end
-    # This is what the function is for, but `Type{T}` is no `DataType` any more, so it does not find it. (`parameters_known` still finds each of them if all types of the call are known.)
+    # one that belongs to the type itself hides nothing, unless it depends on another one
+    S = TypeVar(:S)
+    for t in Any[UnionAll(S, Tuple{Type{S}}), Vector{UnionAll(S, Type{S})}, Tuple{Type}, UnionAll(S, Vector{Type{Vector{S}}})]
+        @test (t, BC.hides_type(t)) == (t, false)
+    end
+    @test BC.hides_type((B = in_bound(ub=Vector{W}); UnionAll(B, Tuple{Type{B}}))) && BC.hides_type((B = in_bound(lb=Vector{W}); UnionAll(B, Tuple{Type{B}}))) && BC.hides_type(UnionAll(S, Tuple{Type{Pair{S,W}}}))
     for t in Any[Type{W}, Tuple{Type{W}}, Tuple{Int,Type{W}}, Vector{Type{W}}, Union{Int,Type{W}}, Tuple{Vararg{Type{W}}}, in_bound(ub=Type{W})]
-        @test_broken BC.hides_type(t)
+        @test BC.hides_type(t)
     end
     m = make("""
         a(x::Type{T}) where T = T

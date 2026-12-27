@@ -33,9 +33,10 @@ const A = Core.Argument
 const CASE_TABLE = Ref{Any}(nothing)
 
 "What does the kernel say about the statement `idx` in this body? A `Refusal`, or a `Vector` of tickets"
-function ask(stmts::Vector{Any}, types::Vector{Any}, argtypes::Vector{Any}=Any[]; idx::Int=length(stmts), flags=nothing)
+function ask(stmts::Vector{Any}, types::Vector{Any}, argtypes::Vector{Any}=Any[]; idx::Int=length(stmts), flags=nothing, mi=nothing)
     BC = BorrowCoreTest.CORE[]
     fn = small_fn(stmts, types; argtypes, flags)
+    mi === nothing || (fn = invokelatest(BC.KFn, invokelatest(BC.FnKey, mi), 1, fn.ir))
     return invokelatest() do
         K = BC.Kernel(Base.get_world_counter(), CASE_TABLE[] === nothing ? BC.RowTable() : CASE_TABLE[])
         BC.authorize!(K, fn, idx)
@@ -56,6 +57,8 @@ mutable struct UserMutable; x::Int; v::Vector{Int}; end
 mutable struct UserAtomic; @atomic x::Int; end
 struct UserPointer; p::Ptr{Int}; end
 K(x) = Core.Const(x)
+"An instance of a constructor that stands in the `struct`"
+constructor(T::DataType) = Base.Compiler.specialize_method(only(Iterators.take((m for m in methods(T) if Base.uncompressed_ir(m).slotnames[1] === Symbol("#ctor-self#")), 1)), Tuple{Core.TypeEgal{T},Any[Any for _ in 2:0]...}, Core.svec())
 
 # Listed functions with arguments that do not meet the conditions
 wrong_builtin_calls() = Any[

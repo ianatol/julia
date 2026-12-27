@@ -124,7 +124,7 @@ own_f(form, rest) = string("@borrowck f(n::Int) = (a = [n]; ", replace(rest, r"C
         @test own_rules("@own vs=:move g(vs::Vector{Int}...) = 1\n@borrowck f(n::Int) = (a = [n]; b = [n]; g(a, b); b[1])") == [:use_after_move]
         # trusted methods
         trusted(sig, call, args="v::Vector{Int}, w::Vector{Int}") =
-            own_rules("@own trusted=:test $sig g($args) = ccall(:something, Int, ())\n@borrowck f(n::Int) = (a = [n]; b = [n]; $call)")
+            own_rules("@own trusted=:test $sig g($args) = Int(ccall(:abs, Cint, (Cint,), 1))\n@borrowck f(n::Int) = (a = [n]; b = [n]; $call)")
         @test trusted("v=:mut", "g(a, b); a[1]") == []
         @test trusted("v=:move", "g(a, b); a[1]") == [:use_after_move]
         @test trusted("v=:mut", "g(a, a); a[1]") == [:aliased_arguments]

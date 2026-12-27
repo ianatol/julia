@@ -39,7 +39,90 @@ end
         pair(name, "f, (Int,)", DEEP * "@borrowck f(n::Int) = " * wrong, DEEP * "@borrowck f(n::Int) = " * right)
     end
     pair("an unassigned variable in a handler", "f, (Int,)", "@borrowck f(x::Int) = (local y; try; x > 1 && (y = [5]); catch; end; evil(y[1]))\nevil(n) = unsafe_load(Ptr{Int}(n))",
-         "@borrowck f(x::Int) = (local y; try; x > 1 && (y = [5]); catch; end; y[1])")
+         "@borrowck f(x::Int) = (y = [4]; try; x > 1 && (y = [5]); [1][x]; catch; end; y[1])")
+end
+
+# The same, where the types of all statements are right. `d(d, n)` uses up the stack, and `Vector{Int8}(undef, 1 << 46)` finds no memory, and the compiler takes both for something that never throws
+@testset "what the compiler knows after an exception that it does not expect" begin
+    F(body) = """
+        struct E <: Exception; end
+        struct S; x::Union{Int,Vector{Int}}; end
+        @borrowck t(n::Int) = n == -7 ? throw(E()) : n
+        @borrowck function f(x::Int, n::Int)
+            d = (s, k) -> k <= 0 ? 0 : s(s, k - 1) + s(s, k - 2)
+            $body
+        end
+        """
+    II = "f, (Int, Int)"
+    # is there a value?
+    undefined(start, use) = F("$start; r = 0\n try; if x > 1; y = [5]; throw(E()); end; r = d(d, n); y = [6]; x == 1 && throw(E())\n catch; r = $use; end\n r")
+    pair("a variable without a value", II, undefined("local y", "y[1]"), undefined("y = [7]", "y[1]"))
+    pair("`@isdefined`", II, undefined("local y", "@isdefined(y) ? y[1] : 77"), undefined("y = [7]", "@isdefined(y) ? y[1] : 77"))
+    # which type does it have where it is read?
+    operand(use) = replace(F("x = s.x\n try; x isa Int ? d(d, n) : t(n)\n catch; return $use; end\n x[1]"), "f(x::Int," => "f(s::S,")
+    pair("the type of an operand", "f, (S, Int)", operand("x[1]"), operand("n"))
+    # The code that is inferred for the constants of a call, at once or below other calls. For another constant, or if it is only inferred for all values, it is right
+    hidden(m, call="h(m, n)", inline="@noinline") = F("c($m, n)") * """
+        @borrowck Base.@constprop :aggressive $inline function h(m::Int, n::Int)
+            d = (s, k) -> k <= 0 ? 0 : s(s, k - 1) + s(s, k - 2)
+            v = [5]
+            try; m == 1 ? d(d, n) : throw(E()); return v
+            catch; return 4096; end
+        end
+        @borrowck c(m::Int, n::Int) = (x = $call; x isa Int ? x : x[1])
+        @borrowck c(s::Symbol, n::Int) = (x = h($(m == ":a" ? 1 : "n"), n); x isa Int ? x : x[1])
+        """
+    pair("constants", II, hidden("1"), hidden("x"))
+    pair("constants, without a promise to use them", II, hidden("1", "(@noinline h(m, n))", "@inline"), hidden("x", "(@noinline h(m, n))", "@inline"))
+    pair("constants, found again in a cache", II, hidden(":a"), hidden(":b"))
+    # A number. The compiler puts it into the size of an array, and the length is that from run time
+    big = "Vector{Int8}(undef, 70368744177664)"
+    number(c, use, after="") = F("c = $c; y = $c\n try; y = n; m = $big; y = $c; n == m[1] && throw(E())\n catch; $use end\n $after\n 0")
+    C, D = "1000000000", "(x + 1000000000)"     # a constant, and a number that the compiler does not know
+    use(y) = "b = Vector{Int}(undef, $y); b[1000000000] = 5; return length(b);"
+    pair("the size of an array", II, number(C, use("y")), number(D, use("y")))
+    pair("the size of an array, after the `try`", II, number(C, "", use("y")), number(C, "", use("n")))
+    pair("an index", II, number(C, "a = [1]; Base._setindex!(a, 5, y); return a[1];"), number(D, "a = [1]; Base._setindex!(a, 5, y); return a[1];"))
+    # The call `u(1, n)` throws nothing if `m` is 1, but the compiler only finds this with the code after it was made faster, and `infer_ir` does not do that. So this cannot be found by asking what it thinks
+    fast(c) = "struct E <: Exception; end\n@borrowck function f(x::Int, n::Int)\n l = (a, b, c) -> (a * b - c) * a\n u = (m, n) -> (r = Ref(m); r[] == 1 ? (@noinline l(n, n, n)) : throw(E()))\n y = $c\n try; y = n; k = u(1, n); y = $c; k == -7 && throw(E())\n catch; $(use("y")) end\n 0\nend"
+    pair("code that was made faster", II, fast(C), fast(D))
+    pair("a test of the exception as a value", II, F("try; n > 1 && throw(E()); d(d, n)\n catch e; b = e isa E; return b ? 1 : 2; end"), F("try; n > 1 && throw(E()); d(d, n)\n catch e; return e isa E ? 1 : 2; end"))
+    # The compiler leaves out a handler, and nobody does what it has to do. A trusted method can rely on it, which is right as it is written. So it may have no `try` at all
+    finally_(first, last="finally; RAN.n = 1; end; catch; end") = """
+        mutable struct C; n::Int; end
+        const RAN, L = C(0), C(0)
+        @noinline th(x) = x == 5 ? throw(1) : nothing
+        @own trusted=because function g(x::Int)
+            RAN.n = 0
+            $first L.n = length($big); $last
+            return RAN.n != 0 ? 7 : unsafe_load(Ptr{Int}(8))
+        end
+        @borrowck f(x::Int) = g(x)
+        """
+    pair("a `finally`", "f, (Int,)", finally_("try; th(x); try;"), finally_("", "RAN.n = 1"))
+    pair("a `catch`", "f, (Int,)", "@borrowck f(x::Int) = try; length($big); catch; 0; end", "@borrowck f(x::Int) = try; [1][x]; length($big); catch; 0; end")
+end
+
+# What a call runs is not always what dispatch finds, and an object is not always made by its constructor
+@testset "calls and objects that go around the rules" begin
+    OC = "Core.OpaqueClosure{Tuple{Vector{Int}},Nothing}"
+    pair("an opaque closure", "f, ($OC, Vector{Int})", "@borrowck (o::$OC)(v::Vector{Int}) = nothing\n@borrowck f(o::$OC, v::Vector{Int}) = (a = v[1]; o(v); v[1] - a)",
+         "@borrowck f(o::$OC, v::Vector{Int}) = (a = v[1]; v[1] - a)")
+    V = """
+        struct V; a::Int; i::Int
+            @borrowck V(a::Int, i::Int) = i == 1 ? new(a, i) : throw(1)
+            @borrowck V(a::Int; i::Int=1) = i == 1 ? new(a, i) : throw(1)
+        end
+        macro make(x...) esc(Expr(x...)) end
+        """
+    for make in ("@make(new, V, r, 100)", "@make(splatnew, V, (r, 100))")
+        pair(make, "f, (Int,)", V * "@borrowck f(r::Int) = $make.i", V * "@borrowck f(r::Int) = V(r, 1).i")
+        pair("$make in another constructor", "f, (Int,)", V * "@borrowck V(r::Int, a::Int, b::Int) = $make\n@borrowck f(r::Int) = V(r, 1, 2).i", V * "@borrowck V(r::Int, a::Int, b::Int) = V(r, a)\n@borrowck f(r::Int) = V(r, 1, 2).i")
+    end
+    # (calls with keywords are refused for other reasons, but the body of such a constructor may use `new`)
+    @test !occursin("outside of its constructors", string(attack(V * "@borrowck f(r::Int) = V(r; i=1).i", "f, (Int,)")))
+    # a type with parameters, and a function inside of a function, whose type has no constructor
+    @test attack("struct P{T}; x::T; P{T}(x) where T = new{T}(x); P(x::T) where T = new{T}(x); end\n@borrowck f(x::Int) = (y = P(x); z = P{Int}(x); g = a -> a + x; g(y.x) + z.x)", "f, (Int,)").status === :accepted
 end
 
 # A macro can put any object into the source. Some are only made by lowering or by the compiler, and mean something else when they stand elsewhere
@@ -110,22 +193,22 @@ end
         pair(name, "f, ()", bad * "@borrowck @noinline h($sig) $where_ = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h($value)",
              bad * "@borrowck @noinline h(x::Tuple{T,Vararg{Any}}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h($value)")
     end
-    pair("a handler", "f, ()", bad * "@borrowck h(x::Tuple{Type{T},Any}) where T = (try; T; 1; catch; BAD(); end)\n@borrowck f() = h((Int, 1))", bad * "@borrowck h(x::Type{T}) where T = (try; T; 1; catch; 2; end)\n@borrowck f() = h(Int)")
+    pair("a handler", "f, ()", bad * "@borrowck h(x::Tuple{Type{T},Any}) where T = (try; T; 1; catch; BAD(); end)\n@borrowck f() = h((Int, 1))", bad * "@borrowck h(x::Type{T}) where T = (try; T; [1][1]; catch; 2; end)\n@borrowck f() = h(Int)")
     pair("it is known that there is none", "f, ()", bad * "@borrowck h(x::Union{Nothing,T}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h(nothing)", bad * "@borrowck h(x::Union{Nothing,T}) where T = @isdefined(T) ? 7 : 8\n@borrowck f() = h(nothing)")
-    # Broken: the program is accepted, but an error comes out of `f`, which catches all of them. `(Int, 1)` is a `Tuple{DataType,Int}` and has no `T`, but inference says that `h` does not throw.
-    # `hides_type` looks for this, but it only finds a `Type{T}` that is a `DataType`, which none is any more. If all types of the call are known, it is found in another way
-    h(sig) = """
+    # If the types of the call are not known, as below a trusted method, only the signature shows it: `(Int, 1)` is a `Tuple{DataType,Int}` and has no `T`, but inference says that `h` does not throw
+    h(sig, first="") = """
         mutable struct Any1; t::Any; end
         const HIDDEN = Any1((Int, 1))
         @noinline h($sig) where T = (Core.donotdelete(T); 1)
         h(x) = 5
         @own trusted=because g(x::Int) = h(HIDDEN.t)
-        @borrowck f(x::Int) = (try; return g(x); catch; return 2; end)
+        @borrowck f(x::Int) = (try; $first return g(x); catch; return 2; end)
         """
     mi = load_case(Case("attack", :may, 1, "f, (Int,)", Symbol[], "", h("x::Tuple{Type{T},Any}")))
     @test_throws UndefVarError invokelatest(invokelatest(getglobal, mi.def.module, :f), 1)
-    @test_broken run_check(mi, core_table()).status === :refused
-    @test attack(h("x::Tuple{T,Any}"), "f, (Int,)").status === :accepted
+    @test run_check(mi, core_table()).status === :refused
+    @test attack(h("x::Tuple{T,Any}", "[1][x];"), "f, (Int,)").status === :accepted && attack(h("x::Tuple{Type{T},Any}", "[1][x];"), "f, (Int,)").status === :refused
+    @test attack(h("x::Tuple{Any,Any}", "[1][x];") |> x -> replace(x, "Core.donotdelete(T)" => "Core.donotdelete(1)", "where T" => ""), "f, (Int,)").status === :accepted
 end
 
 # Inference replaces the types in a recursion by larger ones to come to an end, also if they get smaller each time but another method lies between
@@ -166,6 +249,18 @@ end
         ("a constant that nobody follows", join(("$(i == 7 ? p : "")h(::Val{$i}) = nothing" for i in 1:40), "\n"), join(("h(::Val{$i}) = nothing" for i in 1:3), "\n"), ("h(Val(x))", "h(Val{3}())")),
         ("a C function", "", "", ("(Base.@assume_effects :total @ccall srand(x::Cuint)::Cvoid)", "(@ccall srand(x::Cuint)::Cvoid)")),
         ("a C function that is a pointer", "const PTR = Ref(C_NULL)", "", ("(@ccall \$(PTR[])()::Cvoid)", "(@ccall srand(x::Cuint)::Cvoid)")),
+        # `invoke` with something that dispatch does not find, or in an older world
+        ("a method that was replaced", p * "h(x::Int) = (RAN[] += 1; nothing)\nconst OLD = which(h, (Int,))\nh(x::Int) = (RAN[] += 1; nothing)", "h(x::Int) = (RAN[] += 1; nothing)\nconst OLD = h", ("invoke(h, OLD, x)", "invokelatest(OLD, x)")),
+        ("a method of another table", "Base.Experimental.@MethodTable MT\nh(x::Int) = nothing\nBase.Experimental.@overlay MT $(p)h(x::Int) = (RAN[] += 1; nothing)\nconst OV = Base._methods_by_ftype(Tuple{typeof(h),Int}, MT, 1, Base.get_world_counter())[1].method", "h(x::Int) = nothing\nconst OV = h",
+            ("invoke(h, OV, x)", "invokelatest(OV, x)")),
+        ("an older world", p * "h(x::Int) = (RAN[] += 1; nothing)\nk(x::Int) = (h(x); nothing)\nconst W = Base.get_world_counter()\nh(x::Int) = (RAN[] += 1; nothing)", "h(x::Int) = (RAN[] += 1; nothing)\nk(x::Int) = (h(x); nothing)", ("Base.invoke_in_world(W, k, x)", "k(x)")),
+        # an operand of an intrinsic function, and of C functions
+        ("`atomic_pointermodify`", p * "h(x) = (RAN[] += 1; nothing)\nop(a::Int, b::Int) = (h(a); a + b)\nconst PT = Ptr{Int}(8)", "const PT = Ptr{Int}(8)", ("Core.Intrinsics.atomic_pointermodify(PT, op, 1, :monotonic)", "Core.Intrinsics.pointerset(PT, 1, 1, 1)")),
+        ("a pointer to a function for C", "const CF = Ptr{Cvoid}(8)", "", ("ccall(:qsort, Cvoid, (Ptr{Int}, Csize_t, Csize_t, Ptr{Cvoid}), Ptr{Int}(8), 3, 8, CF)", "ccall(:memset, Ptr{Cvoid}, (Ptr{Int}, Cint, Csize_t), Ptr{Int}(8), 0, 8)")),
+        ("a text for C", "const TEXT = Ptr{UInt8}(8)", "const TEXT = Ptr{UInt8}(8)", ("ccall(:jl_eval_string, Any, (Ptr{UInt8},), TEXT)", "ccall(:strlen, Csize_t, (Ptr{UInt8},), TEXT)")),
+        # methods of the program for what the compiler believes to know, or what Julia itself has promised
+        ("a method of `!==`", "struct D; v::Int; end\nCore.:(!==)(a::D, b::D) = (RAN[] += 1; false)", "struct D; v::Int; end", "D(x) !== D(2)"),
+        ("`convert` in a constructor of vectors", "struct D; v::Int; end\nBase.convert(::Type{D}, x::Int) = (RAN[] += 1; D(x))", "struct D; v::Int; end\nBase.convert(::Type{D}, x::Int) = (RAN[] += 1; D(x))", ("D[x]", "convert(D, x)")),
         # what the method returns is what inference says, so this has to be right too
         ("the result", "h(x::S) where S = S === DataType ? 1 : 2\nstruct S1; t::Type{Int}; end\nconst R1 = Ref{S1}(S1(Int))", "h(x::S) where S = S === DataType ? 1 : 2\nstruct S1; t::DataType; end\nconst R1 = Ref{S1}(S1(Int))", "h(R1[].t)")]
         gw, gr = g isa Tuple ? g : (g, g)

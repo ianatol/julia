@@ -28,11 +28,12 @@ struct Fn{T}; t::T; end
 pick(x::Union{Int,Float64,Nothing}) = x === nothing ? 0 : x isa Int ? x + 1 : 2
 negated(x::Union{Int,Nothing}) = !(x isa Nothing) ? x : 1
 other(x::Union{Int,Nothing}) = x !== nothing ? x : 1
+may() = (Base.inferencebarrier(false)::Bool && throw(Base.inferencebarrier(1)); nothing)     # each `try` has a statement of which the compiler knows that it can throw
 loop(n::Int) = (s = 0; i = 0; while i < n; s += i; i += 1; end; s)
-handler(n::Int) = (y = 0; try; y = 1; loop(n); y = 2; catch e; return e isa ErrorException ? y : 7; end; y + 1)
-nested(n::Int) = (y = 0; try; try; loop(n); catch; y = 1; loop(y); end; catch; y += 2; end; y)
-finals(n::Int) = (y = 0; try; y = loop(n); finally; y += 1; end; y)
-unset(n::Int) = (local y; try; n > 1 && (y = 1.5); loop(n); catch; end; y)
+handler(n::Int) = (y = n; try; may(); y = n + 1; may(); loop(n); y = n + 2; may(); catch e; return e isa ErrorException ? y : 7; end; y + 1)
+nested(n::Int) = (y = n; try; may(); try; may(); loop(n); catch; y = n + 1; may(); loop(y); end; catch; y += 2; end; y)
+finals(n::Int) = (y = n; try; may(); y = loop(n); finally; y += 1; end; y)
+unset(n::Int) = (y = 0.5 * n; try; n > 1 && (y = 1.5 * n); may(); loop(n); catch; end; y)
 asks(n::Int) = (n > 1 && (y = 1.5); @isdefined(y) ? y : 2.5)
 asserts(x::Any) = (y = x::Int; y + 1)
 splat(t::Tuple{Int,Int}) = +(t...)
@@ -60,21 +61,31 @@ const FORMS = Any[(Forms.pick, Union{Int,Nothing}), (Forms.pick, Int), (Forms.ne
     (Forms.known, Forms.Two{Int}), (Forms.types, Int), (Forms.fact, Int), (Forms.even, Int), (Forms.calls, Int), (Forms.varargs, Int), (Forms.checked, Int), (Forms.converts, Float64), (Forms.memory, Int),
     (Forms.keywords, Int), (Forms.fails, Int)]
 
+const CHECK, START = Ref{Any}(nothing), Ref(0)
 # What is wrong with a node: a claim that did not stay, or another reason to refuse. `strict` is what native code needs
 bad(nd, strict) = !isempty(BCT.typecheck_faults(nd, strict))
 # Checks `nd` again, but with other code. All other code is what it was. In the small forms, which call themselves, all of it is checked again. Else this is about one node: the others keep what is confirmed
-function again(tc, nd, ir)
+function again(tc, nd, ir, reads=nd.reads)
     if !WHOLE[]
-        x = BCT.typecheck_new_node!(tc, nd.key, ir, nd.args)
+        # The calls with planted types add code to this check. With too much of it, everything would be refused, and so each error noticed
+        tc === CHECK[] || (CHECK[] = tc; START[] = length(tc.order))
+        tc.max = START[] + 100
+        if length(tc.order) > START[] + 50
+            for y in tc.order[START[]+1:end]
+                get(tc.nodes, y.key, nothing) === y && delete!(tc.nodes, y.key)
+            end
+            resize!(tc.order, START[])
+        end
+        x = BCT.typecheck_new_node!(tc, nd.key, ir, reads, nd.args)
         BCT.typecheck_solve!(tc)
         deleteat!(tc.order, findfirst(y -> y === x, tc.order))
         return x
     end
     t = BCT.TypeCheck(tc.world, tc.interp)
     for x in tc.order
-        x.ir === nothing || (t.given[x.key] = x.ir)
+        x.ir === nothing || (t.given[x.key] = (x.ir, x.reads))
     end
-    t.given[nd.key] = ir
+    t.given[nd.key] = (ir, reads)
     x = BCT.typecheck_node!(t, nd.key)
     BCT.typecheck_solve!(t)
     return x
@@ -103,8 +114,11 @@ function true_after_all(nd, @nospecialize(stmt), @nospecialize(w))
     stmt isa Core.UpsilonNode && isdefined(stmt, :val) && BCT.typecheck_const(value(stmt.val)) !== nothing && return BCT.typecheck_le(value(stmt.val), w)
     Meta.isexpr(stmt, :call) || return false
     f = BCT.typecheck_const(value(stmt.args[1]))
-    f === nothing || f.val isa Core.Builtin && return false
-    return Base.infer_return_type(f.val, Tuple{Any[BCT.typecheck_widen(value(x)) for x in stmt.args[2:end]]...}) <: BCT.typecheck_widen(w) && !(w isa Core.Const)
+    f !== nothing && f.val isa Core.Builtin && return false
+    w isa Core.Const && return false
+    # (a closure is no constant)
+    found = Base.code_typed_by_type(Tuple{Any[BCT.typecheck_widen(value(x)) for x in stmt.args]...})
+    return length(found) == 1 && found[1][2] <: BCT.typecheck_widen(w)
 end
 
 const FOUND = IdDict{Symbol,Vector{Int}}()  # for each form: how many claims were planted, and how many were noticed
@@ -115,6 +129,8 @@ function plant!(tc, nd, strict)
     for i in 1:length(ir.stmts)
         stmt = ir.stmts.stmt[i]
         has_value(stmt) && nd.types[i] !== Union{} || continue
+        # native code may have a wrong type for an exception that is only tested. (`FORMS` has no other one)
+        strict && Meta.isexpr(stmt, :the_exception) && continue
         for w in wrong_types(nd.types[i])
             new = copy(ir)
             new.stmts.type[i] = w
@@ -128,6 +144,21 @@ function plant!(tc, nd, strict)
             n[1] += 1
             # noticed: it is refused, or something else than the claim is believed
             noticed ? (n[2] += 1) : push!(MISSED, (nd.key.mi, i, stmt, nd.types[i], w))
+        end
+    end
+end
+# What inference took for the types of the variables of the source, and for whom it inferred the methods that are called
+function plant_reads!(tc, nd)
+    for p in eachindex(nd.reads)
+        nd.reads[p] === nothing && continue
+        for (k, (v, t)) in enumerate(nd.reads[p]), w in wrong_types(t)
+            new = copy(nd.reads)
+            new[p] = copy(new[p])
+            new[p][k] = (v, w)
+            n = get!(() -> [0, 0], FOUND, :variable)
+            n[1] += 1
+            # (statements that are never reached say nothing)
+            bad(again(tc, nd, copy(nd.ir), new), true) ? (n[2] += 1) : push!(MISSED, (nd.key.mi, p, v, t, w))
         end
     end
 end
@@ -178,7 +209,6 @@ function same_value(nd, @nospecialize(a), @nospecialize(b))
     c !== nothing && d !== nothing && c.val === d.val && return true
     return BCT.typecheck_root(nd.ir, a) === BCT.typecheck_root(nd.ir, b)
 end
-const CHECK = Ref{Any}()
 const WHOLE = Ref(true)
 
 const DONE = IdSet{Any}()
@@ -186,9 +216,10 @@ function plant_all!(tc, nd, strict)
     nd.key in DONE && return nothing
     push!(DONE, nd.key)
     @test isempty(BCT.typecheck_faults(nd, strict))
-    CHECK[] = tc
+    WHOLE[] && (CHECK[] = tc)
+    @test (nd.key, bad(again(tc, nd, copy(nd.ir)), strict)) == (nd.key, false)
     plant!(tc, nd, strict)
-    strict || change!(tc, nd)
+    strict ? plant_reads!(tc, nd) : change!(tc, nd)
     return nothing
 end
 
@@ -197,6 +228,7 @@ end
 const BADF = "@noinline @borrowck BAD() = 666\n@borrowck fine() = 1\n@borrowck deep(n::Int) = n <= 0 ? 0 : 1 + deep(n - 1)\n@own v=:move take(v::Vector{Int}) = (v[1] = 99; nothing)\nmacro obj(x) Core.eval(__module__, x) end\n"
 const BX = "struct Bx; x::(Tuple{Any, Union{Int8, Pair{Int,T}},Any} where T); end\n"
 const V4 = "struct V{T}; n::Int; end\n@borrowck @noinline g(x::T) where T = T === DataType ? BAD() : 5\n"
+const CONSTANT = "@borrowck Base.@constprop :aggressive @noinline h(m::Int, n::Int) = (v = [5]; try; m == 1 ? Vector{Int8}(undef, 70368744177664) : throw(1); return v; catch; return 4096; end)\n"
 const EARLIER = Any[ # name, what has to be switched off (1: `infer_ir`, 2: gate and A12 too), call, source, is it right?
     ("typeintersect", 1, "f, (Bx,)", BX * "const B1 = Tuple{S,Any,Vector{S}} where S\n@borrowck f(b::Bx) = (x = b.x; if x isa B1; if x isa Union{Tuple{Vector{Int},Pair,Vector{Vector{Int}}},Type{Int}}; return x[2].second[1]; end; end; 0)", false),
     ("typeintersect: right", 1, "f, (Bx,)", BX * "@borrowck f(b::Bx) = (x = b.x; if x isa Tuple{Vector{Int},Pair{Int,Int},Vector{Vector{Int}}}; return 1; end; 0)", true),
@@ -206,6 +238,13 @@ const EARLIER = Any[ # name, what has to be switched off (1: `infer_ir`, 2: gate
     ("the exception", 1, "f, (Int,)", BADF * "@borrowck f(n::Int) = try; deep(n); catch e; e isa StackOverflowError ? BAD() : 2; end", false),
     ("the exception, after a move", 1, "f, (Int,)", BADF * "@borrowck f(n::Int) = (v = [1]; take(v); try; deep(n); catch e; e isa BorrowCheckError ? 1 : v[1]; end)", false),
     ("an unassigned variable in a handler", 1, "f, (Int,)", "@borrowck f(x::Int) = (local y; try; x > 1 && (y = [5]); catch; end; y[1])", false),    # it is right, but inference is not
+    ("a number", 1, "f, (Int,)", "@borrowck f(n::Int) = (y = 1; try; y = n; m = Vector{Int8}(undef, 70368744177664); y = 1; n == m[1] && throw(1); catch; return length(Vector{Int}(undef, y)); end; 0)", false),
+    ("a number: right", 1, "f, (Int,)", "@borrowck f(n::Int) = (y = 1; try; y = n; m = Vector{Int8}(undef, 70368744177664); y = 1; n == m[1] && throw(1); catch; return length(Vector{Int}(undef, n)); end; 0)", true),
+    ("the type of an operand", 1, "f, (S, Int)", "struct S; x::Union{Int,Vector{Int}}; end\n@borrowck f(s::S, n::Int) = (x = s.x; try; x isa Int ? Vector{Int8}(undef, 70368744177664) : [1][n]; catch; return x[1]; end; 0)", false),
+    ("the code for a constant", 1, "f, (Int,)", CONSTANT * "@borrowck c(m::Int, n::Int) = (x = h(m, n); x isa Int ? x : x[1])\n@borrowck f(n::Int) = c(1, n)", false),
+    ("the code for a constant: right", 1, "f, (Int,)", CONSTANT * "@borrowck c(m::Int, n::Int) = (x = h(m, n); x isa Int ? x : x[1])\n@borrowck f(n::Int) = c(n, n)", true),
+    ("a test of the exception as a value", 1, "f, (Int,)", "@borrowck f(n::Int) = try; n > 1 && throw(1); Vector{Int8}(undef, 70368744177664); 1; catch e; b = e isa Int; return b ? 1 : 2; end", false),
+    ("a handler that is left out", 1, "f, (Int,)", "@borrowck f(n::Int) = try; Vector{Int8}(undef, 70368744177664); 1; catch; 2; end", false),
     ("Argument", 1, "f, (Int,)", BADF * "@borrowck f(x::Int) = (z = @obj(Core.Argument(4)); w = 1; z)", false),
     ("GotoNode", 1, "f, (Int,)", BADF * "@borrowck function f(x::Int)\n v = [1]\n if x > 1\n take(v); z = @obj(Core.GotoNode(4))\n end\n v[1]\nend", false),
     ("ReturnNode", 1, "f, (Int,)", BADF * "@borrowck function f(x::Int)\n v = [1]\n if x > 1\n take(v); z = @obj(Core.ReturnNode())\n end\n v[1]\nend", false),
@@ -260,6 +299,7 @@ earlier(call, source) = invokelatest(run_check, load_case(Case("earlier", :may, 
     @test n >= 40
     @test isempty(MISSED)
     @test isempty(KEPT)
+    @test FOUND[:variable][1] > 100
     for k in (:call, :new, :PhiNode, :PhiCNode, :UpsilonNode, :PiNode, :GlobalRef, :static_parameter)
         @test get(FOUND, k, [0, 0])[1] > 0
     end
@@ -270,7 +310,6 @@ end
         meets(@nospecialize(a), @nospecialize(b), @nospecialize(r)) = true
         parameters_known(mi::MethodInstance) = true
         lowered(src::CodeInfo) = true
-        handlers_reached(frame::InferenceState) = true
         same_with_exceptions(frame::InferenceState, native::InferenceState) = true
         function Compiler.abstract_eval_basic_statement(interp::KernelInterpreter, @nospecialize(stmt), sstate::StatementState, sv::InferenceState, result::Union{Nothing,Future{RTEffects}})
             invoke(Compiler.abstract_eval_basic_statement, Tuple{AbstractInterpreter,Any,StatementState,InferenceState,Union{Nothing,Future{RTEffects}}}, interp, stmt, sstate, sv, result)
@@ -296,7 +335,7 @@ end
         typecheck_confirmed(nd::TypeNode) = copy(nd.ir)
         function account_types!(w::AccountWalk)
             for fn in w.ledger.order
-                fn.ir isa IRCode && (w.types.given[account_type_key(fn.key)] = fn.ir)
+                fn.ir isa IRCode && (w.types.given[account_type_key(fn.key)] = (fn.ir, nothing))
             end
             for fn in w.ledger.order
                 typecheck_node!(w.types, account_type_key(fn.key)).fault = ""

@@ -357,12 +357,31 @@ function authorize_new(K::Kernel, fn::KFn, idx::Int, stmt::Expr)
     end
     t <: Tuple && return Ticket[Ticket(idx, T_FORM)]
     fieldcount(t) == 0 && issingletontype(t) && return Ticket[Ticket(idx, T_FORM)]
-    !is_julia_type(t) && !is_opaque(t) && !has_pointer(t) && return Ticket[Ticket(idx, T_FORM)]
+    if !is_julia_type(t) && !is_opaque(t) && !has_pointer(t)
+        makes_own(fn.key.mi, t) || is_closure_type(t) || return refusal(idx, :new, str(name_of(t), " outside of its constructors"))
+        return Ticket[Ticket(idx, T_FORM)]
+    end
     for maker in K.table.makers
         maker.id == fn.maker && maker.makes === t.name && return Ticket[Ticket(idx, 0, T_MAKER, maker.id, nothing)]
     end
     return refusal(idx, :new, name_of(t))
 end
+
+# Is this a constructor of `t` that stands in the `struct`, or the body of one with keywords? There lowering gives this name to the argument that is the type. A macro can put
+# `Expr(:new)` anywhere else, and an object could then be without what its constructors make sure of
+function makes_own(mi::MethodInstance, t::DataType)
+    m = mi.def::Method
+    m.module === t.name.module || return false
+    names, types = _uncompressed_ir(m).slotnames, (unwrap_unionall(mi.specTypes)::DataType).parameters
+    for i = 1:min(Int(m.nargs), length(names), length(types))
+        names[i] === Base.Symbol("#ctor-self#") || continue
+        x = constant_type(types[i])
+        x isa Type && (u = unwrap_unionall(x); u isa DataType && u.name === t.name) && return true
+    end
+    return false
+end
+# The type that lowering makes for a function inside of a function. It has no constructor
+is_closure_type(t::DataType) = supertype(t) === Function && t.name.singletonname !== t.name.name
 
 #########
 # Calls #
@@ -497,8 +516,18 @@ function intrinsic_ok(f::IntrinsicFunction, ops::Vector{Operand})
     return false
 end
 
+# Does a call of an object of this type run the method that dispatch finds? Not for a builtin function, and not for an opaque closure, which has code of its own. A program can define a
+# method for these types all the same. It never runs
+function found_by_dispatch(@nospecialize(t))
+    for u in uniontypes(t)
+        disjoint(u, Builtin) && disjoint(u, Core.OpaqueClosure) || return false
+    end
+    return true
+end
+
 # The only method for these types, or `nothing`
 function only_match(K::Kernel, types::Vector{Any})
+    found_by_dispatch(types[1]) || return nothing
     sig = Tuple{types...}
     r = findall(sig, method_table(K.interp); limit=1)
     r !== nothing && length(r.matches) == 1 && !r.ambig || return nothing
@@ -645,14 +674,7 @@ function follow!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, m
     end
     f = singleton_type(ops[1].type)
     if f isa IntrinsicFunction
-        contains(QUIET_INTRINSICS, f) && return nothing
-        for rule in INTRINSICS
-            rule.f === f && return nothing
-        end
-        for rule in CONVERSIONS
-            rule.f === f && return nothing
-        end
-        return str("a call of ", f)
+        return quiet_intrinsic(f) ? nothing : str("a call of ", f)
     elseif f isa Builtin
         return contains(QUIET_BUILTINS, f) ? nothing : str("a call of ", f)
     end
@@ -670,7 +692,7 @@ function follow_case!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::R
     contains(types, Union{}) && return nothing      # there is no such value
     sig = Tuple{types...}
     f = types[1]
-    isdispatchelem(f) && !(f <: Union{Builtin,IntrinsicFunction,Core.OpaqueClosure}) || return str("a call of something that is not known: ", sig)
+    isdispatchelem(f) && found_by_dispatch(f) || return str("a call of something that is not known: ", sig)
     r = findall(sig, method_table(K.interp); limit=MAX_REACHED)
     r === nothing && return str("a call that can reach more than ", MAX_REACHED, " methods: ", sig)
     isempty(r.matches) && evidence!(K, Lookup(sig, nothing, r.valid_worlds))
@@ -731,35 +753,41 @@ widened(K::Kernel, mi::MethodInstance) = get!(() -> walk_code(K, mi, false), K.w
 
 # This is also how the code below a trusted method is looked at (`trusted`). Such a method keeps its word, but it does not speak for what the compiler does with it:
 #
-# * With a promise about effects, its own or one of a method that it calls, the compiler may remove the call, or run it only once. Promises of Julia itself are believed. The compiler can know more at
+# * With a promise about effects, its own or one of a method that it calls, the compiler may remove the call, or run it only once. Promises of Julia itself are believed for code of Julia. The compiler can know more at
 #   a call than this function, as it looks at constants and at each type of a union. So if it is not known here what a call runs, there may be a promise.
 # * The type of the result is what inference says, so it has to be right.
 # The code for the types of the calls is looked at with `all`: each call in it has to be known. The code for more types only has to do the same
 function walk_code(K::Kernel, mi::MethodInstance, trusted::Bool)
     what = trusted ? "the trusted method" : "the compiler makes one code for many types of an argument, and it"
-    todo, alls = FnKey[], Bool[]
-    trusted && (push!(todo, FnKey(mi)); push!(alls, true))
+    # `alls`: is `all` true? `under`: does a method of Julia that has a promise call this one?
+    todo, alls, under = FnKey[], Bool[], Bool[]
+    trusted && (push!(todo, FnKey(mi)); push!(alls, true); push!(under, false))
     wide = MethodInstance[]
     why = add_widened!(wide, mi)
     why === nothing || return why
     for x in wide
-        push!(todo, FnKey(x)); push!(alls, false)
+        push!(todo, FnKey(x)); push!(alls, false); push!(under, false)
     end
     done = 0
     while done < length(todo)
         done += 1
         done <= MAX_BODIES || return str(what, " reaches too much code to look at")
-        key, all = todo[done], alls[done]
+        key, all, promised = todo[done], alls[done], under[done]
         from = key.mi
         m = from.def::Method
         if trusted && !is_julia_method(m)
             why = Base.isdefined(m, :generator) ? NOT_READABLE_GENERATED : Base.isdefined(m, :source) && m.source isa Union{String,CodeInfo} ? promise_of(m) : NOT_READABLE_NO_SOURCE
             why === nothing || return str(name_of(m), ", for which `trusted` does not speak: ", why)
+            promised && return str(what, " reaches ", name_of(m), " by way of a method of Julia that has a promise")
         end
+        trusted && !promised && (promised = !Base.isdefined(m, :source) || !(m.source isa Union{String,CodeInfo}) || promise_of(m) !== nothing)
         ir = infer_ir(K.interp, key)
         ir isa IRCode || return str(what, " reaches a method, and there is no code for ", name_of(m), isempty(K.interp.why[]) ? "" : ": ", K.interp.why[])
         for idx = 1:length(ir.stmts)
             stmt = ir.stmts[idx][:stmt]
+            global_evidence!(K, stmt)
+            # The compiler leaves out a handler if it thinks that nothing can throw, and it can be wrong. Checked code does not rely on a handler, but the author of a trusted method can
+            trusted && stmt isa EnterNode && stmt.catch_dest != 0 && return str(what, " has a `try`, and the compiler may leave out what it does after an exception, in ", name_of(m))
             stmt isa Expr || continue
             found = FnKey[]
             why = stmt.head === :call ? reached!(K, found, m, ir, stmt, ir.stmts[idx][:type], all) : all ? reached_otherwise!(K, found, m, ir, stmt) : nothing
@@ -769,19 +797,31 @@ function walk_code(K::Kernel, mi::MethodInstance, trusted::Bool)
                 why = add_widened!(wide, next.mi)
                 why === nothing || return why
                 push!(K.calls, (from, next.mi))
-                is_there(todo, alls, next, all) || (push!(todo, next); push!(alls, all))
+                is_there(todo, alls, under, next, all, promised) || (push!(todo, next); push!(alls, all); push!(under, promised))
                 for x in wide
                     push!(K.calls, (from, x))
-                    is_there(todo, alls, FnKey(x), false) || (push!(todo, FnKey(x)); push!(alls, false))
+                    is_there(todo, alls, under, FnKey(x), false, promised) || (push!(todo, FnKey(x)); push!(alls, false); push!(under, promised))
                 end
             end
         end
     end
     return nothing
 end
-function is_there(todo::Vector{FnKey}, alls::Vector{Bool}, key::FnKey, all::Bool)
+# What this statement calls depends on the values of its globals
+function global_evidence!(K::Kernel, @nospecialize(stmt))
+    if stmt isa GlobalRef
+        use = constant_global(K, stmt)
+        use === nothing || evidence!(K, use)
+    elseif stmt isa Expr
+        for x in stmt.args
+            global_evidence!(K, x)
+        end
+    end
+    return nothing
+end
+function is_there(todo::Vector{FnKey}, alls::Vector{Bool}, under::Vector{Bool}, key::FnKey, all::Bool, promised::Bool)
     for i = 1:length(todo)
-        todo[i] === key && alls[i] >= all && return true
+        todo[i] === key && alls[i] >= all && under[i] >= promised && return true
     end
     return false
 end
@@ -823,7 +863,7 @@ function reached!(K::Kernel, found::Vector{FnKey}, m::Method, ir::IRCode, stmt::
                 is_vague_type(t, true) && return "a call with a type of which it is not known which one it is"
             end
             contains(QUIET_BUILTINS, singleton_type(types[1])) || reached_case!(K, found, types, all ? MAX_REACHED : methods_limit(K, m, types)) || !all || return UNKNOWN_CALL
-            return nothing
+            return known_to_compiler(singleton_type(types[1]), found)
         end
         all && length(stmt.args) >= 3 || return "a call `f(x...)` that cannot be followed"
         # the elements are found with `iterate`. Then it is a call of `f` with anything
@@ -841,10 +881,11 @@ function reached!(K::Kernel, found::Vector{FnKey}, m::Method, ir::IRCode, stmt::
     for o in ops
         is_vague_type(o.type, true) && !(f === Core.apply_type && is_any_type(o.type)) && !(f === (===) && !(result isa Const)) && return "a call with a type of which it is not known which one it is"
     end
-    f isa IntrinsicFunction && return nothing
+    f isa IntrinsicFunction && return quiet_intrinsic(f) ? nothing : str("a call of ", f)
     if f isa Builtin
         contains(QUIET_BUILTINS, f) && return nothing
-        all || return str("a call of ", f, " that cannot be followed")
+        # Others call something that is not found by dispatch in this world: a `Method`, a `CodeInstance`, or a method of an older world
+        all && contains(CALLING_BUILTINS, f) || return str("a call of ", f, " that cannot be followed")
         # the function that it calls is one of the operands
         for i = 2:length(ops)
             reached_as_operand!(K, found, ops[i].type) || return UNKNOWN_CALL
@@ -856,7 +897,32 @@ function reached!(K::Kernel, found::Vector{FnKey}, m::Method, ir::IRCode, stmt::
     for types in (cases === nothing ? Vector{Any}[types] : cases)
         reached_case!(K, found, types, all ? MAX_REACHED : methods_limit(K, m, types), all ? ops : nothing) || !all || return UNKNOWN_CALL
     end
+    return known_to_compiler(f, found)
+end
+
+# For some functions the compiler does not run the method that dispatch finds, or it takes for granted what it does. So `found` may only have methods that Julia has for `f`
+function known_to_compiler(@nospecialize(f), found::Vector{FnKey})
+    exact = nothing
+    for (g, m) in EXACT_FORMS
+        f === g && (exact = m)
+    end
+    exact === nothing && !contains(COMPILER_KNOWS, f) && !is_return_type(f) && return nothing
+    for key in found
+        m = key.mi.def::Method
+        (exact === nothing ? is_julia_method(m) : m === exact) || return str("a call of ", f, ", for which the compiler does not run each method,")
+    end
     return nothing
+end
+
+function quiet_intrinsic(f::IntrinsicFunction)
+    contains(QUIET_INTRINSICS, f) && return true
+    for rule in INTRINSICS
+        rule.f === f && return true
+    end
+    for rule in CONVERSIONS
+        rule.f === f && return true
+    end
+    return false
 end
 
 # Is this the type of a type parameter like `T<:Number`? With it, `Vector{T}` can be made: which of several equal types it is does not matter for that, and the result is again such a type.
@@ -883,12 +949,8 @@ end
 # Other statements of a trusted method that can run something
 function reached_otherwise!(K::Kernel, found::Vector{FnKey}, m::Method, ir::IRCode, stmt::Expr)
     if stmt.head === :foreigncall
-        isexpr(stmt.args[1], :tuple) || return "a call of a C function without a name"
-        for i = 6:length(stmt.args)
-            t = argextype(stmt.args[i], ir)
-            # what C code gets as an object, it can call
-            widenconst(t) <: Ptr || is_julia_method(m) && widenconst(t) <: Type || reached_as_operand!(K, found, t) || return "a C function that gets an object, and it is not known if it runs it"
-        end
+        # C code can run Julia code that it gets as a pointer, a text or a number, or that it got before
+        quiet_c_function(stmt.args[1]) || return str("a call of a C function, and it is not known if it runs Julia code: ", stmt.args[1], ",")
         return nothing
     end
     stmt.head === :foreignglobal && return nothing
@@ -898,15 +960,23 @@ function reached_otherwise!(K::Kernel, found::Vector{FnKey}, m::Method, ir::IRCo
     return str("a statement `", stmt.head, "`")
 end
 
+# `(:name,)`, without a library
+function quiet_c_function(@nospecialize(x))
+    isexpr(x, :tuple) && length(x.args) == 1 && x.args[1] isa QuoteNode || return false
+    return contains(QUIET_C_FUNCTIONS, x.args[1].value)
+end
+
 # Adds the methods for a call with these types. False if they are not known
 function reached_case!(K::Kernel, found::Vector{FnKey}, types::Vector{Any}, limit::Int, ops::Union{Nothing,Vector{Operand}}=nothing)
     contains(types, Union{}) && return true
     f = types[1]
-    f isa Type && f <: Union{Builtin,IntrinsicFunction,Core.OpaqueClosure} && return false
+    found_by_dispatch(f) || return false
     sig = Tuple{types...}
     r = findall(sig, method_table(K.interp); limit)
     r === nothing && return false
+    isempty(r.matches) && evidence!(K, Lookup(sig, nothing, r.valid_worlds))
     for match in r.matches
+        evidence!(K, Lookup(sig, (match::MethodMatch).method, r.valid_worlds))
         surely_matched(sig, match::MethodMatch) || return false
         push!(found, FnKey(specialize_method(match::MethodMatch), ops === nothing ? () : constants(ops, match.method)))
     end
@@ -916,7 +986,7 @@ end
 # Adds all methods of something that is given to somebody who may call it
 function reached_as_operand!(K::Kernel, found::Vector{FnKey}, @nospecialize(t))
     f = singleton_type(t)
-    f isa Union{Builtin,IntrinsicFunction} && return f isa IntrinsicFunction || contains(QUIET_BUILTINS, f)
+    f isa Union{Builtin,IntrinsicFunction} && return f isa IntrinsicFunction ? quiet_intrinsic(f) : contains(QUIET_BUILTINS, f)
     for u in uniontypes(widenconst(t))
         reached_case!(K, found, Any[u, Vararg{Any}], MAX_REACHED) || return false
     end

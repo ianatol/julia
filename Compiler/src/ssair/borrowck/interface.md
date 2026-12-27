@@ -168,18 +168,36 @@ that the kernel has read, and then the compiler makes the mistake above, where t
 * a generated function, or a method without a source, that is not one of Julia;
 * **a call of which it is not known what it runs**, as there could be a promise. For `f(x...)` with unknown elements this is the function with any arguments, and `iterate`. A function (each object, as each can be one) that is an operand of a builtin function like `invokelatest` or `finalizer`, or of a C function, is taken for
   called with any arguments;
-* a call with a type that is not known, or code about which inference can be wrong: the result of the trusted method has the type that inference says.
+* a call with a type that is not known, or code about which inference can be wrong: the result of the trusted method has the type that inference says;
+* a method of the program that a method of Julia with a promise calls: `T[x]` promises that it has no effect, and calls `convert(T, x)`. Promises of Julia are only believed for methods of Julia;
+* a call of a function of which the compiler has its own idea (`!==`, `>:`, `UnionAll`, `KeyValue.get`, ...) that can find a method of the program (`known_to_compiler`);
+* `invoke`, `invoke_in_world` and all other builtin functions that can call something that dispatch does not find in this world: a `Method` that was replaced, one of another table, a `CodeInstance`. Only those in `CALLING_BUILTINS` are followed;
+* an intrinsic function that is not listed (`llvmcall`, `cglobal`, `atomic_pointermodify`);
+* a C function that is not listed (`QUIET_C_FUNCTIONS`, `ACCOUNT_C_FUNCTIONS`). Each other one could run code of the program: it can have got a pointer to it as a `Ptr{Cvoid}`, a number or a text, or in an earlier call. So **a trusted method cannot call a C library of its own**;
+* a `try`. The compiler leaves out a handler if it thinks that nothing throws, and it can be wrong. Checked code does not rely on what a handler does, but the author of a trusted method can, and is right to.
 
-So a trusted method cannot use everything: `println`, `string` with several arguments, `sort`, tasks and locks are refused, `push!`, `copyto!`, `Dict{Int,Int}`, `unsafe_store!` and `@ccall` are fine.
+So a trusted method cannot use much: `println`, `string`, `sort`, tasks and locks are refused, and since A13 is there also `push!`, `copyto!`, `Dict{Int,Int}` and `GC.@preserve v pointer(v)`, for which it has no rules. `unsafe_load`, `unsafe_store!`, fields, arithmetic, and calls of other methods are fine.
+All that these walks look up is evidence too.
+
+### Calls and objects that are not what they seem
+
+* A program can define a method for the types of an opaque closure or a builtin function. It never runs, as such an object has code of its own. So a call of one is not looked up at all (`found_by_dispatch`, `account_dispatched`): it is refused, also if the object may be one behind a larger type like `Function`.
+* `new` of a type of the program is only allowed in a constructor that stands in its `struct`, or the body of one with keywords (`makes_own`, `account_constructs`), as a trusted function may rely on what the constructors make sure of. Lowering calls the argument for the type `#ctor-self#` there. A program that writes
+  this name itself says that its method is a constructor. The types of closures have no constructor. This says nothing about an object that a program is given, or that is a constant: it was made by code that is not checked.
 
 ### Where inference is not to be believed
 
 The kernel and the audit both take types from inference. `infer_ir` gives no code if one of these things, which are wrong or not modelled in Julia itself, can matter. It is the only way to code, for bodies, rows, native code and below trusted methods, and the audit has the same function, so here it is no second opinion. The second opinion is `typecheck.jl` (A13), see "What `typecheck` tests":
 
-* **Exceptions.** Inference does not know that a stack can overflow, that there may be no memory, or that somebody presses Ctrl-C. It leaves out a handler, or a branch in it. `KernelInterpreter` says that each statement in a `try` can throw anything. Its results for the body are compared with those that the compiler has
-  (`same_with_exceptions`): the types have to be the same, but for the value of a number. The exception itself may have another type, if it is only an operand of `isa`, `typeof`, `throw` and `rethrow`.
+* **Exceptions.** Inference does not know that a stack can overflow, that there may be no memory, or that somebody presses Ctrl-C. It leaves out a handler, or a branch in it, or has a wrong idea of what a variable is after the exception.
+  `KernelInterpreter` says that each statement in a `try` can throw anything. For a body with a `try`:
+  * its results are compared with those that the compiler has (`same_with_exceptions`): the type of each statement, and for each variable that is read later, at the start of each block, its type, and if it has a value. A number counts like a type, as the compiler puts a constant that it believes in
+    into some uses of a variable, and others have the value from run time (`Vector{Int}(undef, y)` had another length than memory). No handler may be missing. The exception itself may have another type, if it is only an operand of `isa`, `throw` and `rethrow`, and the result of this `isa` is only the
+    condition of a jump. The same is done for the code that is inferred for the constants of a call on the way, as the compiler may use it;
+  * what is known of a variable that is read after the exception has to be the same everywhere in the `try` (`same_in_try`). For the compiler, only the statements that can throw count, and which ones it takes for such depends on much that this cannot repeat, like the evaluation of optimised code. If all of them say the same, this does not matter.
+  What was inferred for the constants of a call is forgotten before each body, or the second one that needs it would not be looked at (`forget!`).
 * **Intersections.** `typeintersect` can be too small. Where a value gets a smaller type by `isa`, `typeassert`, `===`, `Core.ifelse` or `new`, `meets` tests with subtyping alone that no value is lost, and refuses if it does not know. The same is done for the types with which a method is found, if these are not exact.
-* **Type parameters.** For `x::Tuple{Type{T}}` and the argument `(Int,)` there is no `T`, but inference takes it for defined. `parameters_known` refuses methods that use a type parameter and have a `Type{T}` anywhere but as the type of an argument.
+* **Type parameters.** For `x::Tuple{Type{T}}` and the argument `(Int,)` there is no `T`, but inference takes it for defined. `parameters_known` refuses methods that use a type parameter and have a `Type{T}` anywhere but as the type of an argument, `where` of the type itself not counted (`hides_type`).
 * **The source.** A macro can put any object into it. `lowered` refuses a source in which one that belongs to lowering or the compiler (`GotoNode`, `GotoIfNot`, `ReturnNode`, `EnterNode`, `NewvarNode`, `Argument`, phi nodes, ...) stands where lowering never puts it, a `return` without a value, and a place in the code that does not exist.
 * **Constant arguments.** The body for a constant `Symbol` may not have a larger result than the one without it, as the compiler keeps the other result then.
 
@@ -371,11 +389,11 @@ is one step from the others, which is a proof by induction over the run of the p
 | the exception | anything |
 
 Then `typecheck_form` goes through the source as lowering made it, in step with the code, with a set of values that are the same for each variable. Each statement of the source has to have its counterpart with the same operands, in the same order. A branch may only be missing if its condition is confirmed as a constant,
-and what follows a statement only if this is confirmed never to return. A variable that may be unassigned has to be tested. A statement in a `try` can always throw, so a handler may not be missing in the checked code.
+and what follows a statement only if this is confirmed never to return. A variable that may be unassigned has to be tested. A statement in a `try` can always throw, so a handler may not be missing.
 
 **Native code.** What runs is not the checked code but what the compiler makes of its own inference, for these types and maybe for wider ones (`account_larger`), and for the constants that it has propagated. `typecheck_native!` therefore runs inference with the parameters of the compiler, keeps each body that is inferred on the way
-(`CompiledInterpreter`: for a callee in a recursion, or for constants, this can be other code than for the method alone), and tests all of it by the same rules, but strictly: here a claim that is not confirmed as it is gives a refusal, since the compiler uses it. There are two exceptions. A native body may leave out a
-handler, because the exception then goes to the next one, and the checked code has this way as well, as the first statement of the handler can throw. And the type of the exception may be too small, if it is only an operand of `isa` or thrown again: then the native code takes the other branch, and both are checked. What the
+(`CompiledInterpreter`: for a callee in a recursion, or for constants, this can be other code than for the method alone), and tests all of it by the same rules, but strictly: here a claim that is not confirmed as it is gives a refusal, since the compiler uses it. There is one exception: the type of the exception may be too small, if it is only an operand of `isa`, whose result only chooses a branch, or thrown again: then the native code takes the other branch, and both are checked. No handler may be missing.
+What inference takes for the type of a variable is a claim too, for each statement that reads it. It is not in the code with values instead of variables, but the methods that are called were inferred for it (`reads`, `typecheck_reads!`). What a variable can be in a handler has to be the same wherever in the `try` the exception comes from (`typecheck_handlers`), see above. What the
 code that is stored already says that it returns is compared too (`typecheck_stored`).
 
 What remains for native code, and is **assumed**:
@@ -387,7 +405,7 @@ What remains for native code, and is **assumed**:
 
 Below a trusted method the claims are tested as well, but a call whose method is not known is allowed there, as far as A12 allows it.
 
-How much does it find by itself? 402 programs of the attackers were checked with other tests switched off (a selection is in `typecheck.jl` of the tests):
+How much did it find by itself, when it was written? 402 programs of the attackers were checked with other tests switched off (a selection is in `typecheck.jl` of the tests):
 
 | switched off | accepted then without A13 | of these, refused by A13 | not refused |
 |:--|:--|:--|:--|
@@ -411,14 +429,13 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
 * A type that is not constant as an operand, see "Types as values": `x.t === Int` for a field `t::Type{Int}`, `T[]` for a type out of a container. With a field `t::DataType` the program can be accepted.
 * `f(@nospecialize(x::Integer)) = g(typeof(x))` and the like, see "Native code", even if `g` does not care about the type.
 * A method that uses `T` and has an argument like `x::Tuple{Type{T},Int}`, or a tuple of types as a bound. With `x::Type{T}` or `x::Tuple{T,Int}` the program can be accepted.
-* A `try` whose result has another type if a call in it can throw, where the compiler knows that it cannot.
+* A `try` in which nothing throws, as the compiler sees it: `try; x > 1 && (y = [5]); catch; end`.
 * A trusted method that prints something, or calls something that is only known when it runs.
 * A field of a type like `(Tuple{Any,T} where T)`, if it is tested with `isa` against a type with a type variable that is there twice.
 * After somebody defined more methods for `getproperty` than inference looks at (3 for a type that is not known), everything that uses `reinterpret(UInt, ::Int)`, which includes ranges with a step and indexing of matrices.
 
 * `x::T...` with types or many elements, or a function as `@nospecialize` argument, whose type is used (`typeof(x)`): the native code is for a wider type, and there is no rule for a type that is made of a type that is not known exactly. Also `iterate(::Tuple)`, `zip(v, w...)` and recursion over such varargs.
-* A `try` where the compiler knows a constant value of a variable in the handler, since it thinks that the statements after the next assignment cannot throw: `s = 0; try; g(); s = h(); s > 9 && ...; catch; s > 9 && ...; end`. The rule is that each statement in a `try` can throw.
-* A call that always throws, as `getfield` finds no such field or a condition is not a `Bool`.
+* A `try` in which a variable that is read after an exception changes what is known of it: `s = 0; try; s = h(); g(); catch; return s; end`, where `s` is the constant 0 first and any `Int` later, or a variable that has no value at first. With a first value that is no constant, like an argument, the program can be accepted.
 * `llvmcall`, also below a trusted method, and `Expr(:throw_undef_if_not)` in the source.
 * A keyword function that is called with keywords (it was refused before, too).
 

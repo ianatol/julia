@@ -552,8 +552,8 @@ const HISTORY = Case[
         @own v=:borrow @noinline g(v::Vector{Int}) = v[1]
         @borrowck f(n::Int) = (v = fill(n, 1000); a = g(v); a + v[2])
         """),
-    Case("N26", :may, 0, "f, (Vector{Int},)", [:needs, :not_readable, :field, :builtin],
-         "a trusted function relies on a constructor, and `Expr(:new)` goes past it. By the contract the trusted function is wrong, so a yes is right; the report lists it", raw"""
+    Case("N26", :may, 0, "f, (Vector{Int},)", [:new, :needs, :not_readable, :field, :builtin],
+         "a trusted function relies on a constructor, and `Expr(:new)` goes past it. The new core refuses this: `new` belongs to constructors", raw"""
         macro new(T, args...) esc(Expr(:new, T, args...)) end
         struct Index; i::Int; Index(v::Vector{Int}, i::Int) = (checkbounds(v, i); new(i)); end
         @own trusted=:the_index_was_checked at(v::Vector{Int}, i::Index) = @inbounds v[i.i]

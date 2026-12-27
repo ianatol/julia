@@ -7,7 +7,7 @@
 # for loops and recursion: an error would have to have a first statement where it happens, and there a rule was tested.
 #
 # What it relies on: `<:` and `isa`, the method lookup of the runtime, the field types of concrete types, that builtin functions and intrinsic functions do what the
-# rules below say, and that C functions return what is declared. It does not use `typeintersect` for a type, and no tfunc, effect or call of abstract interpretation. (Inference is
+# rules below say, and that C functions return what is declared, and that a `T` is read from a `Ptr{T}`. It does not use `typeintersect` for a type, and no tfunc, effect or call of abstract interpretation. (Inference is
 # run, to have the claims.)
 #
 # The types here are those of the inference lattice, of which only these have a meaning: a type, `Const(x)` for exactly `x`, and `PartialStruct` for an object whose fields are known
@@ -15,7 +15,7 @@
 # So what comes out are types that are confirmed, and the audit goes on with these, and not with those of inference.
 
 using Base: morespecific, type_parameter, isvatuple, uniontypes
-using ..Compiler: MethodLookupResult, PartialStruct, basic_blocks_starts, datatype_min_ninitialized, findall, isa_compileable_sig, sptypes_from_meth_instance, validate_sparams
+using ..Compiler: MethodLookupResult, PartialStruct, basic_blocks_starts, datatype_min_ninitialized, find_free_typevars, findall, ignorelimited, isa_compileable_sig, sptypes_from_meth_instance, validate_sparams
 
 const TYPECHECK_MAX_NODES = 3000
 const TYPECHECK_MAX_METHODS = 2000
@@ -46,6 +46,7 @@ mutable struct TypeNode
     const key::TypeKey
     const src::Union{Nothing,CodeInfo}      # the source, as lowering made it
     const ir::Union{Nothing,IRCode}         # the code with the claims
+    const reads::Union{Nothing,Vector{Any}} # what inference took for the type of each variable that a statement of the source reads, for native code
     const args::Vector{Any}
     const types::Vector{Any}                # what is believed of each statement: at first the claim
     const reached::BitSet                   # the blocks that were found by going through the source
@@ -63,7 +64,8 @@ end
 # runs a function to get its result, if it knows the arguments and that there are no effects. This must not be done with a program that is not checked yet, so here the constants
 # are only propagated, but always
 struct CompiledInterpreter <: AbstractInterpreter
-    seen::Vector{Tuple{MethodInstance,Vector{Any},IRCode}}      # each body that it was done with, and the types of the arguments
+    seen::Vector{Tuple{MethodInstance,Vector{Any},IRCode,Vector{Any}}}  # each body that it was done with, the types of the arguments, and `reads`
+    reads::IdDict{InferenceResult,Vector{Any}}  # for each body and each statement of its source: pairs of a variable that it reads, and its type
     world::UInt
     method_table::CachedMethodTable{InternalMethodTable}
     inf_cache::InferenceCache
@@ -71,7 +73,7 @@ struct CompiledInterpreter <: AbstractInterpreter
     inf_params::InferenceParams
     opt_params::OptimizationParams
 end
-CompiledInterpreter(world::UInt) = CompiledInterpreter(Tuple{MethodInstance,Vector{Any},IRCode}[], world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), IdDict{MethodInstance,CodeInstance}(),
+CompiledInterpreter(world::UInt) = CompiledInterpreter(Tuple{MethodInstance,Vector{Any},IRCode,Vector{Any}}[], IdDict{InferenceResult,Vector{Any}}(), world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), IdDict{MethodInstance,CodeInstance}(),
     InferenceParams(), OptimizationParams())
 Compiler.InferenceParams(interp::CompiledInterpreter) = interp.inf_params
 Compiler.OptimizationParams(interp::CompiledInterpreter) = interp.opt_params
@@ -90,9 +92,31 @@ function Compiler.optimize(interp::CompiledInterpreter, opt::OptimizationState{C
     if opt.linfo.def isa Method
         own = OptimizationState(opt.linfo, copy(opt.src), nothing, copy(opt.stmt_info), opt.mod, opt.sptypes, copy(opt.slottypes), opt.inlining, copy(opt.cfg), copy(opt.unreachable),
             copy(opt.bb_states), opt.insert_coverage)
-        push!(interp.seen, (opt.linfo, copy(caller.argtypes), typecheck_passes(own)))
+        push!(interp.seen, (opt.linfo, copy(caller.argtypes), typecheck_passes(own), get(() -> Any[], interp.reads, caller)))
     end
     return invoke(Compiler.optimize, Tuple{AbstractInterpreter,OptimizationState{CompiledInterpreter},InferenceResult}, interp, opt, caller)
+end
+# Inference works with the types that variables have at a statement: it infers the methods that are called for these. In the code with values instead of variables they are not all there, as
+# `y = x` only is another name for a value. So they are written down here, and `typecheck_reads!` tests them
+function Compiler.abstract_eval_basic_statement(interp::CompiledInterpreter, @nospecialize(stmt), sstate::StatementState, sv::InferenceState, result::Union{Nothing,Future{RTEffects}})
+    if sstate.vtypes !== nothing
+        reads = get!(() -> Any[nothing for _ in sv.src.code], interp.reads, sv.result)
+        found = Tuple{Int,Any}[]
+        typecheck_find_reads!(found, isexpr(stmt, :(=)) ? stmt.args[2] : stmt, sstate.vtypes)
+        reads[sv.currpc] = found
+    end
+    return invoke(Compiler.abstract_eval_basic_statement, Tuple{AbstractInterpreter,Any,StatementState,InferenceState,Union{Nothing,Future{RTEffects}}}, interp, stmt, sstate, sv, result)
+end
+function typecheck_find_reads!(found::Vector{Tuple{Int,Any}}, @nospecialize(x), vars::VarTable)
+    if x isa SlotNumber
+        t = widenslotwrapper(ignorelimited(vars[x.id].typ))
+        push!(found, (x.id, t isa Union{Type,Const,PartialStruct} ? t : widenconst(t)))
+    elseif x isa Expr && x.head !== :isdefined && x.head !== :meta
+        for y in x.args
+            typecheck_find_reads!(found, y, vars)
+        end
+    end
+    return nothing
 end
 # The code with the types of inference, before anything is made faster
 function typecheck_passes(opt::OptimizationState)
@@ -108,14 +132,15 @@ mutable struct TypeCheck
     const world::UInt
     const interp::KernelInterpreter
     const compiled::CompiledInterpreter
-    const given::IdDict{TypeKey,IRCode}     # code that is not to be inferred again: that of the ledger
+    const given::IdDict{TypeKey,Tuple{IRCode,Union{Nothing,Vector{Any}}}}   # code that is not to be inferred again, with `reads`: that of the ledger
     const nodes::IdDict{TypeKey,TypeNode}
     const order::Vector{TypeNode}
     const todo::Vector{TypeNode}
     const globals::IdDict{Tuple{Module,Symbol},Any}
+    max::Int                                # so many nodes. A test sets it
 end
-TypeCheck(world::UInt, interp::KernelInterpreter) = TypeCheck(world, interp, CompiledInterpreter(world), IdDict{TypeKey,IRCode}(), IdDict{TypeKey,TypeNode}(), TypeNode[], TypeNode[],
-    IdDict{Tuple{Module,Symbol},Any}())
+TypeCheck(world::UInt, interp::KernelInterpreter) = TypeCheck(world, interp, CompiledInterpreter(world), IdDict{TypeKey,Tuple{IRCode,Union{Nothing,Vector{Any}}}}(), IdDict{TypeKey,TypeNode}(), TypeNode[], TypeNode[],
+    IdDict{Tuple{Module,Symbol},Any}(), TYPECHECK_MAX_NODES)
 
 #########
 # Types #
@@ -287,11 +312,29 @@ function typecheck_below(mi::MethodInstance, i::Int)
     end
     v = (s::UnionAll).var
     ps, ts = unwrap_unionall(s).parameters, unwrap_unionall(mi.specTypes).parameters
+    # With `Vector{T}` somewhere else, `T` can be a larger type than that of `x`
+    for p in ps
+        p === v || typecheck_names(p, v) && return Any
+    end
+    u = (mi.def::Method).sig
+    while u isa UnionAll
+        (typecheck_names(u.var.lb, v) || typecheck_names(u.var.ub, v)) && return Any
+        u = u.body
+    end
     for k = 1:min(length(ps), length(ts))
         (isvarargtype(ps[k]) || isvarargtype(ts[k])) && break
         ps[k] === v && !Base.has_free_typevars(ts[k]) && return Type{T} where T<:ts[k]
     end
     return Any
+end
+function typecheck_names(@nospecialize(t), v::TypeVar)
+    isvarargtype(t) && return Base.isdefined(t, :T) && typecheck_names(t.T, v) || Base.isdefined(t, :N) && t.N === v
+    t === v && return true
+    Base.has_free_typevars(t) || return false
+    for w in find_free_typevars(t)
+        w === v && return true
+    end
+    return false
 end
 function typecheck_named(mi::MethodInstance, i::Int)
     s = (mi.def::Method).sig
@@ -390,9 +433,10 @@ function typecheck_infer(tc::TypeCheck, key::TypeKey)
         return typecheck_convert(tc.interp, key)
     catch e
         e isa InterruptException && rethrow()
-        return nothing
+        return nothing, nothing
     end
 end
+# The code, and `reads` for native code
 function typecheck_convert(interp::AbstractInterpreter, key::TypeKey)
     base = InferenceResult(key.mi)
     if key.known === ()
@@ -407,30 +451,30 @@ function typecheck_convert(interp::AbstractInterpreter, key::TypeKey)
         end
         frame = InferenceState(InferenceResult(key.mi, argtypes, overridden), :no, interp)
     end
-    frame === nothing && return nothing
+    frame === nothing && return nothing, nothing
     typeinf(interp, frame)
-    Compiler.is_inferred(frame) || return nothing
-    return typecheck_passes(OptimizationState(frame, interp))
+    Compiler.is_inferred(frame) || return nothing, nothing
+    return typecheck_passes(OptimizationState(frame, interp)), interp isa CompiledInterpreter ? get(() -> Any[], interp.reads, frame.result) : nothing
 end
 
 function typecheck_node!(tc::TypeCheck, key::TypeKey)
     known = get(tc.nodes, key, nothing)
     known === nothing || return known
-    nd = typecheck_new_node!(tc, key, nothing, nothing)
+    nd = typecheck_new_node!(tc, key, nothing, nothing, nothing)
     tc.nodes[key] = nd
     return nd
 end
-# `code` and `args` are the code and the types of the arguments, if they are not to be looked for
-function typecheck_new_node!(tc::TypeCheck, key::TypeKey, code::Union{Nothing,IRCode}, given::Union{Nothing,Vector{Any}})
+# `code`, `reads` and `given` are the code, the types of variables, and the types of the arguments, if they are not to be looked for
+function typecheck_new_node!(tc::TypeCheck, key::TypeKey, code::Union{Nothing,IRCode}, reads::Union{Nothing,Vector{Any}}, given::Union{Nothing,Vector{Any}})
     m = key.mi.def::Method
     fault, src, ir, args, types = "", nothing, nothing, Any[], Any[]
-    if length(tc.order) >= TYPECHECK_MAX_NODES
+    if length(tc.order) >= tc.max
         fault = "too much code"
     elseif Base.isdefined(m, :generator) || !Base.isdefined(m, :source) || !(m.source isa Union{String,CodeInfo})
         fault = "it has no source"
     else
         src = _uncompressed_ir(m)
-        ir = code === nothing ? typecheck_infer(tc, key) : code
+        ir, reads = code === nothing ? typecheck_infer(tc, key) : (code, reads)
         ir === nothing && (fault = "there is no code")
     end
     if ir !== nothing
@@ -444,7 +488,7 @@ function typecheck_new_node!(tc::TypeCheck, key::TypeKey, code::Union{Nothing,IR
             push!(types, stmt === nothing ? Const(nothing) : t isa Type || t isa Const || t isa PartialStruct ? t : widenconst(t))
         end
     end
-    nd = TypeNode(key, src, ir, args, types, BitSet(), BitSet(), BitSet(), IdSet{TypeNode}(), given !== nothing && typecheck_inlined(key.mi), Union{}, fault, true, true)
+    nd = TypeNode(key, src, ir, reads, args, types, BitSet(), BitSet(), BitSet(), IdSet{TypeNode}(), given !== nothing && typecheck_inlined(key.mi), Union{}, fault, true, true)
     isempty(fault) ? (nd.ret = typecheck_returns(tc, nd)) : (nd.ret = Any)
     push!(tc.order, nd)
     isempty(fault) && push!(tc.todo, nd)
@@ -576,7 +620,7 @@ function typecheck_statement(tc::TypeCheck, nd::TypeNode, i::Int, @nospecialize(
         head === :new && return typecheck_new(tc, nd, stmt)
         head === :leave && return Any
         head === :the_exception && nd.key.native && typecheck_only_tested(nd, i) && return nd.types[i]
-        (head === :pop_exception || head === :meta || head === :loopinfo) && return Const(nothing)
+        (head === :pop_exception || head === :meta || head === :loopinfo || head === :gc_preserve_end) && return Const(nothing)
         if head === :splatnew
             T = typecheck_const(typecheck_operand(tc, nd, stmt.args[1]))
             T !== nothing && T.val isa DataType && isconcretetype(T.val) || return Any
@@ -617,10 +661,20 @@ function typecheck_only_tested(nd::TypeNode, i::Int)
             f isa SSAValue && (f = nd.types[f.id])
             f isa Const && (f = f.val)
             f === isa || f === throw || f === rethrow || return false
+            # The compiler puts a result that it knows into some uses, and in others it can be computed. So it may only choose a branch
+            f === isa && nd.types[j] isa Const && !typecheck_only_chooses((nd.src::CodeInfo).code, Int(ir.debuginfo.codelocs[3j-2])) && return false
             typecheck_uses(Expr(:call, stmt.args[3:end]...), i) && return false
         else
             typecheck_uses(stmt, i) && return false
         end
+    end
+    return true
+end
+# Is the value of the statement `p` of the source only a condition?
+function typecheck_only_chooses(code::Vector{Any}, p::Int)
+    1 <= p <= length(code) && isexpr(code[p], :call) || return false
+    for x in code
+        x isa GotoIfNot || !typecheck_uses(x, p) || return false
     end
     return true
 end
@@ -874,7 +928,7 @@ function typecheck_method(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, @nospeci
         exact &= isdispatchelem(w)
         push!(types, w)
     end
-    types[1] <: Builtin && return nothing
+    account_dispatched(types[1]) || return nothing
     r = findall(Tuple{types...}, method_table(tc.interp); limit=ACCOUNT_MAX_MATCHES)
     r isa MethodLookupResult || return nothing
     exact || return typecheck_methods(tc, nd, types, r)
@@ -1150,6 +1204,12 @@ end
 
 function typecheck_intrinsic(f::IntrinsicFunction, ts::Vector{Any})
     length(ts) >= 2 || return Any
+    if f === Core.Intrinsics.pointerref || f === Core.Intrinsics.pointerset || f === Core.Intrinsics.add_ptr || f === Core.Intrinsics.sub_ptr
+        # Only in code below a trusted method. Who reads from a `Ptr{T}` says that there is a `T`, as with the declared type of a C function
+        P = typecheck_widen(ts[2])
+        P isa DataType && isconcretetype(P) && P <: Ptr || return Any
+        return f === Core.Intrinsics.pointerref ? P.parameters[1] : f === Core.Intrinsics.pointerset ? ts[2] : P
+    end
     if account_in(f, TYPECHECK_CONVERT)
         c = typecheck_const(ts[2])
         length(ts) == 3 && c !== nothing && c.val isa DataType && isprimitivetype(c.val) && typecheck_primitive(ts[3]) !== nothing || return Any
@@ -1214,7 +1274,7 @@ struct TypeState
     at::Int                             # the statement of the source
     sets::Vector{Vector{Any}}           # for each variable: its values, for each variable: is it defined, for each statement: its values
     ups::BitSet                         # the upsilon nodes that can be the last ones of their phic node
-    tries::Vector{NTuple{3,Int}}        # for each `try` around it: the `EnterNode` in the source, the start of the handler there, and in the code (0 if it is not there)
+    tries::Vector{NTuple{3,Int}}        # for each `try` around it: the `EnterNode` in the source, the start of the handler there, and in the code
 end
 
 mutable struct TypeForm
@@ -1299,10 +1359,30 @@ function typecheck_form(tc::TypeCheck, nd::TypeNode)
         typecheck_walk!(f, pop!(f.todo))
     end
     isempty(f.fault) || return f.fault
+    typecheck_handlers(tc, nd) || return "what a variable is in a handler depends on where in the `try` the exception comes from"
     for b = 1:n
         f.states[b] === nothing || push!(nd.reached, b)
     end
     return ""
+end
+
+# In which statements of a `try` something can go wrong is not known in the same way to everybody: the compiler leaves out those of which it thinks that they never throw, and this depends on much. So
+# the values that a phic node can have need to have the same type, and then it makes no difference which ones the compiler takes
+function typecheck_handlers(tc::TypeCheck, nd::TypeNode)
+    ir = nd.ir::IRCode
+    for i = 1:length(ir.stmts)
+        stmt = ir.stmts.stmt[i]
+        stmt isa PhiCNode || continue
+        first = nothing
+        for x in stmt.values
+            x.id in nd.entering || continue
+            t = typecheck_operand(tc, nd, x)
+            isdefined(ir.stmts.stmt[x.id], :val) || continue     # no value: another phic node says if there is one
+            first === nothing && (first = t)
+            typecheck_le(t, first) && typecheck_le(first, t) || return false
+        end
+    end
+    return true
 end
 
 function typecheck_fail!(f::TypeForm, p::Int, text::String)
@@ -1372,7 +1452,6 @@ end
 function typecheck_throw!(f::TypeForm, sets::Vector{Vector{Any}}, ups::BitSet, tries::Vector{NTuple{3,Int}})
     for k = length(tries):-1:1
         (_, at, to) = tries[k]
-        to == 0 && continue     # native code without this handler
         return typecheck_edge!(f, 0, to, at, sets, ups, tries[1:k-1], true)
     end
     return nothing
@@ -1434,6 +1513,34 @@ function typecheck_unassigned(f::TypeForm, @nospecialize(x), sets::Vector{Vector
     return false
 end
 
+# Does each variable that this statement reads have the type that inference took for it?
+# `before` are statements of the code that stand before this one and were not looked at yet: pi nodes give a variable another name after a condition
+function typecheck_reads!(f::TypeForm, p::Int, sets::Vector{Vector{Any}}, before::UnitRange{Int})
+    f.node.key.native || return true
+    reads = f.node.reads
+    # (what is said of a jump or `return` is not written down. It is seen in what the code does)
+    x = f.src.code[p]
+    (x isa GotoIfNot || x isa ReturnNode || x isa GotoNode || x isa EnterNode || isexpr(x, :leave)) && return true
+    reads !== nothing && length(reads) == length(f.src.code) && reads[p] !== nothing || return false
+    for j in before
+        f.ir.stmts.stmt[j] isa PiNode || continue
+        sets = copy(sets)
+        typecheck_extra!(f, j, sets, BitSet())
+    end
+    return typecheck_have(f, reads[p]::Vector{Tuple{Int,Any}}, sets)
+end
+function typecheck_have(f::TypeForm, reads::Vector{Tuple{Int,Any}}, sets::Vector{Vector{Any}})
+    for (v, t) in reads
+        fine = false
+        for y in sets[v]
+            y isa Union{SSAValue,Argument,QuoteNode,GlobalRef} || continue
+            fine |= typecheck_le(typecheck_operand(f.check, f.node, y), t)
+        end
+        fine || return false
+    end
+    return true
+end
+
 # A statement of the code that is only another name, or belongs to a phic node
 function typecheck_extra!(f::TypeForm, j::Int, sets::Vector{Vector{Any}}, ups::BitSet)
     stmt = f.ir.stmts.stmt[j]
@@ -1487,6 +1594,7 @@ function typecheck_walk!(f::TypeForm, b::Int)
             j = main + 1
         end
         typecheck_unassigned(f, x, sets) && return nothing
+        typecheck_reads!(f, p, sets, y === nothing ? (j:(main-1)) : (1:0)) || return typecheck_fail!(f, p, "it is not shown that a variable has the type that inference takes for it")
 
         # the end of a block
         if x isa ReturnNode
@@ -1495,15 +1603,6 @@ function typecheck_walk!(f::TypeForm, b::Int)
         elseif x isa GotoNode || x isa GotoIfNot
             return typecheck_jump!(f, b, p, x, y, j, sets, ups, tries, tested)
         elseif x isa EnterNode
-            if f.node.key.native && !isdefined(x, :scope) && (y === nothing || y isa EnterNode && y.catch_dest == 0 && !isdefined(y, :scope))
-                # The compiler leaves out a handler if it thinks that nothing throws. If something does, the next handler gets the exception. The checked code can do that too, as the
-                # first statement of the handler that is missing here can throw, before it has changed anything
-                sets[2*f.slots+p] = y === nothing ? Any[QuoteNode(nothing)] : Any[SSAValue(main), QuoteNode(nothing)]
-                push!(tries, (p, x.catch_dest, 0))
-                to = y === nothing ? typecheck_target(f, b, j) : b + 1
-                to == 0 && return typecheck_fail!(f, p, "the code goes on in a block that is at its end")
-                return typecheck_edge!(f, b, to, p + 1, sets, ups, tries, false)
-            end
             y isa EnterNode && y.catch_dest != 0 && !isdefined(x, :scope) && !isdefined(y, :scope) &&
                 y.catch_dest in f.ir.cfg.blocks[b].succs && b in f.ir.cfg.blocks[y.catch_dest].preds || return typecheck_fail!(f, p, "the code has no handler")
             typecheck_define!(sets, main)
@@ -1630,13 +1729,6 @@ function typecheck_step!(f::TypeForm, p::Int, @nospecialize(x), @nospecialize(y)
         return y === nothing ? Any[typecheck_value(x)] : nothing
     end
     if y === nothing
-        if x.head === :leave
-            # for a `try` that is not there
-            for a in x.args
-                a === nothing || a isa SSAValue && typecheck_has(sets[2*f.slots+a.id], QuoteNode(nothing)) || return nothing
-            end
-            return Any[QuoteNode(nothing)]
-        end
         x.head === :static_parameter || return nothing
         t = typecheck_parameter(f.node.key.mi, x.args[1]::Int)
         return t isa Const && t.val !== TypeUndefined() ? Any[QuoteNode(t.val)] : nothing
@@ -1730,10 +1822,10 @@ function typecheck_reads(xs::Vector{Any}, k::Int)
     end
     return false
 end
-# What was inferred on the way. The arguments are what the callers have, whose code is tested too
+# What was inferred on the way. The arguments are what the callers have, whose code is tested too, with the types of their variables
 function typecheck_seen!(tc::TypeCheck)
     while !isempty(tc.compiled.seen)
-        x, ts, ir = pop!(tc.compiled.seen)
+        x, ts, ir, reads = pop!(tc.compiled.seen)
         args = Any[]
         for t in ts
             push!(args, t isa Type || t isa Const || t isa PartialStruct || isvarargtype(t) ? t : widenconst(t))
@@ -1744,7 +1836,7 @@ function typecheck_seen!(tc::TypeCheck)
             resize!(args, Int(m.nargs) - 1)
             push!(args, typecheck_tuple(rest))
         end
-        typecheck_new_node!(tc, TypeKey(x, (), true), ir, args)
+        typecheck_new_node!(tc, TypeKey(x, (), true), ir, reads, args)
         # The caller may call the code for more types directly
         more = account_larger(x)
         more isa MethodInstance && validate_sparams(more.sparam_vals) && typecheck_node!(tc, TypeKey(more, (), true))

@@ -160,6 +160,14 @@ const QUIET_INTRINSICS = named(Core.Intrinsics, Symbol[:add_float_fast, :sub_flo
     :sqrt_llvm_fast, :max_float_fast, :min_float_fast, :eq_float_fast, :ne_float_fast, :lt_float_fast, :le_float_fast, :have_fma, :cpu_supports, :add_ptr, :sub_ptr,
     :pointerref, :pointerset, :atomic_fence, :atomic_pointerref, :atomic_pointerset, :atomic_pointerswap, :atomic_pointerreplace])
 
+# These call one of their operands, and find the method like any call does. Only for the code below a trusted method. (Not `invoke`, which can get a `Method`)
+const CALLING_BUILTINS = named(Core, Symbol[:invokelatest, :finalizer, :modifyfield!, :memoryrefmodify!])
+
+# C functions that run no Julia code, whatever they get
+const QUIET_C_FUNCTIONS = Any[:memcpy, :memmove, :memset, :memcmp, :memchr, :strlen, :abs, :labs, :srand, :rand, :time, :clock, :getpid, :malloc, :calloc, :realloc, :free,
+    # of the runtime
+    :jl_stored_inline, :jl_alloc_string, :jl_pchar_to_string, :jl_object_id, :jl_genericmemory_copyto, :jl_get_current_task, :jl_get_tls_world_age, :jl_rethrow, :jl_rethrow_other]
+
 ##########
 # Limits #
 ##########

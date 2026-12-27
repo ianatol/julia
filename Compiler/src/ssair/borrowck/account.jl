@@ -20,7 +20,7 @@
 # A9    each statement has the operations that it should have
 # A11   the operations of a statement are about the values that the statement has as operands
 # A12   no code that the compiler makes for more types than those of the call depends on a type that it does not know. Below a trusted method, no method of the program has a
-#       promise about its effects, and each call is known
+#       promise about its effects, no promise of Julia speaks for code of the program, each call is known, and there is no `try`
 # A13   the type of each statement follows from those of its operands, and the code has everything that can run (typecheck.jl)
 # A10   what can happen after an operation in the code, can happen after it in the blocks of the solver too
 
@@ -68,10 +68,23 @@ const ACCOUNT_INTRINSICS = let I = Core.Intrinsics
         I.sitofp, I.uitofp, I.fptosi, I.fptoui, I.fptrunc, I.fpext, I.trunc_int, I.sext_int, I.zext_int, I.bitcast]
 end
 
-# Intrinsic functions that can run anything
-const ACCOUNT_ROW_NOT_INTRINSICS = let I = Core.Intrinsics
-    IntrinsicFunction[I.llvmcall, I.cglobal, I.atomic_pointermodify]
+# Further ones for code that is not a body. They run nothing either. (`llvmcall`, `cglobal` and `atomic_pointermodify` are missing: they can run or find anything)
+const ACCOUNT_ROW_INTRINSICS = let I = Core.Intrinsics
+    IntrinsicFunction[I.add_float_fast, I.sub_float_fast, I.mul_float_fast, I.div_float_fast, I.neg_float_fast, I.sqrt_llvm_fast, I.max_float_fast, I.min_float_fast,
+        I.eq_float_fast, I.ne_float_fast, I.lt_float_fast, I.le_float_fast, I.have_fma, I.cpu_supports, I.add_ptr, I.sub_ptr, I.pointerref, I.pointerset,
+        I.atomic_fence, I.atomic_pointerref, I.atomic_pointerset, I.atomic_pointerswap, I.atomic_pointerreplace]
 end
+account_plain_intrinsic(f::IntrinsicFunction) = account_in(f, ACCOUNT_INTRINSICS) || account_in(f, ACCOUNT_ROW_INTRINSICS)
+
+# Builtin functions that call an operand like any call does, by dispatch in the newest world. (`invoke` can also run a `Method` or `CodeInstance` that dispatch does not find)
+const ACCOUNT_CALLERS = Any[Core.invokelatest, Core.finalizer, Core.modifyfield!, Core.memoryrefmodify!]
+
+# Functions of the C library that call nothing back. Any other one could run Julia code of the program: it can have got a pointer to it, or a text, now or earlier
+const ACCOUNT_C_FUNCTIONS = Symbol[:memcpy, :memmove, :memset, :memcmp, :memchr, :strlen, :malloc, :calloc, :realloc, :free, :abs, :labs, :rand, :srand, :time, :clock, :getpid,
+    :jl_alloc_string, :jl_pchar_to_string, :jl_stored_inline, :jl_genericmemory_copyto, :jl_get_tls_world_age, :jl_get_current_task, :jl_object_id, :jl_rethrow, :jl_rethrow_other]
+
+# Functions for which the compiler has its own idea of what a call does, instead of asking for the method
+const ACCOUNT_OWN_IDEA = Any[Core.:(!==), Core.:(>:), UnionAll, TypeVar, Tuple, Core.typename, Core._hasmethod, Core.OptimizedGenerics.KeyValue.get, Core.OptimizedGenerics.KeyValue.set]
 
 # The method that `M.x` calls for a module `M`
 const ACCOUNT_MODULE_FIELD = Compiler._findsup(Tuple{typeof(getproperty),Module,Symbol}, nothing, Base.get_world_counter())[1].method
@@ -234,7 +247,7 @@ function account_type_key(key::FnKey)
 end
 function account_types!(w::AccountWalk)
     for fn in w.ledger.order
-        fn.ir isa IRCode && (w.types.given[account_type_key(fn.key)] = fn.ir)
+        fn.ir isa IRCode && (w.types.given[account_type_key(fn.key)] = (fn.ir, nothing))
     end
     for fn in w.ledger.order
         typecheck_node!(w.types, account_type_key(fn.key))
@@ -621,8 +634,24 @@ function account_new!(w::AccountWalk, fn::KFn, ir::IRCode, i::Int, stmt::Expr, t
     end
     account_single!(w, i, ts, T_FORM)
     (T <: Tuple || fieldcount(T) == 0 || !account_in_base(T.name.module)) ||
-        account_fail!(w, i, "A6", str("a new ", T, " outside of a maker"))
+        return account_fail!(w, i, "A6", str("a new ", T, " outside of a maker"))
+    (T <: Tuple || fieldcount(T) == 0 || account_constructs(fn.key.mi, T)) || account_fail!(w, i, "A6", str("a new ", T, ", and this is not one of its constructors"))
     return nothing
+end
+# A trusted function may rely on what a constructor makes sure of. So only that may use `new`: lowering calls its first argument `#ctor-self#`, which is later the last one but the arguments of the
+# method if there are keywords. Other statements `new` come from macros. The type of a closure has no constructor, and its functions are named after the one around it
+function account_constructs(mi::MethodInstance, T::DataType)
+    T <: Function && supertype(T) === Function && T.name.singletonname !== T.name.name && return true
+    m = mi.def::Method
+    m.module === T.name.module || return false
+    names = _uncompressed_ir(m).slotnames
+    for (k, t) in enumerate(unwrap_unionall(mi.specTypes).parameters)
+        k <= Int(m.nargs) && k <= length(names) && names[k] === Base.Symbol("#ctor-self#") || continue
+        only_type(t) || continue
+        u = unwrap_unionall(type_parameter(t))
+        u isa DataType && u.name === T.name && return true
+    end
+    return false
 end
 function account_new_type(ir::IRCode, stmt::Expr)
     t = argextype(stmt.args[1], ir)
@@ -730,7 +759,11 @@ function account_unsure_operand(ops::Vector{AccountOperand}, wide::Bool=false)
     return false
 end
 
+# Builtin functions and opaque closures run code of their own, also if a program defines a method for their types. Such an object can also be behind a larger type, like `Function`
+account_dispatched(@nospecialize(t)) = t isa Union ? account_dispatched(t.a) && account_dispatched(t.b) : disjoint(t, Builtin) && disjoint(t, Core.OpaqueClosure)
+
 function account_lookup(w::AccountWalk, types::Vector{Any})
+    account_dispatched(types[1]) || return nothing
     r = findall(Tuple{types...}, method_table(w.interp); limit=ACCOUNT_MAX_MATCHES)
     r isa MethodLookupResult || return nothing
     ms = MethodMatch[]
@@ -791,7 +824,7 @@ function account_call!(w::AccountWalk, fn::KFn, ir::IRCode, i::Int, stmt::Expr, 
         (length(ops) == 3 && ms !== nothing && length(ms) == 1 && ms[1].method.module === Core && account_stored(w, ms[1].method)) ||
             account_fail!(w, i, "A1", str("a method of `", f, "` that is not in the ledger"), Tuple{types...})
         return AccountCall(f, ops, none)
-    elseif f === UnionAll || f === TypeVar || f === Tuple || f === Core.typename || is_return_type(f)
+    elseif account_in(f, ACCOUNT_OWN_IDEA) || is_return_type(f)
         return account_fail!(w, i, "A1", str("the compiler has its own idea of `", f, "`"))
     end
     return account_methods!(w, fn, i, ops, types, ts)
@@ -814,7 +847,7 @@ function account_methods!(w::AccountWalk, fn::KFn, i::Int, ops::Vector{AccountOp
     methods = Method[]
     for c in cases
         csig = Tuple{c...}
-        known = !(c[1] <: Builtin)
+        known = account_dispatched(c[1])
         for t in c
             known &= account_known(t)
         end
@@ -1015,7 +1048,7 @@ function account_row_call!(w::AccountWalk, row::Row, m::Method, ir::IRCode, stmt
     account_unsure_operand(ops, true) && return "an operand is a type that is not known"
     f = singleton_type(ops[1].type)
     if f isa IntrinsicFunction
-        return account_in(f, ACCOUNT_ROW_NOT_INTRINSICS) ? str("the intrinsic function `", f, "`") : ""
+        return account_plain_intrinsic(f) ? "" : str("the intrinsic function `", f, "`")
     elseif f isa Builtin
         return account_in(f, ACCOUNT_BUILTINS) || account_in(f, ACCOUNT_ROW_BUILTINS) ? "" : str("a call of `", f, "`")
     end
@@ -1028,8 +1061,7 @@ function account_row_call!(w::AccountWalk, row::Row, m::Method, ir::IRCode, stmt
             never |= t === Union{}
         end
         never && continue
-        (account_known(c[1]) && !(c[1] <: Core.OpaqueClosure)) || return str("a call of something that is not known: ", Tuple{c...})
-        c[1] <: Builtin && return str("a call of something that is not known: ", Tuple{c...})
+        account_known(c[1]) && account_dispatched(c[1]) || return str("a call of something that is not known: ", Tuple{c...})
         ms = account_lookup(w, c)
         ms === nothing && return str("too many methods for ", Tuple{c...})
         for match in ms
@@ -1119,23 +1151,24 @@ end
 # With `trusted`, this is about all that a trusted method calls, too. The methods of the program in it may not promise anything, as the compiler would rely on it. This can only be
 # known if each call is, so then `strict` is true for the instances that are really called. The code for more types is as before
 function account_reach(w::AccountWalk, mi::MethodInstance, trusted::Bool)
-    seen, todo = IdDict{Tuple{FnKey,Bool},Nothing}(), Tuple{FnKey,Bool}[]
-    function visit(from, key::FnKey, strict::Bool)
+    # the last one: is it called below a method of Julia with a promise? That promise is not for code of the program
+    seen, todo = IdDict{Tuple{FnKey,Bool,Bool},Nothing}(), Tuple{FnKey,Bool,Bool}[]
+    function visit(from, key::FnKey, strict::Bool, promised::Bool)
         for (k, s) in ((key, strict), (account_larger(key.mi), false))
             k isa MethodInstance && (k = FnKey(k))
             k isa String && return k
             k === nothing && continue
             from === nothing || push!(w.calls, (from, k))
-            (haskey(seen, (k, s)) || haskey(seen, (k, true))) && continue
+            (haskey(seen, (k, s, promised)) || haskey(seen, (k, true, promised))) && continue
             k === key && !strict && from === nothing && continue    # somebody else looks at this one
-            seen[(k, s)] = nothing
-            push!(todo, (k, s))
+            seen[(k, s, promised)] = nothing
+            push!(todo, (k, s, promised))
         end
         return ""
     end
-    what = visit(nothing, FnKey(mi), trusted)
+    what = visit(nothing, FnKey(mi), trusted, false)
     while isempty(what) && !isempty(todo)
-        key, strict = pop!(todo)
+        key, strict, promised = pop!(todo)
         x = key.mi
         m = x.def::Method
         length(seen) <= ACCOUNT_MAX_INSTANCES || return "the code for all types reaches too much"
@@ -1144,22 +1177,25 @@ function account_reach(w::AccountWalk, mi::MethodInstance, trusted::Bool)
             isdefined(m, :source) && m.source !== nothing || return str(m, " has no source")
             what = account_effect_promise(m)
             isempty(what) || return str(m, ": ", what)
+            promised && return str("a method of Julia with a promise about its effects reaches ", m)
         end
+        promised |= trusted && (!isdefined(m, :source) || m.source === nothing || !isempty(account_effect_promise(m)))
         ir = infer_ir(w.interp, key)
         ir === nothing && return str("no code for ", x)
         for i = 1:length(ir.stmts)
             stmt = ir.stmts.stmt[i]
+            trusted && stmt isa EnterNode && return str("a handler that the compiler may leave out in ", x)
             stmt isa Expr || continue
             next = FnKey[]
             if stmt.head === :call
                 what = account_reach_call!(w, next, m, ir, i, stmt, strict)
             elseif strict && stmt.head === :foreigncall
-                what = account_reach_c!(w, next, m, ir, stmt)
+                what = account_reach_c(stmt)
             elseif strict && !account_in(stmt.head, ACCOUNT_HEADS) && !account_in(stmt.head, ACCOUNT_REACH_HEADS)
                 what = str("`", stmt.head, "`")
             end
             for y in next
-                isempty(what) && (what = visit(key, y, strict))
+                isempty(what) && (what = visit(key, y, strict, promised))
             end
             isempty(what) || return str(what, " in ", x)
         end
@@ -1174,8 +1210,7 @@ function account_reach_types!(w::AccountWalk, next::Vector{FnKey}, types::Vector
     for t in types
         t === Union{} && return true
     end
-    types[1] <: Builtin && return false
-    types[1] isa DataType && types[1].name === unwrap_unionall(Core.OpaqueClosure).name && return false
+    account_dispatched(types[1]) || return false
     r = findall(Tuple{types...}, method_table(w.interp); limit)
     r isa MethodLookupResult || return false
     for match in r.matches
@@ -1186,7 +1221,7 @@ function account_reach_types!(w::AccountWalk, next::Vector{FnKey}, types::Vector
 end
 function account_reach_object!(w::AccountWalk, next::Vector{FnKey}, @nospecialize(t))
     f = singleton_type(t)
-    f isa IntrinsicFunction && return true
+    f isa IntrinsicFunction && return account_plain_intrinsic(f)
     f isa Builtin && return account_runs_nothing(f)
     for u in uniontypes(widenconst(t))
         account_reach_types!(w, next, Any[u, Vararg{Any}]) || return false
@@ -1194,14 +1229,10 @@ function account_reach_object!(w::AccountWalk, next::Vector{FnKey}, @nospecializ
     return true
 end
 
-function account_reach_c!(w::AccountWalk, next::Vector{FnKey}, m::Method, ir::IRCode, stmt::Expr)
-    isexpr(stmt.args[1], :tuple) || return "a C function that is not known"
-    for k = 6:length(stmt.args)
-        t = argextype(stmt.args[k], ir)
-        T = widenconst(t)
-        T <: Ptr || T <: Type && account_stored(w, m) || account_reach_object!(w, next, t) || return "a C function gets an object that it may call"
-    end
-    return ""
+function account_reach_c(stmt::Expr)
+    f = stmt.args[1]
+    isexpr(f, :tuple) && length(f.args) == 1 && f.args[1] isa QuoteNode && account_in(f.args[1].value, ACCOUNT_C_FUNCTIONS) && return ""
+    return str("the C function ", f, " may run Julia code")
 end
 
 # At least as many methods as inference looks at. With more than these it knows nothing about the call. For a call with keyword arguments it is asked for the function itself
@@ -1254,7 +1285,7 @@ function account_reach_call!(w::AccountWalk, next::Vector{FnKey}, m::Method, ir:
                 account_unsure(isvarargtype(t) ? unwrapva(t) : t, true) && return unsure
             end
             fine || account_reach_types!(w, next, types, strict ? ACCOUNT_MAX_MATCHES : account_limit(w, m, types)) || !strict || return ACCOUNT_UNKNOWN
-            return ""
+            return account_own_idea(w, f, next)
         end
         strict || return "`f(x...)`"
         account_reach_object!(w, next, argextype(stmt.args[3], ir)) || return ACCOUNT_UNKNOWN
@@ -1274,10 +1305,10 @@ function account_reach_call!(w::AccountWalk, next::Vector{FnKey}, m::Method, ir:
         f === (===) && !(ir.stmts.type[i] isa Const) && continue
         return unsure
     end
-    f isa IntrinsicFunction && return ""
+    f isa IntrinsicFunction && return account_plain_intrinsic(f) ? "" : str("a call of `", f, "`")
     if f isa Builtin
         account_runs_nothing(f) && return ""
-        strict || return str("a call of `", f, "`")
+        strict && account_in(f, ACCOUNT_CALLERS) || return str("a call of `", f, "`")
         for k = 2:length(ops)
             account_reach_object!(w, next, ops[k].type) || return ACCOUNT_UNKNOWN
         end
@@ -1287,6 +1318,15 @@ function account_reach_call!(w::AccountWalk, next::Vector{FnKey}, m::Method, ir:
     cases = account_cases(types)
     for c in (cases === nothing ? Vector{Any}[types] : cases)
         account_reach_types!(w, next, c, strict ? ACCOUNT_MAX_MATCHES : account_limit(w, m, c), strict ? ops : AccountOperand[]) || !strict || return ACCOUNT_UNKNOWN
+    end
+    return account_own_idea(w, f, next)
+end
+# If the compiler does not ask for the method, only one of Julia does the same as what it does. For `!==` and `>:` these are the ones in Core
+function account_own_idea(w::AccountWalk, @nospecialize(f), next::Vector{FnKey})
+    account_in(f, ACCOUNT_OWN_IDEA) || is_return_type(f) || return ""
+    for key in next
+        m = key.mi.def::Method
+        account_stored(w, m) && (!(f === Core.:(!==) || f === Core.:(>:)) || m.module === Core) || return str("the compiler has its own idea of `", f, "`, and does not run ", m)
     end
     return ""
 end

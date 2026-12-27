@@ -117,17 +117,54 @@ end
         @test fine(walks(instance(m, f, Int), trusted))
     end
     key, other = BC.FnKey(instance(m, :f, Int)), BC.FnKey(instance(m, :a, Int))
-    there(todo, alls, all) = invokelatest(BC.is_there, todo, alls, key, all)
+    there(todo, alls, all, under=fill(false, length(todo)), promised=false) = invokelatest(BC.is_there, todo, alls, under, key, all, promised)
     @test there([key], [true], true) && there([key], [true], false) && there([key], [false], false) && !there([key], [false], true) && !there([other], [true], false) && !there(BC.FnKey[], Bool[], false)
+    @test there([key], [true], true, [true], true) && there([key], [true], true, [true], false) && !there([key], [true], true, [false], true)
     @test BC.has_instance([key.mi], key.mi) && !BC.has_instance([other.mi], key.mi)
 end
 
-# What a C function gets matters for a trusted method alone. If one operand is known and the next one is not, the answer is no
-@testset "objects for C" begin
-    m = make("h(x) = 1\nall(x) = 0\n" * join(("struct T$i end\nall(::T$i) = $i" for i in 1:40), "\n") *
-        "\nf(@nospecialize(x::Integer)) = (ccall(:nothing_like_this, Cvoid, (Any,), all); 1)\ng(x::Int) = (ccall(:nothing_like_this, Cvoid, (Any, Any), h, all); 1)\nk(x::Int) = (ccall(:nothing_like_this, Cvoid, (Any, Any), h, h); 1)")
-    @test fine(walks(instance(m, :f, Int), false)) && says(walks(instance(m, :f, Int), true), "C function")
-    @test says(walks(instance(m, :g, Int), true), "C function") && fine(walks(instance(m, :k, Int), true))
+# What a C function runs matters for a trusted method alone
+@testset "C functions" begin
+    m = make("f(@nospecialize(x::Integer)) = (ccall(:nothing_like_this, Cvoid, (Int,), 1); 1)\nk(x::Int) = (ccall(:abs, Cint, (Cint,), 1); 1)")
+    @test fine(walks(instance(m, :f, Int), false)) && says(walks(instance(m, :f, Int), true), "C function") && fine(walks(instance(m, :k, Int), true))
+    names(xs) = sort!(String[string(x) for x in xs])
+    @test names(BC.QUIET_C_FUNCTIONS) == names(BC.ACCOUNT_C_FUNCTIONS)
+end
+
+# A promise of a method of Julia speaks for the methods of Julia
+@testset "below a promise of Julia" begin
+    m = make("struct D; v::Int; end\nBase.convert(::Type{D}, x::Int) = D(x)\nf(x::Int) = (D[x]; nothing)\ng(x::Int) = (convert(D, x); D[D(1)]; nothing)\nh(x::Int) = (Int[x]; nothing)
+        struct E; v::Int; end\nBase.convert(::Type{E}, x::Int) = E(x)\nboth(x::Int) = (convert(E, x); E[x]; nothing)\nother(x::Int) = (E[x]; convert(E, x); nothing)")
+    text = "a method of Julia "
+    @test says(walks(instance(m, :f, Int), true), "by way of a method of Julia that has a promise", "a method of Julia with a promise") && fine(walks(instance(m, :h, Int), true))
+    # the same method, with and without a promise above it
+    for name in (:both, :other)
+        @test all(!isempty, walks(instance(m, name, Int), true))
+    end
+    @test fine(walks(instance(m, :f, Int), false))
+end
+
+# Methods that a program adds to a function of which the compiler has its own idea
+@testset "functions that the compiler knows" begin
+    m = make("struct D; v::Int; end\nCore.:(!==)(a::D, b::D) = false\nCore.:(>:)(a::D, b::D) = false\nconst KV = Core.OptimizedGenerics.KeyValue\nKV.get(d::D, k) = 1\nKV.set(d::D, k, v) = d
+        f1(x::Int) = (D(x) !== D(2); nothing)\nf2(x::Int) = (>:(D(x), D(2)); nothing)\nf3(x::Int) = (KV.get(D(x), 1); nothing)\nf4(x::Int) = (KV.set(D(x), 1, 2); nothing)\nf5(x::Int) = (!==((D(x), D(2))...); nothing)
+        r1(x::Int) = (x !== 2; nothing)\nr2(x::Int) = (>:(Int, Any); nothing)\nr3(x::Int) = (D(x) !== 1; nothing)\nr4(x::Int) = (UnionAll; Core.typename(Int); nothing)")
+    for i in 1:5
+        @test (i, says(walks(instance(m, Symbol(:f, i), Int), true), "the compiler does not run each method", "the compiler has its own idea")) == (i, true)
+    end
+    for i in 1:4
+        @test (i, fine(walks(instance(m, Symbol(:r, i), Int), true))) == (i, true)
+    end
+    known(xs) = Set{Any}(xs)
+    @test known(BC.ACCOUNT_OWN_IDEA) == known(vcat(BC.COMPILER_KNOWS, Any[f for (f, _) in BC.EXACT_FORMS]))
+end
+
+# Builtin functions and opaque closures never run a method that a program defines for their types
+@testset "what dispatch does not decide" begin
+    for (t, yes) in Any[(typeof(sin), true), (Core.TypeEgal{Int}, true), (Int, true), (Core.OpaqueClosure{Tuple{Int},Int}, false), (Core.OpaqueClosure, false), (Core.Builtin, false), (typeof(isa), false), (Function, false), (Any, false),
+                        (Union{Int,typeof(isa)}, false), (Union{typeof(sin),typeof(cos)}, true), (Core.IntrinsicFunction, false)]
+        @test (t, BC.found_by_dispatch(t), BC.account_dispatched(t)) == (t, yes, yes)
+    end
 end
 
 @testset "too much code" begin
@@ -240,26 +277,30 @@ end
     @test object(T(get(m, :many))) == (true, 21, true, 21) && object(T(get(m, :all))) == (false, 0, false, 0) && object(Union{T(get(m, :many)),T(get(m, :user))}) == (true, 22, true, 22) && object(Any)[[1, 3]] == (false, false)
 
     # C functions, and other statements
-    base = which(sizeof, (Int,))
-    c(args...) = Expr(:foreigncall, Expr(:tuple, QuoteNode(:f)), Cvoid, Core.svec(), 0, QuoteNode(:ccall), args...)
-    looked_at = BC.FnKey[]
     function other(stmt, by, ts...)
         ir = small_fn(Any[stmt], Any[Any]; argtypes=Any[Nothing, ts...]).ir
-        x, y = BC.FnKey[], BC.FnKey[]
-        a = invokelatest(BC.reached_otherwise!, kernel(), x, by, ir, stmt)
-        b = stmt.head === :foreigncall ? invokelatest(BC.account_reach_c!, audit(instance(m, :user)), y, by, ir, stmt) : a === nothing ? "" : "x"
-        names_of(x) == names_of(y) || error("not the same methods")
-        empty!(looked_at); append!(looked_at, x)
+        a = invokelatest(BC.reached_otherwise!, kernel(), BC.FnKey[], by, ir, stmt)
+        b = stmt.head === :foreigncall ? invokelatest(BC.account_reach_c, stmt) : a === nothing ? "" : "x"
         return a === nothing, b == ""
     end
     yes, no = (true, true), (false, false)
-    @test other(c(A(1)), user, Int) == yes && other(c(A(1)), user, Ptr{Int}) == yes && other(c(q(:user)), user) == yes && other(c(q(:all)), user) == no && other(c(1, q(:all)), base) == no
-    @test other(Expr(:foreigncall, A(1), Cvoid, Core.svec(), 0, QuoteNode(:ccall)), user, Ptr{Cvoid}) == no
-    # Julia itself gives types to C functions, which do not call them
-    @test other(c(Int), base) == yes && isempty(looked_at) && other(c(A(1)), base, Type) == yes && isempty(looked_at)
-    @test other(c(Int), user) == yes && !isempty(looked_at) && other(c(A(1)), user, Type) == no
-    # an address is no object. (There may be methods with which it can be called.)
-    @test other(c(A(1)), user, Ptr{get(m, :PP)}) == yes && isempty(looked_at)
+    # only one that is known, whatever it gets
+    c(f, args...) = Expr(:foreigncall, f, Cvoid, Core.svec(), 0, QuoteNode(:ccall), args...)
+    tuple_(xs...) = Expr(:tuple, xs...)
+    @test other(c(tuple_(QuoteNode(:memcpy)), A(1)), user, Ptr{Int}) == yes && other(c(tuple_(QuoteNode(:strlen)), q(:all)), user) == yes
+    for f in (tuple_(QuoteNode(:qsort)), tuple_(QuoteNode(:jl_eval_string)), tuple_(QuoteNode(:jl_call0)), tuple_(QuoteNode(:nothing_like_this)), tuple_(QuoteNode(:memcpy), "libmine"), tuple_(GlobalRef(Main, :memcpy)), tuple_(:memcpy), tuple_(), A(1), QuoteNode(:memcpy), :memcpy)
+        @test (f, other(c(f, A(1)), user, Int)) == (f, no)
+    end
+    # intrinsic functions, and builtin functions that can call something that dispatch does not find
+    I = Core.Intrinsics
+    for f in (I.atomic_pointermodify, I.llvmcall, I.cglobal, Core.invoke, Core.invoke_in_world, Core._call_in_world_total), all in (true, false)
+        s_ = reach(E(QuoteNode(f), 1, q(:h)), all)
+        @test (f, isempty(s_[2]), isempty(s_[4])) == (f, false, false)
+    end
+    @test finds(reach(E(QuoteNode(I.pointerref), 1, 2, 3), true), 0)
+    names(xs) = sort!(String[string(x) for x in xs])
+    @test names(BC.CALLING_BUILTINS) == names(BC.ACCOUNT_CALLERS)
+    @test all(f -> BC.quiet_intrinsic(f) == BC.account_plain_intrinsic(f), [getfield(I, n) for n in Base.names(I; all=true) if getfield(I, n) isa Core.IntrinsicFunction])
     @test other(Expr(:foreignglobal, Expr(:tuple, QuoteNode(:f))), user) == yes && other(Expr(:new, Int), user) == yes && other(Expr(:cfunction), user) == no && other(Expr(:method), user) == no
 
     # how many methods matter for inference

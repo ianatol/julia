@@ -190,9 +190,21 @@ const WRONG_EXCEPTIONS = Any[Expr(:call, isa, 1, S(1)), Expr(:call, isa, S(1), S
         must(phrase_of(ask_call(intrinsic(f), ts)) === :intrinsic, ("accepted", f, ts))
     end
     for (i, (stmts, types, argtypes)) in enumerate(RIGHT_STATEMENTS), idx in eachindex(stmts)
+        t = types[idx]
+        if Meta.isexpr(stmts[idx], (:new, :splatnew)) && t isa DataType && parentmodule(t) === (@__MODULE__)
+            # only a constructor may do this, or no `new` would go past it
+            must(phrase_of(ask(stmts, types, argtypes; idx)) === :new, ("accepted outside of the constructors", i, stmts[idx]))
+            must(!is_refused(ask(stmts, types, argtypes; idx, mi=constructor(t))), ("refused", i, stmts[idx]))
+            must(phrase_of(ask(stmts, types, argtypes; idx, mi=constructor(t === UserText ? UserPoint : UserText))) === :new, ("accepted in the constructor of another type", i, stmts[idx]))
+            continue
+        end
         must(!is_refused(ask(stmts, types, argtypes; idx)), ("refused", i, stmts[idx]))
     end
     for (i, (phrase, stmts, types, argtypes)) in enumerate(MORE_WRONG_STATEMENTS)
+        # also in a constructor
+        T = Meta.isexpr(stmts[end], (:new, :splatnew)) && !isempty(stmts[end].args) ? stmts[end].args[1] : nothing
+        T isa DataType && parentmodule(T) === (@__MODULE__) && !isabstracttype(T) && !isprimitivetype(T) &&
+            must(phrase_of(ask(stmts, types, argtypes; mi=constructor(T))) === phrase, ("not refused with $phrase in a constructor", i, stmts[end]))
         must(phrase_of(ask(stmts, types, argtypes)) === phrase, ("not refused with $phrase", i, stmts[end], phrase_of(ask(stmts, types, argtypes))))
     end
     for use in WRONG_EXCEPTIONS
@@ -393,13 +405,13 @@ const PROGRAM_PAIRS = Any[
     ("C code", :form, "f(x::Int) = x", "f(x::Int) = ccall(:abs, Cint, (Cint,), 1 % Cint)", "f, (Int,)"),
     ("an object of Base", :new, "f(x::Int) = x:x", "@eval f(x::Int) = \$(Expr(:new, UnitRange{Int}, 5, :x))", "f, (Int,)"),
     ("an opaque closure", :form, "f(x::Int) = (() -> x)()", "f(x::Int) = (Base.Experimental.@opaque () -> x)()", "f, (Int,)"),
-    ("a scope", :form, "f(x::Int) = try; x; catch; 1; end", "@eval f(x::Int) = \$(Expr(:tryfinally, :x, nothing, 1))", "f, (Int,)"),
+    ("a scope", :form, "f(x::Int) = try; [1][x]; catch; 1; end", "@eval f(x::Int) = \$(Expr(:tryfinally, :([1][x]), nothing, 1))", "f, (Int,)"),
     # rows
     ("types of a row", :types, "f(v::Vector{Int}) = size(v)", "f(v::Array{Int,3}) = size(v)", "f, (typeof(ARG),)"),
     ("the row of a more specific method", :form, "f(v::Vector{Int}) = v[1]", "struct T; a::Int; end\nBase.getindex(v::Vector{T}, i::Int) = ccall(:abs, Cint, (Cint,), 1)\nf(v::Vector{T}) = v[1]", "f, (typeof(ARG),)"),
     ("any bits", :premise, "f(n::Int) = Vector{Int}(undef, n)", "f(n::Int) = Vector{Bool}(undef, n)", "f, (Int,)"),
     ("any bits, matrix", :premise, "f(n::Int) = Matrix{Int}(undef, n, n)", "f(n::Int) = Matrix{UnitRange{Int}}(undef, n, n)", "f, (Int,)"),
-    ("rethrow", :premise, "f(n::Int) = try; n == 5 && throw(n); n; catch; rethrow(); end", "f(n::Int) = (try; n; catch; end; n == 5 && rethrow(); n)", "f, (Int,)"),
+    ("rethrow", :premise, "f(n::Int) = try; n == 5 && throw(n); n; catch; rethrow(); end", "f(n::Int) = (try; [1][n]; catch; end; n == 5 && rethrow(); n)", "f, (Int,)"),
     ("rethrow in the block", :premise, "f(n::Int) = try; n == 5 && throw(n); n; catch; rethrow(); end", "f(n::Int) = try; n == 5 && rethrow(); n; catch; 1; end", "f, (Int,)"),
 ]
 
@@ -923,7 +935,7 @@ end
         @test said("Base.Experimental.@max_methods 30 function h end\n$many", "h(TS[x])") == phrases
         P = "struct P; n::Int; end\n$(promise)(p::P)(x::Int) = 1\nconst M = which(P(1), (Int,))"
         # an object with only plain fields can be called too
-        @test said(P, "invoke(P(x), M, 1)") == phrases
+        @test said(P, "invoke(P(x), M, 1)") == [:not_readable]       # `invoke` can also have a method that is found nowhere
         @test said(P, "invokelatest(P(x), 1)") == phrases
         # a call with keyword arguments is one of `Core.kwcall`, but inference takes the number of methods of the function
         @test said("Base.Experimental.@max_methods 30 function h end\n$many", "h(TS[x]; k=2)") == phrases
