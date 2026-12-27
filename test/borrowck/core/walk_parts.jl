@@ -103,7 +103,7 @@ end
 @testset "with and without `trusted`" begin
     B = "bar(@nospecialize(x)) = Base.inferencebarrier(x)\n"
     for (source, wide) in ((B * "f(@nospecialize(x::Integer)) = (bar(abs)(x); 1)", false), ("h(x) = 1\nf(@nospecialize(x::Integer)) = (@cfunction(h, Int, (Int,)); 1)", false),
-                           ("$(P)h(x) = 1\nf(@nospecialize(x::Integer)) = h(x)", false), ("f(@nospecialize(x::Integer)) = (typeof(x); 1)", true))
+                           ("$(P)h(x) = 1\nf(@nospecialize(x::Integer)) = h(x)", false), ("f(@nospecialize(x::Integer)) = (typeof(x); 1)", true), ("f(@nospecialize(x::Integer)) = (try; [1][2]; catch; end; 1)", false))
         mi = instance(make(source), :f, Int)
         @test fine(walks(mi, false))
         @test all(isempty, walks(mi, true)) == wide && any(isempty, walks(mi, true)) == wide
@@ -162,9 +162,57 @@ end
 # Builtin functions and opaque closures never run a method that a program defines for their types
 @testset "what dispatch does not decide" begin
     for (t, yes) in Any[(typeof(sin), true), (Core.TypeEgal{Int}, true), (Int, true), (Core.OpaqueClosure{Tuple{Int},Int}, false), (Core.OpaqueClosure, false), (Core.Builtin, false), (typeof(isa), false), (Function, false), (Any, false),
-                        (Union{Int,typeof(isa)}, false), (Union{typeof(sin),typeof(cos)}, true), (Core.IntrinsicFunction, false)]
+                        (Union{Int,typeof(isa)}, false), (Union{typeof(sin),typeof(isa)}, false), (Union{typeof(isa),Core.TypeEgal{Int}}, false), (Union{String,Core.OpaqueClosure}, false), (Union{typeof(sin),typeof(cos)}, true), (Core.IntrinsicFunction, false)]
         @test (t, BC.found_by_dispatch(t), BC.account_dispatched(t)) == (t, yes, yes)
     end
+end
+
+# `new` for a type of the program: only in the constructors that stand in the `struct`
+@testset "who may use `new`" begin
+    m = make("""
+        struct V; a::Int; V(a) = new(a); V(a, b; k=1) = new(k); end
+        V(a, b, c) = 1
+        struct U; a::Int; U(a) = new(a); end
+        struct P{T}; a::T; P{T}(a) where T = new{T}(a); P(a::T) where T = new{T}(a); end
+        struct Like <: Function; a::Int; Like(a) = new(a); end
+        abstract type Fun <: Function end
+        struct Like2 <: Fun; a::Int; end
+        plain(x) = x
+        inside(x) = (var"#ctor-self#" = V; 1)
+        value(var"#ctor-self#") = 1
+        clos(x) = y -> x + y
+        module Other; import ..V; (var"#ctor-self#"::Type{V})(a, b, c, d) = 1; end
+        """)
+    V, U, Pp, Like = get(m, :V), get(m, :U), get(m, :P), get(m, :Like)
+    TE = Core.TypeEgal
+    both(mi, T) = (invokelatest(BC.makes_own, mi, T) || invokelatest(BC.is_closure_type, T), invokelatest(BC.account_constructs, mi, T))
+    plain, I = instance(m, :plain, Int), Int
+    # the body with keywords has the type as a later argument
+    body = only(x for x in (C.specialize_method(only(methods(f)), Tuple{typeof(f),I,TE{V},I,I}, Core.svec()) for f in (get(m, n).instance for n in names(m; all=true) if occursin("kw_body", string(n)))))
+    for (mi, T, yes) in Any[(instance(Tuple{TE{V},I}), V, true), (body, V, true), (instance(Tuple{TE{V},I,I,I}), V, false), (instance(Tuple{TE{U},I}), V, false), (instance(Tuple{TE{V},I}), U, false), (plain, V, false),
+                            (instance(m, :inside, I), V, false), (instance(m, :value, I), V, false), (instance(m, :value, TE{Union{V,U}}), V, false), (instance(Tuple{TE{V},I,I,I,I}), V, false),
+                            (instance(Tuple{TE{Pp{I}},I}), Pp{I}, true), (instance(Tuple{TE{Pp},I}), Pp{I}, true), (instance(Tuple{TE{Pp{I}},I}), V, false),
+                            (plain, typeof(invokelatest(get(m, :clos), 1)), true), (plain, Like, false), (plain, get(m, :Like2), false), (instance(Tuple{TE{Like},I}), Like, true)]
+        @test (mi, T, both(mi, T)) == (mi, T, (yes, yes))
+    end
+end
+
+# What was looked up below a trusted method, and which globals, is evidence like all other
+@testset "evidence below a trusted method" begin
+    m = make("const N = 5\nh(x) = x + N\nnone(x::String) = 1\nconst HS = Union{typeof(h),typeof(none)}[h]\nh2(x) = x\nafter(x) = (h(x); 1)\nconst R = Ref{Union{Int,String}}(\"a\")\n@eval g(x::Int) = (\$(Expr(:meta, :own, :trusted, :why)); after(x); none(R[]); nothing)\nglobal VAR::Int = 1\nN2() = (VAR; N)\ng2(x::Int) = N2()")
+    K = kernel()
+    K.ledger = BC.Ledger(now(), BC.FnKey(instance(m, :g, Int)), core_table())
+    @test invokelatest(BC.walk_code, K, instance(m, :g, Int), true) === nothing
+    looked = [e.method for e in K.ledger.evidence if e isa BC.Lookup]
+    uses = [e.ref.name for e in K.ledger.evidence if e isa BC.BindingUse]
+    @test only(methods(get(m, :h))) in looked && only(methods(get(m, :after))) in looked && nothing in looked
+    @test :N in uses && :h in uses && :after in uses && :getindex in uses
+    # there is really no method where this is said
+    @test all(e -> !(e isa BC.Lookup) || e.method !== nothing || isempty(Base._methods_by_ftype(e.sig, -1, now())), K.ledger.evidence)
+    K.ledger = BC.Ledger(now(), BC.FnKey(instance(m, :g2, Int)), core_table())
+    invokelatest(BC.walk_code, K, instance(m, :N2), true)       # the global is a statement of its own
+    @test all(e -> e isa BC.Lookup || e isa BC.BindingUse, K.ledger.evidence)
+    @test :N in [e.ref.name for e in K.ledger.evidence if e isa BC.BindingUse]
 end
 
 @testset "too much code" begin

@@ -293,8 +293,6 @@ gate.jl has_type_of_type: t === Any -> false
     Implied: `Any` is no `Type`, and has no parameters, so the last line says the same.
 gate.jl has_type_of_type: has_type_of_type(t.var, depth + 1) -> false
     Implied: a variable that does not occur in the body makes no `UnionAll`, and the walk of the body looks at its bounds too.
-gate.jl reached_case!: f isa Type -> true
-    Implied: the first type of a call is the type of the function, and never a `Vararg`.
 gate.jl surely_matched: match.spec_types === sig -> false
     Implied: `meets` says yes if the claim is one of the two types.
 gate.jl growing_recursion: j in edges[i] -> false
@@ -327,12 +325,6 @@ interface.jl parameters_known: isvarargtype(t) -> true
     Implied: `Type{T}` has a field `T` too, which is what the next line looks at. No other type has one.
 interface.jl parameters_known: Base.isdefined(t, :T) -> true
     Implied: `Vararg` in a signature is `Vararg{Any}`, and has the field.
-interface.jl hides_type: hides_type(t.var, depth + 1) -> false
-    Implied: a variable that does not occur in the body makes no `UnionAll`, and the walk of the body looks at its bounds too.
-interface.jl hides_type: t !== Type -> true
-    The line is never reached with a `Type`, as `Type{T}` is no `DataType`. This is a mistake of the core, see "types that hide a type parameter" in inference_parts.jl.
-interface.jl hides_type: Base.has_free_typevars(t) -> false
-    The line is never reached with a `Type`, as `Type{T}` is no `DataType`. This is a mistake of the core, see "types that hide a type parameter" in inference_parts.jl.
 interface.jl meets: a <: r || b <: r -> false
     It only saves time: the loop says the same for each piece.
 interface.jl meets: a <: r -> false
@@ -373,20 +365,14 @@ interface.jl infer_ir_or_throw: frame === nothing -> false
     Implied: the next line would throw an error, for which `infer_ir` returns `nothing` as well.
 interface.jl infer_ir_or_throw: Compiler.:⊑(widenslotwrapper(frame.bestguess), widenslotwrapper(general.bestguess)) -> true
     No program is known for which inference finds a result with the constants that is not below the one without them.
-interface.jl infer_ir_or_throw: native === nothing -> false
-    Implied: the next line would throw an error, for which `infer_ir` returns `nothing` as well.
 interface.jl infer_ir_or_throw: [~IR_FLAGS_REMOVABLE] -> true
     All flags except `@inbounds` would be lost, and nobody reads them.
 interface.jl infer_frame: [Compiler.is_inferred(frame)] -> true
     Implied: `typeinf` only returns when the first body is inferred.
-interface.jl same_or_number: a === b -> false
-    Implied: a thing is below itself in the lattice.
 interface.jl same_with_exceptions: more = true -> false
     Implied: a statement only uses statements before it, and for variables the next line sets `more`.
 interface.jl same_with_exceptions: isdefined(stmt, :val) -> true
     Implied: in the source of a method, each `return` has a value (`lowered`).
-interface.jl same_with_exceptions: k >= 2 -> true
-    Implied: argument 1 would only be seen as a function that is allowed if the exception itself were one of these four.
 interface.jl same_with_exceptions: stmt.head === :call -> true
     Implied: only in a call the first argument is a function.
 interface.jl same_with_exceptions: [f isa GlobalRef] -> true
@@ -503,8 +489,6 @@ lower.jl lower!: stmt === nothing -> false
     The first of two such changes, the other one is noticed. Implied: the next line gives `nothing` no value either, and it has no operands.
 account.jl account_right: match.fully_covers -> true
     Implied by `meets`: if the types are those of the call, nothing is missing.
-account.jl account_reach: haskey(seen, (k, true)) -> false
-    It only saves time: the same code would be looked at again, with fewer questions.
 account.jl account_reach: isdefined(m, :source) -> true
     Implied: only generated methods, builtin functions and opaque closures have a method without the field `source`. The condition before takes the first, and the walk refuses a call of the others.
 account.jl account_splat: [isvarargtype(e)] -> true
@@ -517,3 +501,87 @@ account.jl account_parameter_type: x isa DataType -> true
     Implied: a type that is no variable, `UnionAll`, `Union`, `Vararg` or `Type{T}` is a `DataType`, and those come before.
 account.jl account_recursion!: length(many[m]) > 1 -> true
     It only saves time: with one instance, no other one can be found.
+account.jl account_reach: haskey(seen, (k, true, promised)) -> false
+    It only saves time: the same code is looked at once more, with less to be tested.
+account.jl account_types!: fn.ir isa IRCode -> true
+    Implied: a ledger in which a body has no code has a refusal, and then the audit ends before this.
+account.jl account_types!: w.types.given[account_type_key(fn.key)] = (fn.ir, nothing) -> true
+    It saves inferring the code again. That the code of the ledger is this code is tested by itself (`account_compare`).
+account.jl account_constructs: T <: Function -> true
+    Implied by the next condition.
+account.jl account_constructs: supertype(T) === Function -> true
+    Implied: only a type that lowering makes for a function in another one has another name for its object than for itself, and all of these are below `Function`.
+account.jl account_constructs: k <= Int(m.nargs) -> true
+    Implied: the types of an instance are those of the arguments. With varargs there can be more, and the variables after the arguments have other names, unless a program uses this one.
+account.jl account_constructs: k <= length(names) -> true
+    Without it an error ends the audit, which is no yes. This needs a method with varargs, more arguments than variables, and no constructor.
+account.jl account_lookup: account_dispatched(types[1]) -> true
+    Implied: `account_call!` handles builtin functions before, and `account_methods!` tests each case.
+account.jl account_row_call!: account_known(c[1]) -> true
+    Implied for the rows that there are: they call nothing of a type that is not known, and for one with many methods `account_lookup` finds too many.
+gate.jl authorize_new: !is_opaque(t) -> true
+    Implied: an opaque type has no constructor in a `struct`, and is no closure.
+gate.jl makes_own: x isa Type -> true
+    Implied: `unwrap_unionall(nothing)` is `nothing`, which is no `DataType`.
+gate.jl is_closure_type: supertype(t) === Function -> true
+    Implied: only a type that lowering makes for a function in another one has another name for its object than for itself, and all of these are below `Function`.
+gate.jl follow!: [quiet_intrinsic(f)] -> true
+    No row reaches an intrinsic function that is not listed. The audit asks the same question about rows, and there a test notices it.
+gate.jl walk_code: trusted -> true
+    It only saves time: for code that is not below a trusted method nobody asks for `promised`.
+gate.jl walk_code: !Base.isdefined(m, :source) -> false
+    For a generated function of Julia, whose promises cannot be seen. No program is known in which one calls a method of the program, and this would not be refused for another reason.
+gate.jl walk_code: !(m.source isa Union{String,CodeInfo}) -> false
+    The same, for a method of Julia without a source. `infer_ir` gives no code for it.
+gate.jl known_to_compiler: [exact === nothing] -> true
+    Implied: Julia has no other method for `!==` and `>:` than the one that is listed.
+interface.jl Compiler.abstract_eval_basic_statement: sstate.vtypes === nothing -> false
+    Implied: inference of a source always has a table of variables.
+interface.jl contains_result: x.linfo === r.linfo && length(x.argtypes) == length(r.argtypes) -> true
+    Implied for functions, as the first argument is the function itself, and the types of the others tell its methods. With different numbers of arguments the comparison ends with an error, which is no yes.
+interface.jl contains_result: x.linfo === r.linfo -> true
+    The same.
+interface.jl contains_result: length(x.argtypes) == length(r.argtypes) -> true
+    Implied: two instances that are the same have the same number of arguments.
+interface.jl infer_ir_or_throw: other === nothing -> false
+    Without it the comparison ends with an error, which is no yes. If there is nothing to compare, the code is that of `frame`.
+interface.jl infer_ir_or_throw: done <= MAX_TRIED -> true
+    A limit for the time. No test needs so much.
+interface.jl infer_ir_or_throw: a !== nothing -> true
+    Without it the comparison ends with an error, which is no yes.
+interface.jl infer_ir_or_throw: b !== nothing -> true
+    The same.
+interface.jl has_try: [stmt isa Const] -> false
+    A `try` that is never reached needs no comparison.
+interface.jl infer_again: frame === nothing -> false
+    Without it `typeinf` ends with an error, which is no yes.
+interface.jl infer_again: [Compiler.is_inferred(frame)] -> true
+    Inference has found a result for the same arguments before.
+interface.jl same_type: a === b -> false
+    It only saves time.
+interface.jl same_with_exceptions: i in native.unreachable -> false
+    Implied: inference wraps a statement that is never reached in a `Const`, so it holds no exception.
+interface.jl same_with_exceptions: !(i in frame.unreachable) -> true
+    Implied: such a statement is wrapped in a `Const`, and no `EnterNode` any more.
+interface.jl same_with_exceptions: stmt.catch_dest in frame.unreachable -> false
+    Implied by the next condition: what `frame` never reaches, the compiler does not reach either.
+interface.jl same_with_exceptions: !(i in native.unreachable) -> true
+    Without it more is refused: a `try` in a branch that only `frame` takes after an exception.
+interface.jl same_with_exceptions: [f === isa] -> true
+    Implied: the calls of `throw` and `rethrow` have no value, for both.
+interface.jl same_with_exceptions: tests -> true
+    Another statement that has another type for the compiler, and is only a condition. No program is known: the types of its operands are compared as well.
+interface.jl same_with_exceptions: x === nothing -> false
+    Implied: what `frame` never reaches, the compiler does not reach either. Without it there is an error, which is no yes.
+interface.jl same_with_exceptions: (x.aliases[w] == v) === (y.aliases[w] == v) -> true
+    No program is known in which only this differs. If two variables are the same object, one test is one for both, and then their types differ after it.
+interface.jl same_in_try: enter.catch_dest == 0 -> false
+    A scope is refused by the gate.
+interface.jl same_in_try: after === nothing -> false
+    Without it there is an error, which is no yes.
+interface.jl live_slots: stmt.args[1] isa SlotNumber -> true
+    Without it there is an error for an assignment of a global, which is no yes. Such a statement is refused by the gate.
+interface.jl live_slots: delete!(now, stmt.slot.id) -> true
+    Without it more is refused: a variable that begins there counts as one that is read before.
+interface.jl live_slots: v in now -> false
+    It only saves time.

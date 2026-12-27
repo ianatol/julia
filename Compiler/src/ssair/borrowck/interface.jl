@@ -746,24 +746,15 @@ end
 # `x::Type{T}` itself is fine: there the type is the argument. So is `x::Type{<:Vector{T}}`
 function hides_type_argument(@nospecialize(t))
     t isa Union && return hides_type_argument(t.a) || hides_type_argument(t.b)
-    if Base.isType(unwrap_unionall(t))
-        while t isa UnionAll
-            hides_type(t.var) && return true
-            t = t.body
-        end
-        t = type_parameter(t)
-    end
-    return hides_type(t)
+    u = unwrap_unionall(t)
+    return hides_type(Base.isType(u) ? type_parameter(u) : t)
 end
 # Is there a `Type{...}` in this type with a type parameter of the method? `bound` are those that belong to a `where` in the type itself
 function hides_type(@nospecialize(t), depth::Int=0, bound::Vector{Any}=Any[])
     depth <= 20 || return true
     t isa TypeVar && return hides_type(t.lb, depth + 1, bound) || hides_type(t.ub, depth + 1, bound)
-    if t isa UnionAll
-        hides_type(t.var, depth + 1, bound) && return true
-        # one that depends on a parameter of the method counts like that
-        return hides_type(t.body, depth + 1, names_other(t.var.lb, bound) || names_other(t.var.ub, bound) ? bound : push!(copy(bound), t.var))
-    end
+    # (a bound is looked at where the variable stands, by this function or by `names_other`)
+    t isa UnionAll && return hides_type(t.body, depth + 1, push!(copy(bound), t.var))
     t isa Union && return hides_type(t.a, depth + 1, bound) || hides_type(t.b, depth + 1, bound)
     t isa TypeofVararg && return Base.isdefined(t, :T) && hides_type(t.T, depth + 1, bound)
     # (`Type{T}` is no `DataType`)
@@ -775,7 +766,6 @@ function hides_type(@nospecialize(t), depth::Int=0, bound::Vector{Any}=Any[])
     return false
 end
 function names_other(@nospecialize(t), bound::Vector{Any})
-    Base.has_free_typevars(t) || return false
     for v in find_free_typevars(t)
         known = false
         for w in bound

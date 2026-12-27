@@ -140,7 +140,24 @@ end
         a_constant2(n) = a_constant3(1, n)
         a_constant3(m, n) = (x = hidden(m, n); x isa Int ? x : x[1])
         a_constant_right(n) = (x = hidden(2, n); x isa Int ? x : x[1])
+        varies(m, n) = (z = m; try; may(); z = n; may(); catch; return z; end; 0)
+        a_constant_varies(n) = varies(1, n)
+        a_constant_varies_right(n) = varies(n + 1, n)
+        # one call is right, another one of the same method is not
+        a_constant_second(n) = (x = hidden(2, n); y = hidden(1, n); x isa Int ? x : y isa Int ? y : y[1])
+        # other ways to read a variable: as a condition, as a function, and if it may have no value before and after
+        a_bool(n) = (z = true; try; may(); z = n > 1; may(); catch; return z ? 1 : 2; end; 0)
+        a_function(n) = (z = sin; try; may(); z = cos; deep(n); z = sin; may(); catch; return z(1.0); end; 0.0)
+        a_maybe(n) = (local z; n > 1 && (z = n); try; may(); z = n + 1; may(); catch; return z; end; 0)
+        a_maybe_right(n) = (local z; n > 1 && (z = n); try; may(); catch; return z; end; 0)
+        # a `try` that is never reached, and a variable of a loop in it
+        a_never(n) = (n isa String && try; may(); catch; return 5; end; n)
+        a_local(n) = (try; for i in 1:n; local z; z = i; may(); z = 2; end; catch; return 5; end; n)
+        makes_new() = TypeVar(:T)
         # the result of a test of the exception, as a value
+        a_test_call(n) = try; n > 1 && throw(E1()); deep(n); catch e; Base.donotdelete(e isa E1); 4; end
+        a_test_twice(n) = try; n > 1 && throw(E1()); deep(n); catch e; n > 5 && return 4; e isa ErrorException ? 5 : 6; end
+        a_test_type(n) = try; n > 1 && throw(E1()); deep(n); catch e; Base.isa(n, e) ? 5 : 6; end
         a_test(n) = try; n > 1 && throw(E1()); deep(n); catch e; b = e isa E1; Base.donotdelete(b); 4; end
         a_test_or(n) = try; n > 1 && throw(E1()); deep(n); catch e; b = e isa E1 || n > 5; b ? 3 : 4; end
         use(n, y) = (try; n > 1 && throw(E1()); catch e; e isa E1 && return 3; end; Base.donotdelete(y); 1)
@@ -175,6 +192,8 @@ end
     for (name, fine) in ((:a, false), (:a_right, true), (:a_empty, false), (:a_finally, false), (:a_number, false), (:a_number_right, true), (:a_number_varies, false), (:a_undefined_varies, false), (:a_number_dead, true), (:a_after, false), (:a_after_right, true), (:a_type, false),
                          (:a_symbol, false), (:a_pointer, false), (:a_undefined, false), (:a_undefined_right, true), (:a_isdefined, false), (:a_operand, false), (:a_constant, false), (:a_constant2, false),
                          (:a_constant3, true), (:a_constant_right, true), (:a_test, false), (:a_test_or, false),
+                         (:a_constant_varies, false), (:a_constant_varies_right, true), (:a_constant_second, false), (:a_bool, false), (:a_function, false), (:a_maybe, false), (:a_maybe_right, true), (:a_never, true), (:a_local, true),
+                         (:a_test_call, false), (:a_test_twice, true), (:a_test_type, false),
                          (:use_isa, true), (:use_isa2, true), (:use_isa3, true), (:use_typeof, false), (:use_typeof2, true), (:use_throw, true), (:use_rethrow, true), (:use_same, false),
                          # the compiler does not know what this exception is
                          (:use_call, true), (:use_tuple, true), (:use_new, true), (:use_return, true), (:use_assign, true), (:use_slot, true), (:use_loop, true), (:use_call1, false), (:use_tuple1, false), (:use_new1, false),
@@ -185,11 +204,14 @@ end
         @test (name, K.why[]) == (name, fine ? "" : "what is done after an exception can depend on one that the compiler does not expect")
     end
     @test infer(m, :use, Int, Vector{Int})[1] !== nothing
+    # without a `try` nothing is compared: this one is another object each time
+    @test infer(m, :makes_new)[1] !== nothing
     # what no source is known for, with states that are changed by hand
     function frames(name)
         K, key = interpreter(), BC.FnKey(instance(m, name, Int))
         return invokelatest(BC.infer_frame, K, key), invokelatest(BC.infer_frame, K.native, key)
     end
+    K1(x) = Core.Const(x)
     same(x, y) = invokelatest(BC.same_with_exceptions, x, y)
     x, y = frames(:a_right)
     @test same(x, y)
@@ -214,6 +236,22 @@ end
     push!(x.unreachable, 0)
     x.src.code[enter] = Core.EnterNode(0)
     @test same(x, y)
+    # what a statement reads, and if a value is only a condition
+    S, L, R, J = Core.SSAValue, Core.SlotNumber, Core.ReturnNode, Core.GotoIfNot
+    call(xs...) = Expr(:call, xs...)
+    for (stmt, x, yes) in Any[(S(1), S(1), true), (S(2), S(1), false), (R(S(1)), S(1), true), (R(L(1)), S(1), false), (R(), S(1), false), (J(S(1), 2), S(1), true), (J(S(2), 1), S(1), false), (call(1, S(1)), S(1), true),
+                              (call(S(1), 1), S(1), true), (call(1, 2), S(1), false), (Expr(:(=), L(1), L(2)), L(1), false), (Expr(:(=), L(1), L(2)), L(2), true), (Expr(:(=), L(1), call(1, L(1))), L(1), true), (nothing, S(1), false)]
+        @test (stmt, x, BC.reads(stmt, x)) == (stmt, x, yes)
+    end
+    for (code, yes) in Any[(Any[call(1), J(S(1), 1), R(1)], true), (Any[call(1), J(S(1), 1), R(S(1))], false), (Any[call(1), J(S(1), 1), call(S(1))], false), (Any[call(1), J(S(1), 1), S(1)], false), (Any[Expr(:(=), L(1), call(1)), R(1)], false)]
+        @test (code, BC.only_condition(code, 1)) == (code, yes)
+    end
+    # the same method for the same arguments
+    result(name, ts...) = C.InferenceResult(instance(m, name, (t isa Core.Const ? Int : t for t in ts)...), Any[Core.Const(get(m, name)), ts...], falses(length(ts) + 1))
+    one = result(:hidden, K1(1), Int)
+    for (other, yes) in ((result(:hidden, K1(1), Int), true), (result(:hidden, K1(2), Int), false), (result(:varies, K1(1), Int), false))
+        @test BC.contains_result(C.InferenceResult[one], other) == yes && !BC.contains_result(C.InferenceResult[], other)
+    end
     # the variables at the start of a block
     for change in (v -> C.VarState(v.typ, v.ssadef, !v.undef), v -> C.VarState(Core.Const(77), v.ssadef, v.undef))
         x, y = frames(:a_number_right)
@@ -223,9 +261,8 @@ end
         vars[v] = change(vars[v])
         @test !same(x, y)
     end
-    # two elements of the lattice
     PS(xs...) = C.PartialStruct(C.fallback_lattice, Tuple{Int,Int}, Any[xs...])
-    K1(x) = Core.Const(x)
+    # two elements of the lattice
     for x in (K1(1), Int, PS(Int, K1(1)), Any, Union{Int,Int8})
         @test BC.same_type(x, x)
     end
@@ -350,6 +387,13 @@ end
         deep_bound(x::Type{T}) where T<:DEEP = T
         deep_many(x::DEEP...) = 1
         """)
+    # as an argument, `Type{T}` itself hides nothing
+    for t in Any[Type{W}, Union{Type{W},Int}, Union{Type{Vector{W}},Type{W}}, UnionAll(S, Type{Pair{S,W}}), Type{<:Vector{W}}, Int]
+        @test (t, BC.hides_type_argument(t)) == (t, false)
+    end
+    for t in Any[Union{Tuple{Type{W}},Int}, Union{Int,Tuple{Type{W}}}, Union{Type{W},Tuple{Type{W}}}, Type{Tuple{Type{W}}}, Type{<:Tuple{Type{W}}}, Tuple{Type{W}}]
+        @test (t, BC.hides_type_argument(t)) == (t, true)
+    end
     known(name, ts...) = BC.parameters_known(instance(m, name, ts...))
     @test known(:a, Core.TypeEgal{Int}) && !known(:b, Tuple{DataType}) && !known(:c, Tuple{DataType}) && known(:d, Core.TypeEgal{Int}) && known(:e, Nothing) && known(:e, Int) && known(:g, Int) && known(:h, Tuple{}) && known(:k) && known(:bare, Int)
     @test !known(:deep_, get(m, :DEEP)) && !known(:deep_bound, Core.TypeEgal{get(m, :DEEP)}) && !known(:deep_many, get(m, :DEEP)) && !known(:deep_many)
