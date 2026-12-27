@@ -207,6 +207,7 @@ function authorize!(K::Kernel, fn::KFn, idx::Int)
     ir = fn.ir::IRCode
     stmt = ir.stmts[idx][:stmt]
     stmt === nothing && return Ticket[Ticket(idx, T_FORM)]
+    holds_pointer(ir.stmts[idx][:type]) && return refusal(idx, :operand, A_POINTER)
     if ir.stmts[idx][:flag] & IR_FLAG_INBOUNDS != 0
         return refusal_inbounds(fn, idx)
     end
@@ -216,6 +217,8 @@ function authorize!(K::Kernel, fn::KFn, idx::Int)
     phrase === nothing || return refusal(idx, phrase, stmt isa Expr ? str(stmt.head) : str(typeof(stmt)))
     return Ticket[Ticket(idx, T_FORM)]
 end
+
+const A_POINTER = "a pointer, or an object with one"
 
 is_bool(@nospecialize(x), ir::IRCode) = widenconst(argextype(x, ir)) === Bool
 
@@ -380,8 +383,17 @@ function makes_own(mi::MethodInstance, t::DataType)
     end
     return false
 end
-# The type that lowering makes for a function inside of a function. It has no constructor
-is_closure_type(t::DataType) = supertype(t) === Function && t.name.singletonname !== t.name.name
+# The type that lowering makes for a function inside of a function. It has no constructor. The name alone does not say this, as `struct var"#F"` is a name too: each field of a closure is a `Core.Box`,
+# or its type is a parameter that is called after it. (Not if the variable was declared with `@nospecialize`. This is refused)
+function is_closure_type(t::DataType)
+    supertype(t) === Function && !ismutabletype(t) && t.name.singletonname !== t.name.name || return false
+    types = Base.datatype_fieldtypes(unwrap_unionall(t.name.wrapper)::DataType)
+    for i = 1:length(types)
+        u = types[i]
+        u === Core.Box || u isa TypeVar && u.name === Base.Symbol(fieldname(t, i), "_type") || return false
+    end
+    return true
+end
 
 #########
 # Calls #
@@ -464,6 +476,7 @@ function builtin(K::Kernel, ir::IRCode, idx::Int, @nospecialize(f), ops::Vector{
             return all_fields_ok(t, ops[3].type, false) ? nothing : :field
         end
         c === B_SETFIELD && return all_fields_ok(t, ops[3].type, true) ? nothing : :field
+        c === B_TEST && return constant_type(ops[3].type) === nothing ? :builtin : nothing
         if c === B_ISDEFINED
             t = widenconst(t)
             return isconcretetype(t) && t !== Module && ops[3].type isa Const && is_index(ops[3].type) ? nothing : :builtin
@@ -1124,6 +1137,9 @@ function check_program(world::UInt, mi::MethodInstance, table::RowTable)
             else
                 append!(fn.tickets, r)
             end
+        end
+        for t in (fn.ir::IRCode).argtypes
+            holds_pointer(t) && (push!(fn.refusals, refusal(0, :operand, A_POINTER)); break)
         end
         # also where inference found that a statement is never reached
         if isempty(fn.refusals)

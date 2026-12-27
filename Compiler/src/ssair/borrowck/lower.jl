@@ -167,6 +167,19 @@ function own_signature(meta::OwnMeta, tracked::Vector{Bool})
     return Signature(group, mode, ret, retname, errors)
 end
 
+# A mode for an argument without a reference has no effect, as this can depend on type parameters. But if the declared type already says that it never has one, then something else was
+# meant: who writes `x=:move` for a handle that is only a number thinks that it cannot be used again
+function needless_modes!(errors::Vector{String}, meta::OwnMeta, m::Method)
+    types = (unwrap_unionall(m.sig)::DataType).parameters
+    for name in meta.names
+        i = name === :ret ? 0 : find_slot(meta, name)
+        1 <= i <= length(types) || continue
+        t = Base.unwrapva(types[i])
+        kind(t isa TypeVar ? t.ub : t) === K_TRACKED || push!(errors, str("`", name, "` never refers to anything that a mode applies to, going by its declared type"))
+    end
+    return nothing
+end
+
 #############
 # Functions #
 #############
@@ -787,6 +800,7 @@ function signature!(c::CFn, meta::OwnMeta)
     append!(c.group, sig.group)
     append!(c.mode, sig.mode)
     c.ret = sig.ret
+    needless_modes!(sig.errors, meta, c.key.mi.def::Method)
     for e in sig.errors
         push!(c.violations, Violation(:signature, e, 0, 0))
     end

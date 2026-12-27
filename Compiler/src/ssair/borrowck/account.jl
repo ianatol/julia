@@ -19,6 +19,7 @@
 # A8    a body that is read has no promise in its source
 # A9    each statement has the operations that it should have
 # A11   the operations of a statement are about the values that the statement has as operands
+# A14   no value is a pointer or has one in it, and the type of a test is known
 # A12   no code that the compiler makes for more types than those of the call depends on a type that it does not know. Below a trusted method, no method of the program has a
 #       promise about its effects, no promise of Julia speaks for code of the program, each call is known, and there is no `try`
 # A13   the type of each statement follows from those of its operands, and the code has everything that can run (typecheck.jl)
@@ -254,6 +255,9 @@ function account_types!(w::AccountWalk)
     end
     typecheck_solve!(w.types)
     typecheck_native!(w.types)
+    for mi in w.types.compiled.known.lost
+        account_fail!(w, 0, "A13", str("the compiler can run code while it compiles, and then knows more than the check: a call of ", mi))
+    end
     for nd in w.types.order
         key = nd.key
         exact = isdispatchtuple(key.mi.specTypes) && key.known === ()
@@ -347,6 +351,7 @@ function account_body!(w::AccountWalk, fn::KFn)
     idx = account_compare(ir, fn.ir)
     idx == -1 || return account_fail!(w, idx, "A2", "the ledger has other code")
     claimed, ir = ir, isempty(nd.fault) ? typecheck_confirmed(nd) : ir      # from here on, only what is confirmed. (If nothing is, there is an A13 already)
+    account_pointers!(w, claimed)
     n = length(ir.stmts)
     tickets = Vector{Ticket}[]
     ops = Vector{Op}[]
@@ -382,6 +387,41 @@ function account_body!(w::AccountWalk, fn::KFn)
     end
     c === nothing || account_flow!(w, c, ir)
     return nothing
+end
+
+# A14: nobody knows how long a pointer is valid
+function account_pointers!(w::AccountWalk, ir::IRCode)
+    for t in ir.argtypes
+        account_pointer(t) && account_fail!(w, 0, "A14", "an argument is a pointer, or has one")
+    end
+    for i = 1:length(ir.stmts)
+        account_pointer(ir.stmts.type[i]) && account_fail!(w, i, "A14", "the value is a pointer, or has one")
+    end
+    return nothing
+end
+# Is there a `Ptr` in the type, in one of its parameters, or in a field of a type of the program?
+function account_pointer(@nospecialize(t))
+    todo, seen = Any[widenconst(t)], IdSet{Any}()
+    while !isempty(todo)
+        x = unwrapva(pop!(todo))
+        x isa TypeVar && (x = x.ub)
+        x isa Type && !(x in seen) || continue
+        length(seen) < 1000 || return true
+        push!(seen, x)
+        if x isa Union
+            push!(todo, x.a, x.b)
+        elseif x isa UnionAll
+            push!(todo, x.var, x.body)
+        elseif x isa DataType       # (a type as a value has a type that is none)
+            x <: Ptr && return true
+            base = account_in_base(x.name.module)
+            base && account_in(x.name.name, Any[:Cstring, :Cwstring, :LLVMPtr]) && return true
+            # an array has a pointer that only Julia uses
+            base && append!(todo, x.parameters)
+            base || append!(todo, Base.datatype_fieldtypes(x))
+        end
+    end
+    return false
 end
 
 #########################
@@ -641,7 +681,7 @@ end
 # A trusted function may rely on what a constructor makes sure of. So only that may use `new`: lowering calls its first argument `#ctor-self#`, which is later the last one but the arguments of the
 # method if there are keywords. Other statements `new` come from macros. The type of a closure has no constructor, and its functions are named after the one around it
 function account_constructs(mi::MethodInstance, T::DataType)
-    T <: Function && supertype(T) === Function && T.name.singletonname !== T.name.name && return true
+    account_closure(T) && return true
     m = mi.def::Method
     m.module === T.name.module || return false
     names = _uncompressed_ir(m).slotnames
@@ -652,6 +692,22 @@ function account_constructs(mi::MethodInstance, T::DataType)
         u isa DataType && u.name === T.name && return true
     end
     return false
+end
+# Lowering makes a parameter `x_type` for the type of a variable `x` that a closure uses, or puts the variable into a `Core.Box`. A struct of the program can have a name like that of a closure,
+# but then it has a constructor, or other fields
+function account_closure(T::DataType)
+    supertype(T) === Function && T.name.singletonname !== T.name.name && !ismutabletype(T) || return false
+    D = unwrap_unionall(T.name.wrapper)
+    for (name, t) in zip(D.name.names, Base.datatype_fieldtypes(D))
+        t === Core.Box || t isa TypeVar && str(t.name) == str(name, "_type") || return false
+    end
+    found = findall(Tuple{Type{T},Vararg{Any}}, Compiler.InternalMethodTable(Base.get_world_counter()); limit=ACCOUNT_MAX_MATCHES)
+    found === nothing && return false
+    for match in found.matches
+        c = unwrap_unionall(unwrap_unionall(match.method.sig).parameters[1])
+        Base.isType(c) && (c = unwrap_unionall(type_parameter(c)); c isa DataType && c.name === T.name) && return false
+    end
+    return true
 end
 function account_new_type(ir::IRCode, stmt::Expr)
     t = argextype(stmt.args[1], ir)
@@ -803,6 +859,10 @@ function account_call!(w::AccountWalk, fn::KFn, ir::IRCode, i::Int, stmt::Expr, 
         account_single!(w, i, ts, T_BUILTIN)
         account_in(f, ACCOUNT_BUILTINS) || return account_fail!(w, i, "A1", str("`", f, "` can run code that is not in the ledger"))
         (f === getfield || f === setfield!) && account_field!(w, i, f, ops)
+        if (f === isa || f === typeassert) && length(ops) == 3
+            c = typecheck_const(ops[3].type)
+            c !== nothing && c.val isa Type || account_fail!(w, i, "A14", str("a test with `", f, "`, and it is not known with which type"))
+        end
         f === Core.getglobal && !(ir.stmts.type[i] isa Const) && account_fail!(w, i, "A5", "a global that is not constant")
         return AccountCall(f, ops, none)
     end

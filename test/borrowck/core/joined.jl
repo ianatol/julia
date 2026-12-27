@@ -81,7 +81,9 @@ end
     @test ask(head * "@borrowck f(i::Int) = Data.variable")[1] === :refused
     @test ask(head * "@own g(x) = x\n@borrowck f(i::Int) = (g(Data); i)")[1] === :refused
     @test ask("@borrowck g(::Type{T}) where T = @isdefined(T) ? 1 : 2\n@borrowck f(i::Int) = g(Int)") == (:accepted, [])
-    @test ask("@borrowck g(x::Union{Nothing,T}) where T = @isdefined(T) ? 1 : 2\n@borrowck f(i::Int) = g(nothing)") == (:accepted, [])
+    # (the compiler can run the first `g` while it compiles, and then knows the result)
+    @test ask("@borrowck g(x::Union{Nothing,T}) where T = @isdefined(T) ? 1 : 2\n@borrowck f(i::Int) = g(nothing)") == (:refused, [:native])
+    @test ask("@borrowck g(x::Union{Nothing,T}) where T = (Core.donotdelete(); @isdefined(T) ? 1 : 2)\n@borrowck f(i::Int) = g(nothing)") == (:accepted, [])
 end
 
 # (rule, file, the text that is changed, the new text, call, program, a change of the table)
@@ -133,6 +135,21 @@ const ERRORS = [
         "f, (Int,)", "struct P; n::Int; end\nBase.@assume_effects :total (p::P)(x) = nothing\n@own trusted=because g(x::Int) = (invokelatest(P(x), 1); nothing)\n@borrowck f(x::Int) = (g(x); x)", identity),
     ("A10", "lower.jl", "    h === nothing && return 0\n", "    return 0\n",
         "f, (Int,)", "@borrowck f(n::Int) = (v = [n]; w = [n]; try; drop!(v); w[n]; catch; return v[1]; end; 1)", identity),
+    ("A14", "gate.jl", "    holds_pointer(ir.stmts[idx][:type]) && return refusal(idx, :operand, A_POINTER)\n", "",
+        "f, (Int,)", "@own trusted=:x ret=:v p(v::Vector{Int}) = Core.bitcast(Ptr{Int}, getfield(getfield(v, :ref), :ptr_or_offset))\n@own trusted=:x ld(p::Ptr{Int}) = unsafe_load(p)\n@borrowck f(n::Int) = (v = [n]; ld(p(v)))", identity),
+    ("A14", "gate.jl", "            holds_pointer(t) && (push!(fn.refusals, refusal(0, :operand, A_POINTER)); break)\n", "",
+        "f, (Ptr{Int},)", "@borrowck f(p::Ptr{Int}) = 1", identity),
+    ("A14", "tables.jl", "BuiltinRule(isa, 2, 2, B_TEST)", "BuiltinRule(isa, 2, 2, B_ANY)",
+        "f, (Int,)", "@borrowck f(n::Int) = (T = Ref{DataType}(Int)[]; n isa T ? 1 : 2)", identity),
+    ("A6", "gate.jl", "        u === Core.Box || u isa TypeVar && u.name === Base.Symbol(fieldname(t, i), \"_type\") || return false\n", "",
+        "f, (Int,)", NEW * "struct var\"#F\" <: Function; a::Int; var\"#F\"(a) = a == 1 ? new(a) : throw(1); end\n@borrowck f(n::Int) = @new(var\"#F\", n).a", identity),
+    # a variable in a handler: another value of the same type, and the handler of the next `try`
+    ("A13", "interface.jl", "            to in live[b] && return false\n", "",
+        "f, (Int,)", "@borrowck f(n::Int) = (y = n; try; n == 2 && throw(1); y = n + 1; n == 3 && throw(1); y = n; catch; return y; end; 0)", identity),
+    ("A13", "interface.jl", "            h = gethandler(frame, h.enter_idx)\n", "            break\n",
+        "f, (Int,)", "@borrowck f(n::Int) = (y = n; try; try; y = n + 1; n == 3 && throw(1); y = n; catch; return 5; end; n == 2 && throw(1); catch; return y; end; 0)", identity),
+    ("A13", "interface.jl", "    isempty(native.known.lost) || return nothing\n", "",
+        "f, (Int,)", "@borrowck f(n::Int) = (h = k -> (r = Ref(k); r[] * 1000); h(5) + n)", identity),
     # an error in what the gate and the audit share
     ("A13", "interface.jl", "named && !parameters_known(key.mi) && (", "false && (",
         "f, ()", "@borrowck @noinline h(x::Tuple{Type{T},Any}) where T = @isdefined(T) ? 7 : 8\n@borrowck f() = h((Int, 1))", identity),
@@ -170,7 +187,7 @@ end
         println(rpad(rule, 4), " ", rpad(file, 10), " verify: ", rpad(isempty(verify) ? "nothing" : join(verify, ' '), 10), " audit: ", join(audit, ' '))
         @test (rule, status, rule in audit) == (rule, :solved, true)
     end
-    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:13
+    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:14
     load_core()
 end
 

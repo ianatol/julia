@@ -507,10 +507,6 @@ account.jl account_types!: fn.ir isa IRCode -> true
     Implied: a ledger in which a body has no code has a refusal, and then the audit ends before this.
 account.jl account_types!: w.types.given[account_type_key(fn.key)] = (fn.ir, nothing) -> true
     It saves inferring the code again. That the code of the ledger is this code is tested by itself (`account_compare`).
-account.jl account_constructs: T <: Function -> true
-    Implied by the next condition.
-account.jl account_constructs: supertype(T) === Function -> true
-    Implied: only a type that lowering makes for a function in another one has another name for its object than for itself, and all of these are below `Function`.
 account.jl account_constructs: k <= Int(m.nargs) -> true
     Implied: the types of an instance are those of the arguments. With varargs there can be more, and the variables after the arguments have other names, unless a program uses this one.
 account.jl account_constructs: k <= length(names) -> true
@@ -523,8 +519,6 @@ gate.jl authorize_new: !is_opaque(t) -> true
     Implied: an opaque type has no constructor in a `struct`, and is no closure.
 gate.jl makes_own: x isa Type -> true
     Implied: `unwrap_unionall(nothing)` is `nothing`, which is no `DataType`.
-gate.jl is_closure_type: supertype(t) === Function -> true
-    Implied: only a type that lowering makes for a function in another one has another name for its object than for itself, and all of these are below `Function`.
 gate.jl follow!: [quiet_intrinsic(f)] -> true
     No row reaches an intrinsic function that is not listed. The audit asks the same question about rows, and there a test notices it.
 gate.jl walk_code: trusted -> true
@@ -585,3 +579,27 @@ interface.jl live_slots: delete!(now, stmt.slot.id) -> true
     Without it more is refused: a variable that begins there counts as one that is read before.
 interface.jl live_slots: v in now -> false
     It only saves time.
+account.jl account_pointer: x isa Type -> true
+    A parameter of a type can be a number or a name, which is then only kept in `seen`.
+account.jl account_closure: found === nothing -> false
+    Without it an error ends the audit, which is no yes.
+account.jl account_closure: Base.isType(c) -> true
+    It only avoids an error, for a method that is found for all types.
+account.jl account_closure: c isa DataType -> true
+    Implied by the next condition: nothing else has such a name.
+account.jl account_closure: c.name === T.name -> true
+    A method for a type with another name fits only if it is for types that are larger, and then the parameter is no `DataType`.
+interface.jl only_julia: x in seen -> false
+    It saves time, and ends the search in a recursion.
+interface.jl only_julia: Base.isdefined(x, :edges) -> true
+    An object without edges is not finished, and inference gives none.
+interface.jl may_evaluate: proof isa CodeInstance -> false
+    It allows a method of Julia below one of a program. With this change more is refused.
+interface.jl may_evaluate: [sv isa InferenceState] -> true
+    In optimised code of a method of a program, a call with constants was seen before, when these constants were propagated, so it is in the list already.
+interface.jl same_in_try: [stmt isa NewvarNode] -> false
+    Lowering only makes this for a variable that belongs to a loop, and then no handler outside of the loop reads it.
+interface.jl same_in_try: stmt.args[1] isa SlotNumber -> true
+    The other case is a global variable, which the gate refuses. Without it an error ends inference.
+interface.jl same_in_try: x.undef === y.undef -> true
+    Implied: the variable is not assigned in the `try`.

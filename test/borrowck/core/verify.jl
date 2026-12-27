@@ -156,6 +156,11 @@ const LOST_ENTRY = around("mut", "none", "var 2 2\n", "call 2 t _ _ @6.1\n ret @
     end
     own(names, modes, slots, m, tracked, trusted) = invokelatest(BC.verify_own_signature, BC.OwnMeta(names, modes, nothing, slots), m, tracked, trusted)
     @test own(Symbol[], Symbol[], Symbol[], m, Bool[], false) == "the signature cannot be read"
+    # a mode for an argument that never has a reference, going by its declared type
+    vm = only(methods(Core.eval(Module(), :((f(ret::Int, v::Vector{Int}, x::T, k::Int, r::Int...) where T = 1; f)))))
+    for (names, yes) in Any[(Symbol[], true), ([:v], true), ([:x], true), ([:ret], true), ([:v, :x, :ret], true), ([:k], false), ([:r], false), ([:v, :k], false)]
+        @test (names, invokelatest(BC.verify_modes, BC.OwnMeta(names, [:mut for _ in names], nothing, [:self, :ret, :v, :x, :k, :r]), vm)) == (names, yes)
+    end
     # only the last slot of a trusted method with varargs can stand for several operands
     va = instance_of(Tuple{typeof(VP.t_varargs),VP.Box}).def
     for (method, trusted, ok) in ((va, true, true), (va, false, false), (m, true, false), (m, false, false))

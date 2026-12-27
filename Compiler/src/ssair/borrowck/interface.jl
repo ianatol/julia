@@ -15,6 +15,7 @@ using ..Compiler:
     InternalMethodTable, MethodMatch, OptimizationParams, OptimizationState, WorldRange,
     AbstractEvalBasicStatementResult, AbsIntState, ArgInfo, Conditional, Effects, Future, RTEffects, StatementState, VarTable,
     abstract_eval_value, TryCatchFrame, block_for_inst, frame_parent, gethandler, ignorelimited, instanceof_tfunc, widenslotwrapper,
+    InferenceProof, IRInterpretationState, InvokeCall, MethodCallResult, StmtInfo,
     argextype, compact!, find_free_typevars, method_table, run_passes_ipo_safe, singleton_type, specialize_method,
     typeinf, typeinf_frame, typeintersect, uniontypes, widenconst, _uncompressed_ir
 
@@ -545,6 +546,72 @@ function split_cases(types::Vector{Any})
     return cases
 end
 
+# The compiler runs a function while it compiles, if it knows the arguments and that there are no effects, or goes through its optimised code with what it knows of the arguments. A program that is not
+# checked yet must not be run. But then the compiler knows a result of which the check only knows a type, and what it does with this is not tested by anybody: a wrong idea of what can throw,
+# or of the intersection of two types, can start with it. So this writes down each call for which the compiler can know more than the check, and there must be none.
+#
+# Methods of Julia are run like the compiler does it, if they reach no method of a program, not even one that a program adds to a function of Julia: what comes out is a claim like all others
+mutable struct Evaluated
+    could::Bool                         # could the compiler run the call that is looked at now?
+    semi::Any                           # what it knows of the result from the optimised code, or `nothing`
+    ours::Bool                          # is this the call of a method of Julia?
+    const lost::Vector{MethodInstance}  # the calls of which it can know more
+    const reach::IdDict{Any,Bool}       # what `only_julia` found
+end
+Evaluated() = Evaluated(false, nothing, false, MethodInstance[], IdDict{Any,Bool}())
+function forget!(known::Evaluated)
+    known.could, known.semi, known.ours = false, nothing, false
+    empty!(known.lost)
+    return nothing
+end
+
+# Does this code, or anything that inference looked at for it, belong to a method that Julia did not have when it was built?
+function only_julia(proof::InferenceProof)
+    todo, seen = Any[proof], IdSet{Any}()
+    while !isempty(todo)
+        x = pop!(todo)
+        x in seen && continue
+        push!(seen, x)
+        if x isa CodeInstance
+            push!(todo, Compiler.get_ci_mi(x))
+            Base.isdefined(x, :edges) || return false
+            append!(todo, x.edges)
+        elseif x isa Compiler.LocalInferenceProof
+            append!(todo, x.edges)
+        elseif x isa MethodInstance
+            push!(todo, x.def)
+        elseif x isa Method
+            is_julia_method(x) || return false
+        end
+    end
+    return true
+end
+
+# The answer that the compiler gets for such a call, but never that a function of a program is to be run
+function may_evaluate(interp::AbstractInterpreter, known::Evaluated, @nospecialize(f), effects::Effects, proof::Union{Nothing,InferenceProof}, arginfo::ArgInfo, sv::AbsIntState)
+    how = invoke(Compiler._concrete_eval_eligible, Tuple{AbstractInterpreter,Any,Effects,Union{Nothing,InferenceProof},ArgInfo,AbsIntState}, interp, f, effects, proof, arginfo, sv)
+    how === :concrete_eval || return how
+    # (what was inferred for the constants of a call does not say which method it belongs to)
+    (proof isa CodeInstance || known.ours) && get!(() -> only_julia(proof::InferenceProof), known.reach, proof) && return how
+    # in optimised code it is not seen what comes out of it
+    sv isa InferenceState ? (known.could = true) : push!(known.lost, sv.mi)
+    return :none
+end
+
+# The result of a call with constant arguments, compared with what the compiler can know of it
+function known_result(interp::AbstractInterpreter, known::Evaluated, result::MethodCallResult, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo, match::MethodMatch, sv::AbsIntState,
+                      invokecall::Union{Nothing,InvokeCall})
+    could, semi, ours = known.could, known.semi, known.ours     # of a call that this one belongs to
+    known.could, known.semi, known.ours = false, nothing, is_julia_method(match.method)
+    r = invoke(Compiler.abstract_call_method_with_const_args, Tuple{AbstractInterpreter,MethodCallResult,Any,ArgInfo,StmtInfo,MethodMatch,AbsIntState,Union{Nothing,InvokeCall}},
+        interp, result, f, arginfo, si, match, sv, invokecall)
+    rt = widenslotwrapper(ignorelimited(r === nothing ? result.rt : r.rt))
+    fine = (!known.could || rt === Union{} || Compiler.is_const_argtype(rt)) && (known.semi === nothing || Compiler.:⊑(rt, widenslotwrapper(ignorelimited(known.semi))))
+    fine || push!(known.lost, specialize_method(match))
+    known.could, known.semi, known.ours = could, semi, ours
+    return r
+end
+
 # Inference for the checker: nothing is evaluated, and results are never stored for others. The results of the native interpreter
 # are used where there are any, for their types. The kernel and the accounting audit each make an object of their own.
 struct KernelInterpreter <: AbstractInterpreter
@@ -560,10 +627,11 @@ struct KernelInterpreter <: AbstractInterpreter
     why::RefValue{String}                       # if `infer_ir` gave nothing: why inference can be wrong about the code, or "" if it had no result
     sources::IdDict{Method,Tuple{Bool,Bool}}    # what `look_at_source` found
     narrowed::Vector{Tuple{Any,Any}}            # what `infer_ir` saw of tests whose result inference takes from an intersection, see `Compiler.abstract_call_builtin` below
+    known::Evaluated                            # for the native interpreter: the calls of which the compiler can know more, in the body or in what was inferred for it
 end
 function KernelInterpreter(world::UInt, native::Bool=false)
     return KernelInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), IdDict{MethodInstance,CodeInstance}(), InferenceParams(),
-        OptimizationParams(), native ? nothing : KernelInterpreter(world, true), InferenceResult[], IdDict{InferenceResult,Vector{Any}}(), RefValue(""), IdDict{Method,Tuple{Bool,Bool}}(), Tuple{Any,Any}[])
+        OptimizationParams(), native ? nothing : KernelInterpreter(world, true), InferenceResult[], IdDict{InferenceResult,Vector{Any}}(), RefValue(""), IdDict{Method,Tuple{Bool,Bool}}(), Tuple{Any,Any}[], Evaluated())
 end
 Compiler.InferenceParams(interp::KernelInterpreter) = interp.inf_params
 Compiler.OptimizationParams(interp::KernelInterpreter) = interp.opt_params
@@ -575,11 +643,11 @@ Compiler.may_optimize(::KernelInterpreter) = false
 Compiler.may_compress(::KernelInterpreter) = false
 Compiler.const_prop_methodinstance_heuristic(::KernelInterpreter, ::Union{InferenceResult,Nothing}, ::MethodInstance,
     ::Compiler.ArgInfo, ::Compiler.AbsIntState) = true
-Compiler.concrete_eval_eligible(::KernelInterpreter, @nospecialize(f), ::Compiler.MethodCallResult, ::Compiler.ArgInfo,
-    ::Compiler.AbsIntState) = :none
-# This one is asked too, after constant propagation, and not only by the function above
-Compiler._concrete_eval_eligible(::KernelInterpreter, @nospecialize(f), ::Compiler.Effects, ::Union{Nothing,Compiler.InferenceProof},
-    ::Compiler.ArgInfo, ::Compiler.AbsIntState) = :none
+# `concrete_eval_eligible` asks this too. (There is no optimised code here, so only typecheck.jl looks at what the compiler does with it)
+Compiler._concrete_eval_eligible(interp::KernelInterpreter, @nospecialize(f), effects::Effects, proof::Union{Nothing,InferenceProof}, arginfo::ArgInfo, sv::AbsIntState) =
+    interp.native === nothing ? may_evaluate(interp, interp.known, f, effects, proof, arginfo, sv) : :none
+Compiler.abstract_call_method_with_const_args(interp::KernelInterpreter, result::MethodCallResult, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo, match::MethodMatch, sv::AbsIntState,
+    invokecall::Union{Nothing,InvokeCall}=nothing) = known_result(interp, interp.known, result, f, arginfo, si, match, sv, invokecall)
 Compiler.code_cache(interp::KernelInterpreter) = BckCodeCache(interp.codes, InternalCodeCache(nothing, WorldRange(interp.world)))
 Compiler.code_cache(interp::KernelInterpreter, wr::WorldRange) = BckCodeCache(interp.codes, InternalCodeCache(nothing, wr))
 
@@ -949,6 +1017,8 @@ function infer_ir_or_throw(interp::KernelInterpreter, key::FnKey)
         a, b = infer_again(interp, x), infer_again(native, x)
         a !== nothing && b !== nothing && same_with_exceptions(a, b) && same_in_try(interp, a) || return nothing
     end
+    interp.why[] = "the compiler can run a function while it compiles, and then knows more than the check"
+    isempty(native.known.lost) || return nothing
     interp.why[] = ""
     opt = OptimizationState(frame, interp)
     ir = run_passes_ipo_safe(opt.src, opt, "CC: SLOT2REG")
@@ -977,6 +1047,7 @@ function forget!(interp::KernelInterpreter)
     empty!(interp.narrowed)
     empty!(interp.tried)
     empty!(interp.states)
+    forget!(interp.known)
     return nothing
 end
 
@@ -1077,7 +1148,8 @@ function same_with_exceptions(frame::InferenceState, native::InferenceState)
 end
 
 # For a variable that is read after an exception, the compiler has the types of all places in the `try` where it thinks that something can throw. Which ones these are depends on what it finds out
-# about each call, and nobody else knows it exactly. So what is known of such a variable has to be the same everywhere in the `try`: then it does not matter
+# about each call, and nobody else knows it exactly. So such a variable is not assigned in the `try`, and what is known of it has to be the same everywhere there: then it does not matter.
+# If the compiler leaves out a handler, the exception goes on to the next one, so this is about each `try` around a statement
 function same_in_try(interp::KernelInterpreter, frame::InferenceState)
     states = get(interp.states, frame.result, nothing)
     states === nothing && return true       # there is no `try`
@@ -1085,14 +1157,21 @@ function same_in_try(interp::KernelInterpreter, frame::InferenceState)
     for i = 1:length(states)
         now = states[i]
         now === nothing && continue
-        enter = frame.src.code[(gethandler(frame, i)::TryCatchFrame).enter_idx]::EnterNode
-        enter.catch_dest == 0 && return false       # a scope in a `try`
-        b = block_for_inst(frame.cfg, enter.catch_dest)
-        after = frame.bb_states[b]
-        after === nothing && return false
-        for v in live[b]
-            x, y = now[v], after.vartable[v]
-            x.undef === y.undef && same_type(widenslotwrapper(ignorelimited(x.typ)), y.typ) || return false
+        stmt = frame.src.code[i]
+        to = stmt isa NewvarNode ? stmt.slot.id : isexpr(stmt, :(=)) && stmt.args[1] isa SlotNumber ? stmt.args[1].id : 0
+        h = gethandler(frame, i)
+        while h !== nothing
+            enter = frame.src.code[h.enter_idx]::EnterNode
+            enter.catch_dest == 0 && return false       # a scope in a `try`
+            b = block_for_inst(frame.cfg, enter.catch_dest)
+            after = frame.bb_states[b]
+            after === nothing && return false
+            to in live[b] && return false
+            for v in live[b]
+                x, y = now[v], after.vartable[v]
+                x.undef === y.undef && same_type(widenslotwrapper(ignorelimited(x.typ)), y.typ) || return false
+            end
+            h = gethandler(frame, h.enter_idx)
         end
     end
     return true

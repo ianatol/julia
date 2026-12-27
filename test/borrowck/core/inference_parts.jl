@@ -119,6 +119,29 @@ end
         # What the variable is after the exception. For the compiler the call that throws nothing can be left out of it, but then it has a wrong idea of `z`: of its type, its value, or if it has one
         a_number(n) = (z = 1; try; may(); z = 2; deep(n); z = 1; may(); catch; return z; end; 0)
         a_number_right(n) = (z = n; try; may(); z = n + 1; deep(n); z = n; may(); catch; return z; end; 0)
+        # not assigned in the `try`, or only assigned and not read
+        a_number_same(n) = (z = n; try; may(); deep(n); w = n + 1; may(); catch; return z; end; 0)
+        # if the compiler leaves out the first handler, the exception comes to the second one
+        a_next(n) = (z = n; try; try; z = n + 1; deep(n); z = n; catch; return 5; end; may(); catch; return z; end; 0)
+        a_next_type(n) = (z = n; try; try; n isa Int8 ? deep(n) : may(); catch; return 5; end; may(); catch; return z; end; 0)
+        a_next_handler(n) = (z = n; try; try; may(); catch; z = n + 1; deep(n); z = n; end; may(); catch; return z; end; 0)
+        a_next_right(n) = (z = n; try; try; may(); deep(n); catch; w = 5; return w; end; may(); catch; return z; end; 0)
+        # what the compiler finds out when it runs a function
+        square(k) = (r = Ref(k); r[] * 1000)
+        a_run(n) = square(5) + n
+        a_run_right(n) = square(n) + n
+        a_run_known(n) = (k -> k * 1000)(5) + n
+        a_run_julia(n) = Base.power_by_squaring(2, 31) + n
+        struct N; n::Int; end
+        Base.:*(a::N, b::N) = (r = Ref(a.n); N(r[] * b.n))
+        a_run_added(n) = Base.power_by_squaring(N(5), 2).n + n
+        # without effects only for this constant, one that throws, and one in another method, which is inferred for this one
+        const COUNT = Ref(0)
+        spy(k) = k == 5 ? (r = Ref(k); r[] * 1000) : (COUNT[] = k; 2)
+        a_run_prop(n) = spy(5) + n
+        a_run_throws(n) = (n > 1 && (k -> k == 5 ? throw(k) : k)(5); n)
+        @noinline inner(n) = square(5) + n
+        a_run_inner(n) = inner(n)
         # the compiler is right about these calls, but it might not be
         a_number_varies(n) = (z = 1; try; may(); z = 2; may(); deep(n); z = 1; may(); catch; return z; end; 0)
         a_undefined_varies(n) = (local z; try; may(); deep(n); z = 1; may(); z = 2; catch; return z; end; 0)
@@ -189,7 +212,7 @@ end
         two(n) = (try; deep(n); catch; end; try; catch; Base.donotdelete(1); end; 1)
         no_statement(n) = (try; catch; Base.donotdelete(1); end; 1)
         """)
-    for (name, fine) in ((:a, false), (:a_right, true), (:a_empty, false), (:a_finally, false), (:a_number, false), (:a_number_right, true), (:a_number_varies, false), (:a_undefined_varies, false), (:a_number_dead, true), (:a_after, false), (:a_after_right, true), (:a_type, false),
+    for (name, fine) in ((:a, false), (:a_right, true), (:a_empty, false), (:a_finally, false), (:a_number, false), (:a_number_right, false), (:a_number_same, true), (:a_next, false), (:a_next_handler, false), (:a_next_right, true), (:a_number_varies, false), (:a_undefined_varies, false), (:a_number_dead, true), (:a_after, false), (:a_after_right, true), (:a_type, false),
                          (:a_symbol, false), (:a_pointer, false), (:a_undefined, false), (:a_undefined_right, true), (:a_isdefined, false), (:a_operand, false), (:a_constant, false), (:a_constant2, false),
                          (:a_constant3, true), (:a_constant_right, true), (:a_test, false), (:a_test_or, false),
                          (:a_constant_varies, false), (:a_constant_varies_right, true), (:a_constant_second, false), (:a_bool, false), (:a_function, false), (:a_maybe, false), (:a_maybe_right, true), (:a_never, true), (:a_local, true),
@@ -204,6 +227,17 @@ end
         @test (name, K.why[]) == (name, fine ? "" : "what is done after an exception can depend on one that the compiler does not expect")
     end
     @test infer(m, :use, Int, Vector{Int})[1] !== nothing
+    @test infer(m, :a_next_type, Integer)[1] === nothing
+    for (name, fine) in ((:a_run, false), (:a_run_right, true), (:a_run_known, true), (:a_run_julia, true), (:a_run_added, false), (:a_run_prop, false), (:a_run_throws, true), (:a_run_inner, false))
+        ir, K = infer(m, name, Int)
+        @test (name, ir !== nothing, occursin("the compiler can run a function", K.why[])) == (name, fine, !fine)
+    end
+    # Do all edges belong to methods of Julia? Also those of what was inferred for constants, which has no name
+    ours, theirs = instance(m, :use_isa, Int), instance(Base, :isone, Int)
+    local_proof(xs...) = C.LocalInferenceProof(C.WorldRange(Base.get_world_counter()), Core.svec(xs...))
+    @test BC.only_julia(local_proof(theirs, theirs.def, 1, Tuple{Int})) && !BC.only_julia(local_proof(ours)) && !BC.only_julia(local_proof(theirs, ours.def)) && !BC.only_julia(local_proof(local_proof(ours)))
+    code(f, ts) = (precompile(f, ts); Base.method_instance(f, ts).cache)
+    @test BC.only_julia(code(isone, (Int,))) && !BC.only_julia(invokelatest(code, get(m, :use_isa), (Int,))) && invokelatest(() -> BC.only_julia(local_proof(code(isone, (Int,)))))
     # without a `try` nothing is compared: this one is another object each time
     @test infer(m, :makes_new)[1] !== nothing
     # what no source is known for, with states that are changed by hand

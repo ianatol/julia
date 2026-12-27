@@ -67,11 +67,7 @@ const LOWERING = [
     # handlers
     ("a handler uses an argument", [], Tuple{Vector{Int},Int}, "@borrowck f(v::Vector{Int}, i::Int) = try; v[i]; catch; v[1]; end"),
     ("a handler uses what was given up", [:use_after_move], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; w = [n]; try; drop!(v); w[n]; catch; v[1]; end)"),
-    ("a handler uses what was replaced", [], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; w = [n]; try; w[n]; v = [2]; w[n + 1]; catch; end; v[1])"),
-    ("a handler uses what was given up and replaced too late", [:use_after_move], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; w = [n]; try; drop!(v); w[n]; v = [2]; w[n + 1]; catch; end; v[1])"),
-    ("a handler uses one of two objects, then both", [:use_after_move], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; w = [n]; x = v; try; w[n]; x = w; w[n + 1]; catch; drop!(x); end; w[1] + v[1])"),
     ("a handler in a loop", [:use_after_move], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; for i in 1:n; try; v[i]; catch; drop!(v); end; end; 1)"),
-    ("a tuple in a handler", [], Tuple{Int}, "@borrowck f(n::Int) = (t = ([n], [n]); u = [n]; try; u[n]; t = ([1], [2]); u[n + 1]; catch; end; t[1][1])"),
     ("nothing is given up outside of the `try`", [], Tuple{Int}, "@borrowck f(n::Int) = (w = [n]; x = try; w[n]; catch; 0; end; drop!(w); x)"),
     # what everybody can reach
     ("a global in a tuple", [:shared_state], Tuple{Int}, "const G = [1]\n@borrowck f(n::Int) = (t = (G, n); t[2])"),
@@ -94,6 +90,14 @@ const LOWERING = [
         "@borrowck f(v::Vector{Int}, w::Vector{Int}) = (g(x, y) = (y[1] = 1; z = isempty(x) ? x : y; z[1]); g(v, w))"),
     ("a new result or the argument", [:signature], Tuple{Vector{Int}}, "@borrowck f(v::Vector{Int}) = (g(x) = isempty(x) ? [1] : x; g(v))"),
     ("a new result or the argument, with a signature", [], Tuple{Vector{Int}}, "@own ret=:v f(v::Vector{Int}) = isempty(v) ? [1] : v"),
+]
+
+# A variable that is assigned in a `try` and read after an exception. The kernel refuses this before anything is translated, see `same_in_try`. Without this rule, the solver has to be right about it
+const IN_TRY = [
+    ("a handler uses what was replaced", [], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; w = [n]; try; w[n]; v = [2]; w[n + 1]; catch; end; v[1])"),
+    ("a handler uses what was given up and replaced too late", [:use_after_move], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; w = [n]; try; drop!(v); w[n]; v = [2]; w[n + 1]; catch; end; v[1])"),
+    ("a handler uses one of two objects, then both", [:use_after_move], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; w = [n]; x = v; try; w[n]; x = w; w[n + 1]; catch; drop!(x); end; w[1] + v[1])"),
+    ("a tuple in a handler", [], Tuple{Int}, "@borrowck f(n::Int) = (t = ([n], [n]); u = [n]; try; u[n]; t = ([1], [2]); u[n + 1]; catch; end; t[1][1])"),
 ]
 
 @testset "lowering and solver" begin
@@ -204,4 +208,23 @@ end
         @test wrong > 0 && nothing_wrong > RANDOM_LEDGERS ÷ 50
     end
     println("random operations: $nothing_wrong without a violation, $wrong with one")
+end
+
+@testset "a variable that is assigned in a `try`" begin
+    if !own_is_stub()
+        for (what, rules, types, source) in IN_TRY
+            @test (what, BorrowCoreTest.phrases(own_program(source, types))) == (what, [:native])
+        end
+        old = "            to in live[b] && return false\n"
+        text = read(joinpath(BorrowCoreTest.COREDIR, "interface.jl"), String)
+        @test count(old, text) == 1
+        path = joinpath(mktempdir(), "interface.jl")
+        write(path, replace(text, old => ""))
+        load_core("interface.jl" => path)
+        for (what, rules, types, source) in IN_TRY
+            r = own_program(source, types)
+            @test (what, r.status === :solved ? Symbol[] : r.status === :violations ? sort!(BorrowCoreTest.rules(r)) : r) == (what, rules)
+        end
+        load_core()
+    end
 end

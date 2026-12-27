@@ -61,8 +61,8 @@ mutable struct TypeNode
 end
 
 # Inference as the compiler does it, for the claims about native code. What it finds is not stored for the compiler, so that a check has no effect on what comes after it. The compiler also
-# runs a function to get its result, if it knows the arguments and that there are no effects. This must not be done with a program that is not checked yet, so here the constants
-# are only propagated, but always
+# runs a function to get its result, if it knows the arguments and that there are no effects. This must not be done with a program that is not checked yet, so here this is only done with methods
+# of Julia. Otherwise the constants are only propagated, but always, and `known` has the calls of which the compiler can know more
 struct CompiledInterpreter <: AbstractInterpreter
     seen::Vector{Tuple{MethodInstance,Vector{Any},IRCode,Vector{Any}}}  # each body that it was done with, the types of the arguments, and `reads`
     reads::IdDict{InferenceResult,Vector{Any}}  # for each body and each statement of its source: pairs of a variable that it reads, and its type
@@ -72,9 +72,10 @@ struct CompiledInterpreter <: AbstractInterpreter
     codes::IdDict{MethodInstance,CodeInstance}
     inf_params::InferenceParams
     opt_params::OptimizationParams
+    known::Evaluated
 end
 CompiledInterpreter(world::UInt) = CompiledInterpreter(Tuple{MethodInstance,Vector{Any},IRCode,Vector{Any}}[], IdDict{InferenceResult,Vector{Any}}(), world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), IdDict{MethodInstance,CodeInstance}(),
-    InferenceParams(), OptimizationParams())
+    InferenceParams(), OptimizationParams(), Evaluated())
 Compiler.InferenceParams(interp::CompiledInterpreter) = interp.inf_params
 Compiler.OptimizationParams(interp::CompiledInterpreter) = interp.opt_params
 Compiler.get_inference_world(interp::CompiledInterpreter) = interp.world
@@ -82,8 +83,17 @@ Compiler.get_inference_cache(interp::CompiledInterpreter) = interp.inf_cache
 Compiler.cache_owner(::CompiledInterpreter) = :borrowck_compiled
 Compiler.method_table(interp::CompiledInterpreter) = interp.method_table
 Compiler.const_prop_methodinstance_heuristic(::CompiledInterpreter, ::Union{InferenceResult,Nothing}, ::MethodInstance, ::ArgInfo, ::AbsIntState) = true
-Compiler.concrete_eval_eligible(::CompiledInterpreter, @nospecialize(f), ::Compiler.MethodCallResult, ::ArgInfo, ::AbsIntState) = :none
-Compiler._concrete_eval_eligible(::CompiledInterpreter, @nospecialize(f), ::Compiler.Effects, ::Union{Nothing,Compiler.InferenceProof}, ::ArgInfo, ::AbsIntState) = :none
+Compiler._concrete_eval_eligible(interp::CompiledInterpreter, @nospecialize(f), effects::Effects, proof::Union{Nothing,InferenceProof}, arginfo::ArgInfo, sv::AbsIntState) =
+    may_evaluate(interp, interp.known, f, effects, proof, arginfo, sv)
+Compiler.abstract_call_method_with_const_args(interp::CompiledInterpreter, result::MethodCallResult, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo, match::MethodMatch, sv::AbsIntState,
+    invokecall::Union{Nothing,InvokeCall}=nothing) = known_result(interp, interp.known, result, f, arginfo, si, match, sv, invokecall)
+# What the compiler finds in optimised code is only compared, and the code for these constants is inferred as well, so that it is looked at. This runs nothing
+function Compiler.semi_concrete_eval_call(interp::CompiledInterpreter, mi::MethodInstance, result::MethodCallResult, arginfo::ArgInfo, sv::AbsIntState)
+    r = invoke(Compiler.semi_concrete_eval_call, Tuple{AbstractInterpreter,MethodInstance,MethodCallResult,ArgInfo,AbsIntState}, interp, mi, result, arginfo, sv)
+    (r === nothing || sv isa IRInterpretationState) && return r
+    interp.known.semi = r.rt
+    return nothing
+end
 Compiler.code_cache(interp::CompiledInterpreter) = BckCodeCache(interp.codes, InternalCodeCache(nothing, WorldRange(interp.world)))
 Compiler.code_cache(interp::CompiledInterpreter, wr::WorldRange) = BckCodeCache(interp.codes, InternalCodeCache(nothing, wr))
 
@@ -1367,19 +1377,24 @@ function typecheck_form(tc::TypeCheck, nd::TypeNode)
 end
 
 # In which statements of a `try` something can go wrong is not known in the same way to everybody: the compiler leaves out those of which it thinks that they never throw, and this depends on much. So
-# the values that a phic node can have need to have the same type, and then it makes no difference which ones the compiler takes
+# a phic node can only have one value, and then it makes no difference which statements the compiler takes. That the values have the same type is not enough, as it can know more of one of them
 function typecheck_handlers(tc::TypeCheck, nd::TypeNode)
     ir = nd.ir::IRCode
     for i = 1:length(ir.stmts)
         stmt = ir.stmts.stmt[i]
         stmt isa PhiCNode || continue
-        first = nothing
+        first, val = nothing, nothing
         for x in stmt.values
             x.id in nd.entering || continue
             t = typecheck_operand(tc, nd, x)
-            isdefined(ir.stmts.stmt[x.id], :val) || continue     # no value: another phic node says if there is one
-            first === nothing && (first = t)
-            typecheck_le(t, first) && typecheck_le(first, t) || return false
+            up = ir.stmts.stmt[x.id]::UpsilonNode
+            isdefined(up, :val) || continue     # no value: another phic node says if there is one
+            y = typecheck_value(up.val)
+            while y isa SSAValue && ir.stmts.stmt[y.id] isa PiNode      # another name
+                y = typecheck_value((ir.stmts.stmt[y.id]::PiNode).val)
+            end
+            first === nothing && ((first, val) = (t, y))
+            typecheck_same(y, val) && typecheck_le(t, first) && typecheck_le(first, t) || return false
         end
     end
     return true
@@ -1448,11 +1463,11 @@ function typecheck_edge!(f::TypeForm, from::Int, to::Int, at::Int, sets::Vector{
     return nothing
 end
 
-# At any time in a `try` the handler can be entered
+# At any time in a `try` the handler can be entered, or the one of the next `try` around it, if the compiler has left out the first one
 function typecheck_throw!(f::TypeForm, sets::Vector{Vector{Any}}, ups::BitSet, tries::Vector{NTuple{3,Int}})
     for k = length(tries):-1:1
         (_, at, to) = tries[k]
-        return typecheck_edge!(f, 0, to, at, sets, ups, tries[1:k-1], true)
+        typecheck_edge!(f, 0, to, at, sets, ups, tries[1:k-1], true)
     end
     return nothing
 end

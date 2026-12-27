@@ -31,6 +31,7 @@ const B_TYPE      = 0x05    # the inferred result is a type that is known
 const B_SIZEOF    = 0x06    # argument 1 is a type or a plain value
 const B_GLOBAL    = 0x07    # a constant global of a module that is known
 const B_BARRIER   = 0x08    # argument 1 is a constant `Symbol`
+const B_TEST      = 0x09    # argument 2 is a type that is known. The compiler can find out later which type it is, and give argument 1 a smaller type that nobody has looked at
 
 struct BuiltinRule
     f::Any
@@ -41,12 +42,12 @@ end
 
 const BUILTINS = BuiltinRule[
     BuiltinRule(===, 2, 2, B_ANY),
-    BuiltinRule(isa, 2, 2, B_ANY),
+    BuiltinRule(isa, 2, 2, B_TEST),
     BuiltinRule(<:, 2, 2, B_ANY),
     BuiltinRule(typeof, 1, 1, B_ANY),
     BuiltinRule(nfields, 1, 1, B_ANY),
     BuiltinRule(Core.ifelse, 3, 3, B_BOOL),
-    BuiltinRule(typeassert, 2, 2, B_ANY),
+    BuiltinRule(typeassert, 2, 2, B_TEST),
     BuiltinRule(tuple, 0, typemax(Int), B_ANY),
     BuiltinRule(getfield, 2, 3, B_GETFIELD),
     BuiltinRule(setfield!, 3, 3, B_SETFIELD),

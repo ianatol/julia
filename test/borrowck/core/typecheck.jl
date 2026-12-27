@@ -30,10 +30,18 @@ negated(x::Union{Int,Nothing}) = !(x isa Nothing) ? x : 1
 other(x::Union{Int,Nothing}) = x !== nothing ? x : 1
 may() = (Base.inferencebarrier(false)::Bool && throw(Base.inferencebarrier(1)); nothing)     # each `try` has a statement of which the compiler knows that it can throw
 loop(n::Int) = (s = 0; i = 0; while i < n; s += i; i += 1; end; s)
-handler(n::Int) = (y = n; try; may(); y = n + 1; may(); loop(n); y = n + 2; may(); catch e; return e isa ErrorException ? y : 7; end; y + 1)
-nested(n::Int) = (y = n; try; may(); try; may(); loop(n); catch; y = n + 1; may(); loop(y); end; catch; y += 2; end; y)
-finals(n::Int) = (y = n; try; may(); y = loop(n); finally; y += 1; end; y)
-unset(n::Int) = (y = 0.5 * n; try; n > 1 && (y = 1.5 * n); may(); loop(n); catch; end; y)
+handler(n::Int) = (y = n; try; may(); y = n; may(); loop(n); may(); catch e; return e isa ErrorException ? y : 7; end; y + 1)
+nested(n::Int) = (y = n; try; may(); try; may(); loop(n); catch; z = n + 1; may(); loop(z); end; catch; y += 2; end; y)
+finals(n::Int) = (y = n; try; may(); loop(n); finally; y += 1; end; y)
+unset(n::Int) = (local y; n > 1 && (y = 1.5 * n); try; may(); loop(n); catch; return @isdefined(y) ? y : 0.5; end; 2.5)
+# a variable that is read in a handler, and has another value there if somebody else has another idea of what can throw
+varies(n::Int) = (y = n; try; may(); y = n + 1; may(); y = n; catch; return y; end; 0)
+varies_unseen(n::Int) = (y = n; try; y = n + 1; loop(n); y = n; may(); catch; return y; end; 0)
+varies_undefined(n::Int) = (local y; try; may(); y = n; may(); y = n + 1; catch; return y; end; 0)
+varies_next(n::Int) = (y = n; try; try; y = n + 1; may(); y = n; catch; return 5; end; may(); catch; return y; end; 0)
+varies_handler(n::Int) = (y = n; try; try; may(); catch; y = n + 1; may(); y = n; end; may(); catch; return y; end; 0)
+varies_type(x::Union{Int,Nothing}) = (y = x; try; may(); if x isa Int; y = x; may(); end; may(); catch; return y; end; 0)
+varies_not(n::Int) = (y = n; try; try; z = n + 1; may(); z = n; catch; return 5; end; may(); catch; return y; end; 0)
 asks(n::Int) = (n > 1 && (y = 1.5); @isdefined(y) ? y : 2.5)
 asserts(x::Any) = (y = x::Int; y + 1)
 splat(t::Tuple{Int,Int}) = +(t...)
@@ -233,12 +241,13 @@ const EARLIER = Any[ # name, what has to be switched off (1: `infer_ir`, 2: gate
     ("typeintersect", 1, "f, (Bx,)", BX * "const B1 = Tuple{S,Any,Vector{S}} where S\n@borrowck f(b::Bx) = (x = b.x; if x isa B1; if x isa Union{Tuple{Vector{Int},Pair,Vector{Vector{Int}}},Type{Int}}; return x[2].second[1]; end; end; 0)", false),
     ("typeintersect: right", 1, "f, (Bx,)", BX * "@borrowck f(b::Bx) = (x = b.x; if x isa Tuple{Vector{Int},Pair{Int,Int},Vector{Vector{Int}}}; return 1; end; 0)", true),
     ("a parameter without a value", 1, "f, ()", BADF * "@borrowck @noinline h(x::Tuple{Type{T},Any}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h((Int, 1))", false),
-    ("a parameter without a value, in a try", 1, "f, ()", BADF * "@borrowck @noinline h(x::Tuple{Type{T},Any}) where T = (try; return T; catch; BAD(); end; Int)\n@borrowck f() = (h((Int, 1)); 1)", false),
+    ("a parameter without a value, in a try", 1, "f, ()", BADF * "@borrowck @noinline h(x::Tuple{Type{T},Any}) where T = (Core.donotdelete(); try; return T; catch; BAD(); end; Int)\n@borrowck f() = (h((Int, 1)); 1)", false),
     ("a parameter without a value: right", 1, "f, ()", BADF * "@borrowck @noinline h(x::Tuple{T,Any}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h((Int, 1))", true),
     ("the exception", 1, "f, (Int,)", BADF * "@borrowck f(n::Int) = try; deep(n); catch e; e isa StackOverflowError ? BAD() : 2; end", false),
     ("the exception, after a move", 1, "f, (Int,)", BADF * "@borrowck f(n::Int) = (v = [1]; take(v); try; deep(n); catch e; e isa BorrowCheckError ? 1 : v[1]; end)", false),
     ("an unassigned variable in a handler", 1, "f, (Int,)", "@borrowck f(x::Int) = (local y; try; x > 1 && (y = [5]); catch; end; y[1])", false),    # it is right, but inference is not
     ("a number", 1, "f, (Int,)", "@borrowck f(n::Int) = (y = 1; try; y = n; m = Vector{Int8}(undef, 70368744177664); y = 1; n == m[1] && throw(1); catch; return length(Vector{Int}(undef, y)); end; 0)", false),
+    ("a number, in the next handler", 1, "f, (Int,)", "struct E <: Exception; end\n@borrowck function f(n::Int)\n a = () -> Vector{Int8}(undef, 70368744177664)\n u = (m, n) -> (r = Ref(m); r[] == 1 ? length(a()) : throw(E()))\n y = 1000; k = 0\n try\n try\n y = n; k = u(1, n); y = 1000\n catch\n return 0\n end\n n == -7 && throw(E())\n catch\n return length(Vector{Int}(undef, y))\n end\n k\nend", false),
     ("a number: right", 1, "f, (Int,)", "@borrowck f(n::Int) = (y = 1; try; y = n; m = Vector{Int8}(undef, 70368744177664); y = 1; n == m[1] && throw(1); catch; return length(Vector{Int}(undef, n)); end; 0)", true),
     ("the type of an operand", 1, "f, (S, Int)", "struct S; x::Union{Int,Vector{Int}}; end\n@borrowck f(s::S, n::Int) = (x = s.x; try; x isa Int ? Vector{Int8}(undef, 70368744177664) : [1][n]; catch; return x[1]; end; 0)", false),
     ("the code for a constant", 1, "f, (Int,)", CONSTANT * "@borrowck c(m::Int, n::Int) = (x = h(m, n); x isa Int ? x : x[1])\n@borrowck f(n::Int) = c(1, n)", false),
@@ -264,6 +273,14 @@ earlier(call, source) = invokelatest(run_check, load_case(Case("earlier", :may, 
             BCT.typecheck_solve!(tc)
             bad(nd, native) && println("refused: ", f, " ", native, " ", nd.fault, " ", first(BCT.typecheck_faults(nd, native), 3))
             plant_all!(tc, nd, native)
+        end
+    end
+    @testset "a variable in a handler" begin
+        for (f, fine) in ((Forms.varies, false), (Forms.varies_unseen, false), (Forms.varies_undefined, false), (Forms.varies_next, false), (Forms.varies_handler, false), (Forms.varies_type, false), (Forms.varies_not, true)), native in (false, true)
+            tc = new_check()
+            nd = BCT.typecheck_node!(tc, BCT.TypeKey(exact(f, f === Forms.varies_type ? Union{Int,Nothing} : Int), (), native))
+            BCT.typecheck_solve!(tc)
+            @test (f, native, bad(nd, native)) == (f, native, !fine)
         end
     end
     n = 0

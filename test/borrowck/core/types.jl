@@ -281,8 +281,8 @@ end
             end
             @test run_check(mi, core_table()).status === :refused
         end
-        for f in (C.concrete_eval_eligible, C._concrete_eval_eligible)
-            @test any(m -> occursin("KernelInterpreter", string(m.sig)), methods(f))
+        for name in ("KernelInterpreter", "CompiledInterpreter"), f in (C._concrete_eval_eligible, C.abstract_call_method_with_const_args)
+            @test any(m -> occursin(name, string(m.sig)), methods(f))
         end
     end
     @testset "a promise below a trusted method" begin

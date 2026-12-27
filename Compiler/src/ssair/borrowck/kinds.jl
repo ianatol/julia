@@ -50,6 +50,27 @@ function is_pointer(@nospecialize(t), depth::Int)
     return t isa DataType && isconcretetype(t) && !ismutabletype(t) && has_pointer(t, depth + 1)
 end
 
+# Can a value of this type hold a pointer, going by the type? A pointer keeps nothing alive, and there are no rules yet that say how long it is valid. So checked code has none, also not in another
+# object. An abstract type says nothing about it, but to use the pointer it needs a value of its type. The fields of arrays and others in Julia are pointers too, so there the parameters count
+function holds_pointer(@nospecialize(t), seen::Vector{Any}=Any[])
+    t = unwrap_unionall(t isa TypeVar ? t.ub : widenconst(t))
+    t isa Union && return holds_pointer(t.a, seen) || holds_pointer(t.b, seen)
+    # (a type as a value is no `DataType`. An abstract type has no fields)
+    t isa DataType || return false
+    t.name === Ptr.body.name && return true
+    contains(seen, t) && return false
+    length(seen) < 200 || return true
+    push!(seen, t)
+    base = is_julia_type(t)
+    base && (t.name.name === :Cstring || t.name.name === :Cwstring || t.name.name === :LLVMPtr) && return true
+    types = base ? t.parameters : Base.datatype_fieldtypes(t)
+    for u in types
+        u = Base.unwrapva(u)
+        (u isa Type || u isa TypeVar) && holds_pointer(u, seen) && return true
+    end
+    return false
+end
+
 # Are all bit patterns of a new element of this type proper values?
 function any_bits(@nospecialize(t), depth::Int=0)
     t isa Type && t !== Union{} || return false     # `Array{1,1}` is a type too, and `1` is none

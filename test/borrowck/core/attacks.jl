@@ -39,7 +39,7 @@ end
         pair(name, "f, (Int,)", DEEP * "@borrowck f(n::Int) = " * wrong, DEEP * "@borrowck f(n::Int) = " * right)
     end
     pair("an unassigned variable in a handler", "f, (Int,)", "@borrowck f(x::Int) = (local y; try; x > 1 && (y = [5]); catch; end; evil(y[1]))\nevil(n) = unsafe_load(Ptr{Int}(n))",
-         "@borrowck f(x::Int) = (y = [4]; try; x > 1 && (y = [5]); [1][x]; catch; end; y[1])")
+         "@borrowck f(x::Int) = (y = [4]; try; x > 1 && (y[1] = 5); [1][x]; catch; end; y[1])")
 end
 
 # The same, where the types of all statements are right. `d(d, n)` uses up the stack, and `Vector{Int8}(undef, 1 << 46)` finds no memory, and the compiler takes both for something that never throws
@@ -55,9 +55,9 @@ end
         """
     II = "f, (Int, Int)"
     # is there a value?
-    undefined(start, use) = F("$start; r = 0\n try; if x > 1; y = [5]; throw(E()); end; r = d(d, n); y = [6]; x == 1 && throw(E())\n catch; r = $use; end\n r")
-    pair("a variable without a value", II, undefined("local y", "y[1]"), undefined("y = [7]", "y[1]"))
-    pair("`@isdefined`", II, undefined("local y", "@isdefined(y) ? y[1] : 77"), undefined("y = [7]", "@isdefined(y) ? y[1] : 77"))
+    undefined(start, use, y="y") = F("$start; r = 0\n try; if x > 1; $y = [5]; throw(E()); end; r = d(d, n); $y = [6]; x == 1 && throw(E())\n catch; r = $use; end\n r")
+    pair("a variable without a value", II, undefined("local y", "y[1]"), undefined("y = [7]", "y[1]", "z"))
+    pair("`@isdefined`", II, undefined("local y", "@isdefined(y) ? y[1] : 77"), undefined("y = [7]", "@isdefined(y) ? y[1] : 77", "z"))
     # which type does it have where it is read?
     operand(use) = replace(F("x = s.x\n try; x isa Int ? d(d, n) : t(n)\n catch; return $use; end\n x[1]"), "f(x::Int," => "f(s::S,")
     pair("the type of an operand", "f, (S, Int)", operand("x[1]"), operand("n"))
@@ -78,14 +78,14 @@ end
     # A number. The compiler puts it into the size of an array, and the length is that from run time
     big = "Vector{Int8}(undef, 70368744177664)"
     number(c, use, after="") = F("c = $c; y = $c\n try; y = n; m = $big; y = $c; n == m[1] && throw(E())\n catch; $use end\n $after\n 0")
-    C, D = "1000000000", "(x + 1000000000)"     # a constant, and a number that the compiler does not know
+    C = "1000000000"
     use(y) = "b = Vector{Int}(undef, $y); b[1000000000] = 5; return length(b);"
-    pair("the size of an array", II, number(C, use("y")), number(D, use("y")))
+    pair("the size of an array", II, number(C, use("y")), number(C, use("c")))
     pair("the size of an array, after the `try`", II, number(C, "", use("y")), number(C, "", use("n")))
-    pair("an index", II, number(C, "a = [1]; Base._setindex!(a, 5, y); return a[1];"), number(D, "a = [1]; Base._setindex!(a, 5, y); return a[1];"))
+    pair("an index", II, number(C, "a = [1]; Base._setindex!(a, 5, y); return a[1];"), number(C, "a = [1]; Base._setindex!(a, 5, c); return a[1];"))
     # The call `u(1, n)` throws nothing if `m` is 1, but the compiler only finds this with the code after it was made faster, and `infer_ir` does not do that. So this cannot be found by asking what it thinks
-    fast(c) = "struct E <: Exception; end\n@borrowck function f(x::Int, n::Int)\n l = (a, b, c) -> (a * b - c) * a\n u = (m, n) -> (r = Ref(m); r[] == 1 ? (@noinline l(n, n, n)) : throw(E()))\n y = $c\n try; y = n; k = u(1, n); y = $c; k == -7 && throw(E())\n catch; $(use("y")) end\n 0\nend"
-    pair("code that was made faster", II, fast(C), fast(D))
+    fast(y) = "struct E <: Exception; end\n@borrowck function f(x::Int, n::Int)\n l = (a, b, c) -> (a * b - c) * a\n u = (m, n) -> (r = Ref(m); r[] == 1 ? (@noinline l(n, n, n)) : throw(E()))\n y = $C\n try; y = n; k = u(1, n); y = $C; k == -7 && throw(E())\n catch; $(use(y)) end\n 0\nend"
+    pair("code that was made faster", II, fast("y"), fast("n"))
     pair("a test of the exception as a value", II, F("try; n > 1 && throw(E()); d(d, n)\n catch e; b = e isa E; return b ? 1 : 2; end"), F("try; n > 1 && throw(E()); d(d, n)\n catch e; return e isa E ? 1 : 2; end"))
     # The compiler leaves out a handler, and nobody does what it has to do. A trusted method can rely on it, which is right as it is written. So it may have no `try` at all
     finally_(first, last="finally; RAN.n = 1; end; catch; end") = """
@@ -194,7 +194,7 @@ end
              bad * "@borrowck @noinline h(x::Tuple{T,Vararg{Any}}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h($value)")
     end
     pair("a handler", "f, ()", bad * "@borrowck h(x::Tuple{Type{T},Any}) where T = (try; T; 1; catch; BAD(); end)\n@borrowck f() = h((Int, 1))", bad * "@borrowck h(x::Type{T}) where T = (try; T; [1][1]; catch; 2; end)\n@borrowck f() = h(Int)")
-    pair("it is known that there is none", "f, ()", bad * "@borrowck h(x::Union{Nothing,T}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h(nothing)", bad * "@borrowck h(x::Union{Nothing,T}) where T = @isdefined(T) ? 7 : 8\n@borrowck f() = h(nothing)")
+    pair("it is known that there is none", "f, ()", bad * "@borrowck h(x::Union{Nothing,T}) where T = (Core.donotdelete(); @isdefined(T) ? 7 : BAD())\n@borrowck f() = h(nothing)", bad * "@borrowck h(x::Union{Nothing,T}) where T = (Core.donotdelete(); @isdefined(T) ? 7 : 8)\n@borrowck f() = h(nothing)")
     # If the types of the call are not known, as below a trusted method, only the signature shows it: `(Int, 1)` is a `Tuple{DataType,Int}` and has no `T`, but inference says that `h` does not throw
     h(sig, first="") = """
         mutable struct Any1; t::Any; end
@@ -353,4 +353,162 @@ end
     # whatever happens inside
     L = invokelatest(BCA.check, Base.get_world_counter(), load_case(Case("throws", :may, 1, "f, (Int,)", Symbol[], "", "@borrowck f(x::Int) = x")), BCA.RowTable(Vector{BCA.Row}(undef, 1), BCA.Maker[], BCA.Need[]))
     @test BCA.refused(L)
+end
+
+# The compiler runs a function while it compiles, if it knows the arguments and that there are no effects. Then it knows a number or a type of which the check only knows a type, and what it makes of this
+# was not tested: a wrong idea of what can throw, or of the intersection of two types
+@testset "what only the compiler knows" begin
+    # `y` in the handler, for which the compiler has the number that it knows
+    body(helper, value, read) = """
+        $(startswith(helper, "@") ? helper : "")
+        @borrowck function f(n::Int)
+            $(startswith(helper, "@") ? "" : helper)
+            y = $value
+            try
+                y = n
+                m = Vector{Int8}(undef, 70368744177664)
+                y = $value
+                n == m[1] && throw(ErrorException("no"))
+            catch
+                b = Vector{Int}(undef, $read); b[1000000000] = 5
+                return length(b)
+            end
+            return 0
+        end
+        """
+    for (name, helper, value) in (("a closure", "h = k -> (r = Ref(k); r[] * 1000000)", "h(1000)"), ("not all arguments are known", "h = (k, m) -> (r = Ref(k); m == 7 ? r[] : r[])", "h(1000000000, n)"),
+                                  ("a method with a signature", "@borrowck h(k::Int) = (r = Ref(k); r[] * 1000000)", "h(1000)"), ("a method of Julia", "", "1000^4"))
+        # (that the function itself is not run needs another right program: here the result does not depend on constants)
+        pair(name, "f, (Int,)", body(helper, value, "y"), body(replace(helper, "Ref(k)" => "Ref(k + n)", "h(k::Int)" => "h(k::Int, n::Int)"), replace(value, "h(1000)" => startswith(helper, "@") ? "h(1000, n)" : "h(1000)", "1000," => "n,", "1000^4" => "1000 * 1000"), "n"))
+    end
+    # a type, without a `try`
+    B = """
+        struct Bx; x::(Tuple{Any, Union{Int8, Pair{Int,T}},Any} where T); end
+        const B1 = Tuple{S,Any,Vector{S}} where S
+        const W = Union{Tuple{Vector{Int},Pair,Vector{Vector{Int}}},Type{Int}}
+        const C2 = Tuple{Vector{Int},Pair{Int,Vector{Int}},Vector{Vector{Int}}}
+        """
+    test(x, y) = "x = b.x; if x isa $x; if x isa $y; if x isa C2; return x[2].second[1]; end; end; end; 0"
+    right = B * "@borrowck f(b::Bx) = (x = b.x; if x isa C2; return x[2].second[1]; end; 0)"
+    pair("a type", "f, (Bx,)", B * "@borrowck f(b::Bx) = (h = () -> (r = Ref{UnionAll}(B1); r[]); k = () -> (r = Ref{Union}(W); r[]); $(test("h()", "k()")))", right)
+    pair("a type of a method with a signature", "f, (Bx,)", B * "@borrowck h() = (r = Ref{UnionAll}(B1); r[])\n@borrowck k() = (r = Ref{Union}(W); r[])\n@borrowck f(b::Bx) = ($(test("h()", "k()")))", right)
+    for test in ("n isa T ? 1 : 2", "(n::T; 1)"), kind in ("Type", "DataType")
+        pair("a test with a type that is not known", "f, (Int,)", "@borrowck f(n::Int) = (T = Ref{$kind}(Int)[]; $test)", "@borrowck f(n::Int) = (T = Int; $test)")
+    end
+    # without anything else that is wrong
+    pair("a result that is not known", "f, (Int,)", "@borrowck f(n::Int) = (h = k -> (r = Ref(k); r[] * 1000); h(5) + n)", "@borrowck f(n::Int) = (h = k -> k * 1000; h(5) + n)")
+    # what a method of Julia gives is a claim like others: `reinterpret` asks for bits of the type, and the compiler knows the answer
+    pair("below a method of Julia", "f, (Int,)", "@borrowck h(k::Int) = (r = Ref(k); r[])\n@borrowck f(n::Int) = reinterpret(UInt, h(5) + n)", "@borrowck h(k::Int) = k\n@borrowck f(n::Int) = reinterpret(UInt, h(5) + n)")
+    # methods of Julia are run, but not one that a program adds, and none that calls one
+    pair("a method of a program below one of Julia", "f, (Int,)", "struct N; n::Int; end\n@borrowck Base.:*(a::N, b::N) = (r = Ref(a.n); N(r[] * b.n))\n@borrowck f(n::Int) = (N(5) * N(7)).n + n",
+         "struct N; n::Int; end\n@borrowck Base.:*(a::N, b::N) = N(a.n * b.n)\n@borrowck f(n::Int) = (N(5) * N(7)).n + n")
+end
+
+# If the compiler leaves out a handler, the exception goes on to the next one in the same method
+@testset "the next handler" begin
+    N(first, read, handler) = """
+        struct E <: Exception; end
+        @borrowck @noinline function h(n::Int)
+            a = () -> Vector{Int8}(undef, 70368744177664)
+            u = (m, n) -> (r = Ref(m); r[] == 1 ? length(@noinline a()) : throw(E()))
+            y = 1000000000; z = n; k = 0
+            try
+                try
+                    $first; k = u(1, n); y = 1000000000
+                catch
+                    $handler
+                end
+                n == -7 && throw(E())
+            catch
+                b = Vector{Int}(undef, $read); b[1000000000] = 5
+                return length(b)
+            end
+            k
+        end
+        @borrowck f(n::Int) = h(n)
+        """
+    pair("a number", "f, (Int,)", N("y = n", "y", "return 0"), N("y = n", "z", "return 0"))
+    pair("in a loop", "f, (Int,)", "@borrowck function f(n::Int)\n y = n\n try\n for i in 1:3\n try\n y = i; i > 1 && throw(1)\n catch\n continue\n end\n i == n && throw(2)\n end\n catch\n return y\n end\n 0\nend",
+         "@borrowck function f(n::Int)\n y = n\n try\n for i in 1:3\n try\n z = i; i > 1 && throw(1)\n catch\n continue\n end\n i == n && throw(2)\n end\n catch\n return y\n end\n 0\nend")
+end
+
+# A pointer keeps nothing alive, and nothing says when it ends
+@testset "pointers" begin
+    P = """
+        struct Hidden; p::Ptr{Int}; end
+        mutable struct Handle; const p::Ptr{Int}; end
+        @own trusted=:x ret=:v fp(v::Vector{Int}) = (length(v) == 0 && throw(ArgumentError("")); Core.bitcast(Ptr{Int}, getfield(getfield(v, :ref), :ptr_or_offset)))
+        @own trusted=:x ld(p::Ptr{Int}) = unsafe_load(p)
+        @own trusted=:x ret=:v hid(v::Vector{Int}) = Hidden(Core.bitcast(Ptr{Int}, getfield(getfield(v, :ref), :ptr_or_offset)))
+        @own trusted=:x ld(p::Hidden) = unsafe_load(p.p)
+        @own trusted=:x ret=:v han(v::Vector{Int}) = Handle(Core.bitcast(Ptr{Int}, getfield(getfield(v, :ref), :ptr_or_offset)))
+        @own trusted=:x ld(p::Handle) = unsafe_load(p.p)
+        """
+    f(x) = P * "@borrowck f(n::Int) = (v = Vector{Int}(undef, 100000); v[1] = n; $x)"
+    for wrong in ("p = fp(v); ld(p)", "r = Ref(fp(v)); ld(r[])", "t = (fp(v), 1); ld(t[1])", "ld((; a=fp(v)).a)", "ld(Pair(fp(v), 1).first)", "p = hid(v); ld(p)", "p = han(v); ld(p)")
+        pair(wrong, "f, (Int,)", f(wrong), f("r = Ref(v); r[][1]"))
+    end
+    refuses(call, source) = (r = attack(source, call); r.status === :refused && BorrowCoreTest.phrases(r) == [:operand])
+    @test refuses("f, (Ptr{Int},)", "@borrowck f(p::Ptr{Int}) = 1") && refuses("f, (Ptr{Int},)", "@borrowck g(p) = 1\n@borrowck f(p) = g(1)")
+    @test attack("@borrowck f(p) = 1", "f, (UInt,)").status === :accepted
+    for (T, yes) in Any[(Ptr{Int}, true), (Ptr, true), (Union{Nothing,Ptr{Int}}, true), (Union{Ptr{Int},Vector{Int}}, true), (Union{Int8,String}, false), (Cwstring, true), (Core.LLVMPtr{Int,1}, true), (Tuple{Vararg}, false), (NamedTuple{(:a,),<:Tuple{Ptr}}, true), (Vector{Ptr{Int}}, true), (Vector{Int}, false), (Tuple{Int,Ptr{Int}}, true), (Tuple{Vararg{Ptr{Int}}}, true), (Tuple{Int,Int}, false),
+                        (@NamedTuple{a::Ptr{Int}}, true), (Base.RefValue{Ptr{Cvoid}}, true), (Base.RefValue{Any}, false), (Cstring, true), (Any, false), (Type{Ptr{Int}}, false), (Core.Const(Ptr{Int}), false), (Core.Const(C_NULL), true),
+                        (Vector{<:Ptr}, true), (Memory{Tuple{Ptr{Int},Int}}, true), (Base.RegexMatch, false), (Expr, false), (Union{}, false)]
+        @test (T, BCA.holds_pointer(T), BCA.account_pointer(T)) == (T, yes, yes)
+    end
+    # a type of a program: its fields, and not its parameters
+    p = Core.eval(Module(), :(struct S{T}; x::T; end; struct U{T}; n::Int; end; abstract type A{T}; end; struct Grow{T}; x::Union{Nothing,Grow{Tuple{T}}}; end; struct Cwstring; n::Int; end; (S, U, A, Grow, Cwstring)))
+    for (T, yes) in Any[(p[1]{Ptr{Int}}, true), (p[1]{<:Ptr}, true), (p[1]{Int}, false), (p[1], false), (p[2]{Ptr{Int}}, false), (p[3]{Ptr{Int}}, false), (p[4]{Int}, true), (p[5], false)]
+        @test (T, BCA.holds_pointer(T), BCA.account_pointer(T)) == (T, yes, yes)
+    end
+    # a type that has itself in a field
+    m = Core.eval(Module(), :(mutable struct Node; next::Union{Nothing,Node}; end; mutable struct NodeP; next::Union{Nothing,NodeP}; p::Ptr{Int}; end; (Node, NodeP)))
+    @test !BCA.holds_pointer(m[1]) && !BCA.account_pointer(m[1]) && BCA.holds_pointer(m[2]) && BCA.account_pointer(m[2])
+end
+
+# Who writes `:move` for a handle that is only a number thinks that it cannot be used again. (The other modes and types are in signatures.jl)
+@testset "a mode that has no effect" begin
+    H(type, use) = """
+        $type
+        @own trusted=:alloc al(n::Int) = UInt(Base.Libc.malloc(8))
+        @own trusted=:free h=:move fr(h::H) = (ccall(:free, Cvoid, (Ptr{Cvoid},), Core.bitcast(Ptr{Cvoid}, h.p)); nothing)
+        @borrowck f(x::Int) = (h = H(al(x)); fr(h); $use 1)
+        """
+    for type in ("mutable struct H; const p::UInt; end", "struct H; p::UInt; end")
+        pair(type, "f, (Int,)", H(type, "fr(h);"), H("mutable struct H; p::UInt; end", ""))
+    end
+end
+
+# The name of a type says nothing about who made it
+@testset "a struct with a name like that of a closure" begin
+    C(name, use) = """
+        struct $name <: Function; r::Vector{Int}; i::Int; $name(r, i) = i <= length(r) ? new(r, i) : throw(1); end
+        macro mk(T, args...) esc(Expr(:new, T, args...)) end
+        @own trusted=:x at(c::$name) = @inbounds c.r[c.i]
+        @borrowck f(n::Int) = $use
+        """
+    pair("new", "f, (Int,)", C("var\"#F\"", "at(@mk(var\"#F\", [1], n))"), "@borrowck f(n::Int) = (v = [n]; g = () -> v[1]; g())")
+    made = Core.eval(Module(), quote
+        struct var"#A" <: Function; r::Vector{Int}; end
+        struct var"#B"{a_type} <: Function; a::a_type; end
+        mutable struct var"#C" <: Function; r::Core.Box; end
+        struct var"#D"{A} <: Function; a::A; global mk(a) = new{typeof(a)}(a); end
+        struct E{a_type} <: Function; a::a_type; end
+        struct var"#G"{a_type} <: Function; a::a_type; b::Union{Nothing,Int}; end
+        struct var"#H"{a_type}; a::a_type; end
+        # without a constructor
+        struct var"#I"{a_type}; a::a_type; global i(a) = new{typeof(a)}(a); end
+        mutable struct var"#J"{a_type} <: Function; a::a_type; global j(a) = new{typeof(a)}(a); end
+        struct K{a_type} <: Function; a::a_type; global k(a) = new{typeof(a)}(a); end
+        abstract type Below <: Function; end
+        struct var"#L"{a_type} <: Below; a::a_type; global l(a) = new{typeof(a)}(a); end
+        outer(n) = (b = n; b += 1; (() -> n, () -> b, k -> k, (x, y=n) -> x + y))
+        (var"#A", var"#B"{Int}, var"#C", var"#D"{Int}, E{Int}, var"#G"{Int}, var"#H"{Int}, var"#I"{Int}, var"#J"{Int}, K{Int}, var"#L"{Int}, outer)
+    end)
+    for T in made[1:11]
+        @test !BCA.account_closure(T) && (T.name.name === Symbol("#B") || !BCA.is_closure_type(T))
+    end
+    for f in invokelatest(made[12], 1)
+        @test BCA.is_closure_type(typeof(f)) && BCA.account_closure(typeof(f))
+    end
 end

@@ -728,7 +728,8 @@ end
     for c in HISTORY
         startswith(c.id, r"L[24]") || continue
         r = run_check(load_case(c), kernel_table(); upto=:gate)
-        @test (c.id, r.status, BorrowCoreTest.phrases(r)) == (c.id, :refused, c.ways)
+        # with a promise, the compiler may also run the method while it compiles, and then already the caller is refused
+        @test (c.id, r.status, BorrowCoreTest.phrases(r) in (c.ways, startswith(c.id, "L2") ? [:native] : c.ways)) == (c.id, :refused, true)
     end
     # without a promise. The method calls itself, a builtin with a function as an operand, and a function with a splatted call
     ok = Case("trusted", :accepted, 1, "f, (Int,)", Symbol[], "", raw"""

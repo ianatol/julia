@@ -375,6 +375,7 @@ function verify_trusted!(rs::Vector{Refusal}, L::Ledger, c::CFn, lost::BitSet)
         meta = own_meta(m)
         meta !== nothing && meta.trusted !== nothing || return verify_bad!(rs, 0, "C2", c, "nothing says that it is trusted")
         sig = verify_own_signature(meta, m, tracked, true)
+        verify_modes(meta, m) || return verify_bad!(rs, 0, "C2", c, "a mode for an argument that never has a reference")
     end
     sig isa String && return verify_bad!(rs, 0, "C2", c, sig)
     verify_expects(c, sig) || return verify_bad!(rs, 0, "C2", c, "the signature is not the one that was written")
@@ -479,6 +480,17 @@ function verify_own_signature(meta::OwnMeta, m::Method, tracked::Vector{Bool}, t
     return VerifySignature(group, mode, RET_NEW, true)
 end
 
+# Is there no mode for an argument whose declared type says that it never has a reference?
+function verify_modes(meta::OwnMeta, m::Method)
+    sig = unwrap_unionall(m.sig)::DataType
+    for s = 1:min(length(meta.slots), length(sig.parameters))
+        meta.slots[s] in meta.names && meta.slots[s] !== :ret || continue
+        p = Base.unwrapva(sig.parameters[s])
+        kind(p isa TypeVar ? p.ub : p) === K_TRACKED || return false
+    end
+    return true
+end
+
 # The only argument with this name, or -1
 function verify_slot(meta::OwnMeta, name::Symbol)
     r = -1
@@ -541,6 +553,7 @@ function verify_body!(rs::Vector{Refusal}, c::CFn, ir::IRCode)
         return rs
     end
     length(c.params) == na || return verify_bad!(rs, 0, "C5", c, "an argument is given by its parts")
+    verify_modes(meta, m) || return verify_bad!(rs, 0, "C5", c, "a mode for an argument that never has a reference")
     sig = verify_own_signature(meta, m, tracked, false)
     sig isa String && return verify_bad!(rs, 0, "C5", c, sig)
     returns && (sig.ret == RET_NONE || sig.lost) && return verify_bad!(rs, 0, "C5", c, "the result is not from where the signature says")

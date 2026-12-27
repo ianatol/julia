@@ -91,7 +91,7 @@ own_f(form, rest) = string("@borrowck f(n::Int) = (a = [n]; ", replace(rest, r"C
             @test own_rules(string(mut, "@own self=:mut ", def, "\n", call)) == []
             @test own_rules(string(mut, "@own c=:mut ", def, "\n", call)) == []
             @test own_rules(string(mut, "@borrowck ", def, "\n", call)) == [:read_only]
-            @test own_rules(string(mut, "@own k=:mut ", def, "\n", call)) == [:read_only]
+            @test own_rules(string(mut, "@own k=:mut ", def, "\n", call)) == (occursin("k::Int", def) ? [:read_only, :signature] : [:read_only])
             @test own_rules(string(mut, "@own self=:mut c=:mut ", def, "\n", call)) == [:signature]
         end
         @test own_rules(string(mut, "@own self=:move (::Counter)(k::Int) = k\n@borrowck f(n::Int) = (c = Counter(n); c(1))")) == []
@@ -112,9 +112,16 @@ own_f(form, rest) = string("@borrowck f(n::Int) = (a = [n]; ", replace(rest, r"C
         # a closure with a signature. It has no name for what it captures, so it can only borrow that
         @test own_rules("@borrowck f(n::Int) = (u = [n]; @own(v=:mut, g(v::Vector{Int}) = (v[1] = u[1]; 1)); w = [2]; g(w) + w[1])") == []
         @test own_rules("@borrowck f(n::Int) = (u = [n]; @own(v=:mut, g(v::Vector{Int}) = (u[1] = v[1]; 1)); w = [2]; g(w) + w[1])") == [:read_only]
-        # an argument without references
-        @test own_rules("@own k=:mut g(k::Int) = k\n@borrowck f(n::Int) = g(n)") == []
-        @test own_rules("@own k=into(v) v=:mut g(v::Vector{Int}, k::Int) = (v[1] = k; 1)\n@borrowck f(n::Int) = g([n], n)") == []
+        # an argument without references. Only if this depends on a type parameter, or on a type that is not exact, a mode has no effect
+        for (type, right) in (("Int", false), ("Union{Int,Nothing}", false), ("String", false), ("Tuple{Int,Bool}", false), ("Type", false), ("T", true), ("Integer", true), ("Any", true), ("Union{Int,Vector{Int}}", true)),
+            mode in (":mut", ":move", ":borrow", "into(v)"), trusted in ("", "trusted=:test ")
+            w = type == "T" ? "where T " : ""
+            @test (type, mode, trusted, own_rules("@own $(trusted)k=$mode g(v::Vector{Int}, k::$type) $w= 1\n@borrowck f(n::Int) = g([n], $(type == "String" ? "\"a\"" : type == "Tuple{Int,Bool}" ? "(n, true)" : type == "Type" ? "Int" : "n"))")) ==
+                (type, mode, trusted, right ? [] : [:signature])
+        end
+        # (`ret` is the result, also if an argument has this name)
+        @test own_rules("@own ret=:fresh g(ret::Int) = [ret]\n@borrowck f(n::Int) = g(n)[1]") == []
+        @test own_rules("@own k=:mut g(v::Vector{Int}, k::Int...) = 1\n@borrowck f(n::Int) = g([n], n)") == [:signature]
         @test own_rules("@own v=into(k) g(v::Vector{Int}, k::Int) = v[k]\n@borrowck f(n::Int) = g([n], n)") == [:signature]
         @test own_rules("@own ret=:k g(v::Vector{Int}, k::Int) = [k]\n@borrowck f(n::Int) = g([n], n)[1]") == [:signature]
         @test own_rules("@own ret=:static g(v::Vector{Int}) = v[1]\n@borrowck f(n::Int) = g([n])") == []
