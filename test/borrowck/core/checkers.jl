@@ -55,11 +55,17 @@ function answer_old(@nospecialize(f), types::Tuple)
     return Answer(yes, unique!(Symbol[v.rule for v in r.violations]), ms, trusted, isempty(r.violations) ? "" : string(r.violations[1].rule, ": ", r.violations[1].msg), "")
 end
 
+const ONLY_A13 = Ref(0)      # how often
 function answer_new(@nospecialize(f), types::Tuple)
     world = Base.get_world_counter()
     match = C._findsup(exact_call(Base.signature_type(f, Tuple{types...})), nothing, world)[1]
     match === nothing && return Answer(false, Symbol[], Method[], Method[], "no method", "")
     r = BorrowCoreTest._run_check(BorrowCoreTest.CORE[], C.specialize_method(match), EVIDENCE_TABLE[], :all)     # `run_check` without `invokelatest`
+    # What only the type checker of the audit refuses is a refusal as any other: the gate cannot know that a claim of inference has no rule there
+    if r.status === :accounting && all(x -> occursin(": A13 ", string(x[end])), r.refusals)
+        ONLY_A13[] += 1
+        return Answer(false, Symbol[], Method[], Method[], string("Report: refused by A13: ", first(sprint(show, r), 2000)), "")
+    end
     # neither may the parts of the core disagree
     r.status in (:error, :unsolved, :accounting) && return Answer(false, Symbol[], Method[], Method[], "", first(sprint(show, r), 2000))
     ms, trusted = Method[], Method[]

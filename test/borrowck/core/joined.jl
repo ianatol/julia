@@ -117,6 +117,9 @@ const ERRORS = [
         "f, (Int,)", "struct P; n::Int; end\nBase.@assume_effects :total (p::P)(x) = nothing\n@own trusted=because g(x::Int) = (invokelatest(P(x), 1); nothing)\n@borrowck f(x::Int) = (g(x); x)", identity),
     ("A10", "lower.jl", "    h === nothing && return 0\n", "    return 0\n",
         "f, (Int,)", "@borrowck f(n::Int) = (v = [n]; w = [n]; try; drop!(v); w[n]; catch; return v[1]; end; 1)", identity),
+    # an error in what the gate and the audit share
+    ("A13", "interface.jl", "named && !parameters_known(key.mi) && (", "false && (",
+        "f, ()", "@borrowck @noinline h(x::Tuple{Type{T},Any}) where T = @isdefined(T) ? 7 : 8\n@borrowck f() = h((Int, 1))", identity),
     ("A10", "lower.jl", "stmt.dest == bb + 1 ? Int[bb+1] : Int[bb+1, stmt.dest]", "Int[bb+1]",
         "f, (Int,)", "@borrowck f(n::Int) = (v = [n]; n > 1 && drop!(v); n < 1 && return 1; v[1])", identity)]
 
@@ -151,7 +154,7 @@ end
         println(rpad(rule, 4), " ", rpad(file, 10), " verify: ", rpad(isempty(verify) ? "nothing" : join(verify, ' '), 10), " audit: ", join(audit, ' '))
         @test (rule, status, rule in audit) == (rule, :solved, true)
     end
-    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:12
+    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:13
     load_core()
 end
 

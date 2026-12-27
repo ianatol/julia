@@ -143,3 +143,4 @@ const KNOWN_OLD = (
         judge(test_setups(; cases=QUICK ? HISTORY[1:20] : HISTORY, image=option("--image=", "")), [])
     end
 end
+CHECKER[] === :new && println("refused only by the type checker (A13): ", ONLY_A13[])

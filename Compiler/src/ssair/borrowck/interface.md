@@ -26,10 +26,11 @@ After `check`, stop if `refused(L)`. After `policy!`, stop if `violated(L)`. The
 | `tables.jl`, `kinds.jl`, `gate.jl` | `interface.jl` | inferred effects, `CallInfo`, names of functions or modules (but `is_julia_module` says what belongs to Julia) |
 | `lower.jl`, `solve.jl`, `policy.jl` | `interface.jl`, `kind` | the gate |
 | `verify.jl` | `interface.jl`, `kind` | `lower.jl`, `solve.jl`, `policy.jl` |
-| `account.jl` | `interface.jl`, except `call_operands` and `split_cases` | everything else, also `kind`: it has its own |
+| `account.jl` | `interface.jl`, except `call_operands` and `split_cases`, and `typecheck.jl` | everything else, also `kind`: it has its own |
+| `typecheck.jl` | `interface.jl`, except `call_operands` and `split_cases`, and `account_runs_nothing`, `account_in`, `account_larger`, `account_right` and the lists of `account.jl` | the ledger, tfuncs, effects, abstract interpretation (but to get the claims), `typeintersect` for a type |
 | `records.jl` | `interface.jl` | |
 
-All are included into one module, so names must not clash: helpers of `verify.jl` begin with `verify_`, those of `account.jl` with `account_`, those of `records.jl` with
+All are included into one module, so names must not clash: helpers of `verify.jl` begin with `verify_`, those of `account.jl` with `account_`, those of `typecheck.jl` with `typecheck_`, those of `records.jl` with
 `record_`. The others share one name space, and each function is defined in one file only. If a file needs a name of Base or of the compiler that `interface.jl` does not import, it has a line `using Base: x` or `using ..Compiler: x`
 at the top. The code has to load before much of Base exists: no `Dict`, `sort!`, `@enum`, `@kwdef`, `@inbounds`, string interpolation, or generators and comprehensions with two `for`.
 Use `IdDict`, `BitSet`, `str(...)` and loops. No closure may assign a variable that it captures (a test looks for `Core.Box`). `nothing` as a second method for `Union{Nothing,...}` is fine.
@@ -173,7 +174,7 @@ So a trusted method cannot use everything: `println`, `string` with several argu
 
 ### Where inference is not to be believed
 
-The kernel and the audit both take types from inference. `infer_ir` gives no code if one of these things, which are wrong or not modelled in Julia itself, can matter. It is the only way to code, for bodies, rows, native code and below trusted methods, and the audit has the same function, so here it is no second opinion:
+The kernel and the audit both take types from inference. `infer_ir` gives no code if one of these things, which are wrong or not modelled in Julia itself, can matter. It is the only way to code, for bodies, rows, native code and below trusted methods, and the audit has the same function, so here it is no second opinion. The second opinion is `typecheck.jl` (A13), see "What `typecheck` tests":
 
 * **Exceptions.** Inference does not know that a stack can overflow, that there may be no memory, or that somebody presses Ctrl-C. It leaves out a handler, or a branch in it. `KernelInterpreter` says that each statement in a `try` can throw anything. Its results for the body are compared with those that the compiler has
   (`same_with_exceptions`): the types have to be the same, but for the value of a number. The exception itself may have another type, if it is only an operand of `isa`, `typeof`, `throw` and `rethrow`.
@@ -342,12 +343,58 @@ Section 9 of the plan has the rules A1 to A9. It is only asked if there are no r
 * A10, which the plan does not have: the control flow. An event is a statement with operations, a `return`, or the phi nodes of a block for one way to it. For each place where an event stands in the blocks, each event that can
   come next in the code can come next there, a statement in a `try` can go to its handler, and the block of an event has a handler if and only if the statement has one.
 
+* A13, which the plan does not have: see "What `typecheck` tests". All other rules of the audit use the types that it has confirmed, and not those of inference.
 * A11, which the plan does not have either: the operands. Each variable in an operation stands for the value of a statement or for an argument: that of the statement (or the parameter) that defines it, and if this is only a step of the same statement, that of which it was made.
   These have to be operands of the statement of the operation, at the right place: for `setfield!` the object and the new value, for `Core.ifelse` the last two operands, for a call the operand of this parameter in this case, for a phi node
   the value for this edge, for a `return` the value. Each tracked operand has to be there, and the result of a statement with a call has to come from this call. A variable with an unknown origin is an error. Limits: variables that are parts of one value, or elements of one splatted tuple, are not told apart, as they have the same
   origin.
 
 `account_freeze!()` and `freeze_methods!()` have to be called once, at the end of the build of Base. Without the first one, each row fails with A3, and without the second one, all methods count as those of a user.
+
+### What `typecheck` tests
+
+`infer_ir` tests for the ways in which inference is known to be wrong. `typecheck.jl` does not need to know them. All that inference says is a **claim**: the type of each statement, what a method returns, and that a branch, a handler or a statement is dead. It does not infer, but goes
+through all code and tests with one rule for each kind of statement that the claim follows from what is believed of the operands. What is not covered by a rule becomes a type that is (without constants, or `Any`), and all that relied on it is tested again, until nothing changes. In the end every claim that is left
+is one step from the others, which is a proof by induction over the run of the program: the first wrong value would come from a statement whose operands are right, and there the rule was tested. For the same reason, what a method returns can be assumed in a recursion, without a limit.
+
+| | rule |
+|:--|:--|
+| constants, globals | exactly their value, if the binding is constant in this world |
+| arguments | the types of the signature, which has to be exact (or, for native code, is what it is) |
+| phi, upsilon, phic | each value that can come in is covered. A handler can be entered from each statement of its `try` |
+| pi, and a value in a branch | only by the condition of the branch that dominates it: `isa` with a known type, `===`, `!==`, `not_int`, or a function that has a known result for each member of the union. A member is dropped only if the test is decided for all of it |
+| builtins, intrinsic functions | a list, with a rule written by hand for each. All others are not believed |
+| calls | the method is looked up. If the types are exact, there is one, and its body, tested itself for these types, returns no more than is claimed. Otherwise this holds for each method that can be meant |
+| rows, makers | nothing special: their code is tested like all other code, so also the result of a row comes from its code and not from inference. What the row says is tested by A3 and A4 |
+| `ccall` | the declared type is believed (`Any` for `Ref{T}`; `Union{}` for a function that never returns) |
+| type parameters | read from the instance, as the runtime does. Put into the signature of the method, within its bounds, this has to take the types of the call (`<:`, as the signature can say less than the call). A `TypeVar` means that it has no value |
+| the exception | anything |
+
+Then `typecheck_form` goes through the source as lowering made it, in step with the code, with a set of values that are the same for each variable. Each statement of the source has to have its counterpart with the same operands, in the same order. A branch may only be missing if its condition is confirmed as a constant,
+and what follows a statement only if this is confirmed never to return. A variable that may be unassigned has to be tested. A statement in a `try` can always throw, so a handler may not be missing in the checked code.
+
+**Native code.** What runs is not the checked code but what the compiler makes of its own inference, for these types and maybe for wider ones (`account_larger`), and for the constants that it has propagated. `typecheck_native!` therefore runs inference with the parameters of the compiler, keeps each body that is inferred on the way
+(`CompiledInterpreter`: for a callee in a recursion, or for constants, this can be other code than for the method alone), and tests all of it by the same rules, but strictly: here a claim that is not confirmed as it is gives a refusal, since the compiler uses it. There are two exceptions. A native body may leave out a
+handler, because the exception then goes to the next one, and the checked code has this way as well, as the first statement of the handler can throw. And the type of the exception may be too small, if it is only an operand of `isa` or thrown again: then the native code takes the other branch, and both are checked. What the
+code that is stored already says that it returns is compared too (`typecheck_stored`).
+
+What remains for native code, and is **assumed**:
+
+* The compiler gets the same results when it really compiles. A body in a recursion can depend on where inference began and on what was in the cache, and in the test all begins at the bodies of the program, with an empty cache. For code that is stored already only what it returns can be compared, as its statements are optimised.
+* The compiler also runs functions to get a constant (`concrete_eval`), if it infers that they have no effects. The test does not, as it may not run code of a program that is not checked. That the value is that of the function is an assumption about effects.
+* Effects: the compiler deletes or moves a call that it takes for one without effects or errors. No rule here tests an effect. Methods of the program with promises are refused (A8, A12), and that a type parameter has no value is tested (`typecheck_defined!`), but not the rest of the inference of effects.
+* The optimiser and the code generator, the functions of the runtime, `<:`, the method lookup, and that builtin and intrinsic functions do what the rules say.
+
+Below a trusted method the claims are tested as well, but a call whose method is not known is allowed there, as far as A12 allows it.
+
+How much does it find by itself? 402 programs of the attackers were checked with other tests switched off (a selection is in `typecheck.jl` of the tests):
+
+| switched off | accepted then without A13 | of these, refused by A13 | not refused |
+|:--|:--|:--|:--|
+| the tests in `infer_ir`, and that everything can throw in a `try` | 55 that were not accepted before | 53 | 2: a type parameter without a value in a `try`, where the code has the test and the handler, so it is right |
+| also `widened`, `growing_recursion` and all of A12 for native code | 129 | 81 | 48: 44 are accepted with all tests as well, the 2 above, and 2 for which inference has the right types |
+
+What it costs: 8 of the 55 programs of this collection that were accepted without A13 are refused, see "Known refusals". Each program of stage 1 that was accepted still is.
 
 ### What `policy!` does
 
@@ -369,9 +416,15 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
 * A field of a type like `(Tuple{Any,T} where T)`, if it is tested with `isa` against a type with a type variable that is there twice.
 * After somebody defined more methods for `getproperty` than inference looks at (3 for a type that is not known), everything that uses `reinterpret(UInt, ::Int)`, which includes ranges with a step and indexing of matrices.
 
+* `x::T...` with types or many elements, or a function as `@nospecialize` argument, whose type is used (`typeof(x)`): the native code is for a wider type, and there is no rule for a type that is made of a type that is not known exactly. Also `iterate(::Tuple)`, `zip(v, w...)` and recursion over such varargs.
+* A `try` where the compiler knows a constant value of a variable in the handler, since it thinks that the statements after the next assignment cannot throw: `s = 0; try; g(); s = h(); s > 9 && ...; catch; s > 9 && ...; end`. The rule is that each statement in a `try` can throw.
+* A call that always throws, as `getfield` finds no such field or a condition is not a `Bool`.
+* `llvmcall`, also below a trusted method, and `Expr(:throw_undef_if_not)` in the source.
+* A keyword function that is called with keywords (it was refused before, too).
+
 ## Tests
 
-Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl` (with `account_parts.jl`), `records.jl`, `stale.jl` (a changed program gets a new answer, and its old code is not used any more), `types.jl` (types as values, native code, what is compared at each check, and what was found late), `attacks.jl` (programs of attackers, each with one that is right), `evidence.jl`, and
+Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl` (with `account_parts.jl`), `typecheck.jl` (wrong types and wrong statements planted into all bodies of the small programs, with `--every` also into their native code, and old attacks without the other tests), `records.jl`, `stale.jl` (a changed program gets a new answer, and its old code is not used any more), `types.jl` (types as values, native code, what is compared at each check, and what was found late), `attacks.jl` (programs of attackers, each with one that is right), `evidence.jl`, and
 
 `julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
 
@@ -387,6 +440,7 @@ single parts of the core, and always use the test data. `evidence.jl rows` compa
 | lowering and solver | `ticket_ledger(e)` is the input, `expected_solution(e)` what has to come out; `op_ledger(e)` is an input for `solve!` alone; `T8` with `--upto=solve` |
 | `verify.jl` | `solutions`: a right and a wrong solution for each rule; `solved_ledger(e)` is a whole input |
 | `account.jl` | `solved_ledger(e)`, where all operations have their statement |
+| `typecheck.jl` | `run_check`, and the ledgers that it leaves |
 | records | `rows1.jl` has the same methods as test data |
 
 Solutions are written as text there. This is a notation for tests, that of `../borrowck_format.md` without its header, region 0, tokens and pointers:
