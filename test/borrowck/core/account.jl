@@ -644,7 +644,8 @@ ONLY_PARTS || @testset "account: statements" begin
         @test look(Expr(head), Any, F) == ["A2"]
     end
     # new objects
-    @test look(Expr(:new, BP.Obj, 1), BP.Obj, F) == [] && look(Expr(:new, Tuple{Int}, 1), Tuple{Int}, F) == []
+    # (an object of the program only in a constructor, see account_parts.jl)
+    @test look(Expr(:new, BP.Obj, 1), BP.Obj, F) == ["A6"] && look(Expr(:new, Tuple{Int}, 1), Tuple{Int}, F) == []
     @test look(Expr(:new, A(1)), Any, F, DataType) == ["A6"] && look(Expr(:new, Pair, 1, 1), Any, F) == ["A6"] && look(Expr(:new), Any, F) == ["A6"]
     @test look(Expr(:new, Base.RefValue{Int}, 1), Base.RefValue{Int}, F) == ["A6"] && look(Expr(:splatnew, UnitRange{Int}, (1, 2)), UnitRange{Int}, F) == ["A6"]
     # calls

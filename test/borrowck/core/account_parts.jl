@@ -195,8 +195,12 @@ end
         fn.maker = maker
         return broken(w -> BC.account_new!(w, fn, fn.ir, 1, stmt, BC.Ticket[t, more...]), w)
     end
-    @test new(Expr(:new, Tuple{Int}, 1)) == [] && new(Expr(:new, BP.Obj, 1)) == [] && new(Expr(:new, BP.S)) == [] && new(Expr(:new, Base.IndexLinear)) == [] && new(Expr(:new, Complex{Int}, 1, 1)) == ["A6"]
-    @test new(Expr(:new, A(1), 1); argtypes=Any[Core.TypeEgal{BP.Obj}]) == []
+    # objects of the program, only in the constructors of their type
+    ctor = C.specialize_method(first(m for m in methods(BP.Obj) if Base.uncompressed_ir(m).slotnames[1] === Symbol("#ctor-self#")), Tuple{Core.TypeEgal{BP.Obj},Any}, Core.svec())
+    @test new(Expr(:new, BP.Obj, 1); mi=ctor) == [] && new(Expr(:new, BP.Obj, 1)) == ["A6"] && new(Expr(:new, PA.Any1, 1); mi=ctor) == ["A6"]
+    @test new(Expr(:new, typeof(x -> x + row), row)) == []      # a closure
+    @test new(Expr(:new, Tuple{Int}, 1)) == [] && new(Expr(:new, BP.S)) == [] && new(Expr(:new, Base.IndexLinear)) == [] && new(Expr(:new, Complex{Int}, 1, 1)) == ["A6"]
+    @test new(Expr(:new, A(1), 1); argtypes=Any[Core.TypeEgal{BP.Obj}], mi=ctor) == []
     for T in (Any[Vector], Any[Integer], Any[Union{}], Any[Core.TypeofVararg]) 
         @test "A6" in new(Expr(:new, T[1], 1))
     end

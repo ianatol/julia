@@ -70,7 +70,7 @@ const FORMS = Pair{Symbol,Function}[
     :fix1 => (f, a) -> length(a) == 2 ? ("", "Base.Fix1($f, $(a[1]))($(a[2]))") : nothing,
     :fix2 => (f, a) -> length(a) == 2 ? ("", "Base.Fix2($f, $(a[2]))($(a[1]))") : nothing,
     :closure => (f, a) -> ("", "(h = () -> $f($(join(a, ", "))); h())"),
-    :handler => (f, a) -> ("", "try; $f($(join(a, ", "))); catch; end"),
+    :handler => (f, a) -> ("", "try; [1][1]; $f($(join(a, ", "))); catch; end"),
     :functor => (f, a) -> ("struct Q; end\nSIGN (q::Q)($(xs(a))) = $f($(xs(a)))", "Q()($(join(a, ", ")))"),
     :broadcast => (f, a) -> isempty(a) ? nothing : ("", "$f.($(join(("($x,)" for x in a), ", ")))"),
     :map => (f, a) -> isempty(a) ? nothing : ("", "map($f, $(join(("($x,)" for x in a), ", ")))"),
@@ -119,7 +119,7 @@ function test_forms(table; rows=Int[c.id for c in ROW_CALLS], bodies::Vector{Sym
             p = form_case(c, form)
             p === nothing && continue
             r, ids = rows_reached(p, table)
-            r.status in (:error, :unsolved, :accounting) && push!(findings, (:disagree, p.id, first(string(r), 500)))
+            r.status in (:error, :unsolved, :accounting) && !refused_by_a13(r) && push!(findings, (:disagree, p.id, first(string(r), 500)))
             if r.status !== :accepted
                 form === :direct && push!(findings, (:direct_refused, p.id, first(string(r), 500)))
                 continue
