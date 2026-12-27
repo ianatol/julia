@@ -70,8 +70,19 @@ end
 # `typeintersect` takes two type variables for one if they stand in a `Union`, and the type of a tested value can then be too small
 @testset "intersections of types" begin
     B = "struct Bx; x::(Tuple{Any, Union{Int8, Pair{Int,T}},Any} where T); end\nstruct By; x::Tuple{Any,Any,Any}; end\n"
-    f(T, B1) = B * "@borrowck f(b::$T) = (x = b.x; if x isa $B1; if x isa Union{Tuple{Vector{Int},Pair,Vector{Vector{Int}}},Type{Int}}; return 1; end; end; 0)"
+    # The types are constants. A type that is written in the function would be made there, and that is refused for another reason
+    f(T, B1) = B * "const B1 = $B1\nconst B2 = Union{Tuple{Vector{Int},Pair,Vector{Vector{Int}}},Type{Int}}\n@borrowck f(b::$T) = (x = b.x; if x isa B1; if x isa B2; return 1; end; end; 0)"
     pair("two variables", "f, (Bx,)", f("Bx", "(Tuple{S,Any,Vector{S}} where S)"), f("Bx", "Tuple{Vector{Int},Pair{Int,Int},Vector{Vector{Int}}}"))
+    # With so many cases that inference takes them at once, a method can be found for too few of them, also if all types are concrete. Here Julia calls the second method for `(Int8(1), Int8[1], Int8(1))`
+    many(y) = """
+        struct M; x::Union{Int8,Vector{Int}}; y::Union{Vector{Vector{Int}},Vector{Int8}}; z::Union{Int8,Int16}; end
+        @borrowck @noinline h(x::Union{Nothing,S}, y::$y, z::Int8) where S = x isa Int8 ? 1 : 2
+        @borrowck @noinline h(x, y, z) = 3
+        @borrowck f(b::M) = h(b.x, b.y, b.z)
+        """
+    pair("many cases", "f, (M,)", many("Vector{S}"), many("Vector"))
+    # four cases are looked at one by one
+    @test attack(replace(many("Vector{S}"), "z::Union{Int8,Int16}" => "z::Int8"), "f, (M,)").status === :accepted
     # right, wrong: (a, b, the claim). Each wrong claim leaves out a value of both types
     for (a, b, right, wrong) in Any[(Integer, Union{Int,String}, Int, Union{}), (Tuple{Integer,Any}, Tuple{Any,String}, Tuple{Integer,String}, Tuple{Int,String}),
         (Union{Int,Vector{Int}}, AbstractVector, Vector{Int}, Union{}), (Core.TypeEgal{Int}, DataType, Core.TypeEgal{Int}, Union{}), (Core.TypeEgal{Int}, Union{Number,DataType}, Core.TypeEgal{Int}, Union{}),
@@ -101,6 +112,20 @@ end
     end
     pair("a handler", "f, ()", bad * "@borrowck h(x::Tuple{Type{T},Any}) where T = (try; T; 1; catch; BAD(); end)\n@borrowck f() = h((Int, 1))", bad * "@borrowck h(x::Type{T}) where T = (try; T; 1; catch; 2; end)\n@borrowck f() = h(Int)")
     pair("it is known that there is none", "f, ()", bad * "@borrowck h(x::Union{Nothing,T}) where T = @isdefined(T) ? 7 : BAD()\n@borrowck f() = h(nothing)", bad * "@borrowck h(x::Union{Nothing,T}) where T = @isdefined(T) ? 7 : 8\n@borrowck f() = h(nothing)")
+    # Broken: the program is accepted, but an error comes out of `f`, which catches all of them. `(Int, 1)` is a `Tuple{DataType,Int}` and has no `T`, but inference says that `h` does not throw.
+    # `hides_type` looks for this, but it only finds a `Type{T}` that is a `DataType`, which none is any more. If all types of the call are known, it is found in another way
+    h(sig) = """
+        mutable struct Any1; t::Any; end
+        const HIDDEN = Any1((Int, 1))
+        @noinline h($sig) where T = (Core.donotdelete(T); 1)
+        h(x) = 5
+        @own trusted=because g(x::Int) = h(HIDDEN.t)
+        @borrowck f(x::Int) = (try; return g(x); catch; return 2; end)
+        """
+    mi = load_case(Case("attack", :may, 1, "f, (Int,)", Symbol[], "", h("x::Tuple{Type{T},Any}")))
+    @test_throws UndefVarError invokelatest(invokelatest(getglobal, mi.def.module, :f), 1)
+    @test_broken run_check(mi, core_table()).status === :refused
+    @test attack(h("x::Tuple{T,Any}"), "f, (Int,)").status === :accepted
 end
 
 # Inference replaces the types in a recursion by larger ones to come to an end, also if they get smaller each time but another method lies between
