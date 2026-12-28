@@ -369,16 +369,6 @@ interface.jl infer_ir_or_throw: [~IR_FLAGS_REMOVABLE] -> true
     All flags except `@inbounds` would be lost, and nobody reads them.
 interface.jl infer_frame: [Compiler.is_inferred(frame)] -> true
     Implied: `typeinf` only returns when the first body is inferred.
-interface.jl same_with_exceptions: more = true -> false
-    Implied: a statement only uses statements before it, and for variables the next line sets `more`.
-interface.jl same_with_exceptions: isdefined(stmt, :val) -> true
-    Implied: in the source of a method, each `return` has a value (`lowered`).
-interface.jl same_with_exceptions: stmt.head === :call -> true
-    Implied: only in a call the first argument is a function.
-interface.jl same_with_exceptions: [f isa GlobalRef] -> true
-    It would throw an error for a variable that is called, which refuses the body, as a function that is not known does.
-interface.jl same_with_exceptions: [f isa GlobalRef] -> false
-    Lowering puts each function that is called in a statement of its own, so it is never a `GlobalRef` in the call.
 records.jl record_value: T === typeof(()) -> false
     Implied: the type of `()` is a tuple type too.
 records.jl record_module_access: known -> true
@@ -529,56 +519,10 @@ gate.jl walk_code: !(m.source isa Union{String,CodeInfo}) -> false
     The same, for a method of Julia without a source. `infer_ir` gives no code for it.
 gate.jl known_to_compiler: [exact === nothing] -> true
     Implied: Julia has no other method for `!==` and `>:` than the one that is listed.
-interface.jl Compiler.abstract_eval_basic_statement: sstate.vtypes === nothing -> false
-    Implied: inference of a source always has a table of variables.
-interface.jl contains_result: x.linfo === r.linfo && length(x.argtypes) == length(r.argtypes) -> true
-    Implied for functions, as the first argument is the function itself, and the types of the others tell its methods. With different numbers of arguments the comparison ends with an error, which is no yes.
-interface.jl contains_result: x.linfo === r.linfo -> true
-    The same.
-interface.jl contains_result: length(x.argtypes) == length(r.argtypes) -> true
-    Implied: two instances that are the same have the same number of arguments.
 interface.jl infer_ir_or_throw: other === nothing -> false
     Without it the comparison ends with an error, which is no yes. If there is nothing to compare, the code is that of `frame`.
-interface.jl infer_ir_or_throw: done <= MAX_TRIED -> true
-    A limit for the time. No test needs so much.
-interface.jl infer_ir_or_throw: a !== nothing -> true
-    Without it the comparison ends with an error, which is no yes.
-interface.jl infer_ir_or_throw: b !== nothing -> true
-    The same.
 interface.jl has_try: [stmt isa Const] -> false
     A `try` that is never reached needs no comparison.
-interface.jl infer_again: frame === nothing -> false
-    Without it `typeinf` ends with an error, which is no yes.
-interface.jl infer_again: [Compiler.is_inferred(frame)] -> true
-    Inference has found a result for the same arguments before.
-interface.jl same_type: a === b -> false
-    It only saves time.
-interface.jl same_with_exceptions: i in native.unreachable -> false
-    Implied: inference wraps a statement that is never reached in a `Const`, so it holds no exception.
-interface.jl same_with_exceptions: !(i in frame.unreachable) -> true
-    Implied: such a statement is wrapped in a `Const`, and no `EnterNode` any more.
-interface.jl same_with_exceptions: stmt.catch_dest in frame.unreachable -> false
-    Implied by the next condition: what `frame` never reaches, the compiler does not reach either.
-interface.jl same_with_exceptions: !(i in native.unreachable) -> true
-    Without it more is refused: a `try` in a branch that only `frame` takes after an exception.
-interface.jl same_with_exceptions: [f === isa] -> true
-    Implied: the calls of `throw` and `rethrow` have no value, for both.
-interface.jl same_with_exceptions: tests -> true
-    Another statement that has another type for the compiler, and is only a condition. No program is known: the types of its operands are compared as well.
-interface.jl same_with_exceptions: x === nothing -> false
-    Implied: what `frame` never reaches, the compiler does not reach either. Without it there is an error, which is no yes.
-interface.jl same_with_exceptions: (x.aliases[w] == v) === (y.aliases[w] == v) -> true
-    No program is known in which only this differs. If two variables are the same object, one test is one for both, and then their types differ after it.
-interface.jl same_in_try: enter.catch_dest == 0 -> false
-    A scope is refused by the gate.
-interface.jl same_in_try: after === nothing -> false
-    Without it there is an error, which is no yes.
-interface.jl live_slots: stmt.args[1] isa SlotNumber -> true
-    Without it there is an error for an assignment of a global, which is no yes. Such a statement is refused by the gate.
-interface.jl live_slots: delete!(now, stmt.slot.id) -> true
-    Without it more is refused: a variable that begins there counts as one that is read before.
-interface.jl live_slots: v in now -> false
-    It only saves time.
 account.jl account_pointer: x isa Type -> true
     A parameter of a type can be a number or a name, which is then only kept in `seen`.
 account.jl account_closure: found === nothing -> false
@@ -597,9 +541,13 @@ interface.jl may_evaluate: proof isa CodeInstance -> false
     It allows a method of Julia below one of a program. With this change more is refused.
 interface.jl may_evaluate: [sv isa InferenceState] -> true
     In optimised code of a method of a program, a call with constants was seen before, when these constants were propagated, so it is in the list already.
-interface.jl same_in_try: [stmt isa NewvarNode] -> false
-    Lowering only makes this for a variable that belongs to a loop, and then no handler outside of the loop reads it.
-interface.jl same_in_try: stmt.args[1] isa SlotNumber -> true
-    The other case is a global variable, which the gate refuses. Without it an error ends inference.
-interface.jl same_in_try: x.undef === y.undef -> true
-    Implied: the variable is not assigned in the `try`.
+account.jl account_simple_methods: length(call.args) < 3 -> false
+    Such a call has no function that it calls. Reading it is an error, which the audit counts as a failure.
+account.jl account_16_bits: t isa DataType -> true
+    `isprimitivetype` is false for all others.
+account.jl account_16_bits: isprimitivetype(t) -> true
+    An abstract type has no size, which is an error and so a failure, and there is no struct of two bytes among the operands of intrinsic functions.
+interface.jl wrong_shape: stmt isa ReturnNode -> true
+    Of the other statements only a `PiNode`, an `UpsilonNode` and a `QuoteNode` could have a `val`, and with this change more is refused.
+interface.jl no_parameters: [length(call.args) >= 3] -> true
+    Such a call has no function that it calls. Reading it is an error, for which `infer_ir` gives no code.

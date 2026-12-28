@@ -3,7 +3,7 @@
 
 module BorrowCoreTest
 
-export load_core, run_check, Report, small_fn, parse_solution, solution_text, compare_solutions, method_at, exact_call
+export load_core, run_check, without_shapes, Report, small_fn, parse_solution, solution_text, compare_solutions, method_at, exact_call
 
 const C = Base.Compiler
 const TREE = normpath(joinpath(@__DIR__, "..", "..", ".."))
@@ -38,6 +38,26 @@ function load_core(with::Pair{String,String}...)
         Base.include(C, joinpath(dir, "BorrowCore.jl"))
     end
     return CORE[] = invokelatest(getglobal, C, :BorrowCore)::Module
+end
+
+"""
+    without_shapes(f)
+
+Run `f` while neither the kernel nor the audit refuses code only for its shape, such as each `try` (`wrong_shape` and `account_shape`). For tests of the parts behind these rules, which
+have to be right without them.
+"""
+function without_shapes(f)
+    BC = CORE[]
+    off = Core.eval(BC, quote
+        wrong_shape(interp::KernelInterpreter, tries::Bool, ir::IRCode) = nothing
+        account_shape(w::AccountWalk, src::CodeInfo, ir::IRCode) = ""
+        (which(wrong_shape, (KernelInterpreter, Bool, IRCode)), which(account_shape, (AccountWalk, CodeInfo, IRCode)))
+    end)
+    try
+        return invokelatest(f)
+    finally
+        foreach(Base.delete_method, off)    # this brings back those of the core
+    end
 end
 
 core_parts() = (Pair{String,String}[(p = split(x, '='); String(p[1]) => String(p[2])) for x in eachsplit(get(ENV, "BORROWCK_CORE_WITH", ""), ','; keepempty=false)]...,)

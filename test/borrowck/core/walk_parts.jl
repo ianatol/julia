@@ -103,11 +103,13 @@ end
 @testset "with and without `trusted`" begin
     B = "bar(@nospecialize(x)) = Base.inferencebarrier(x)\n"
     for (source, wide) in ((B * "f(@nospecialize(x::Integer)) = (bar(abs)(x); 1)", false), ("h(x) = 1\nf(@nospecialize(x::Integer)) = (@cfunction(h, Int, (Int,)); 1)", false),
-                           ("$(P)h(x) = 1\nf(@nospecialize(x::Integer)) = h(x)", false), ("f(@nospecialize(x::Integer)) = (typeof(x); 1)", true), ("f(@nospecialize(x::Integer)) = (try; [1][2]; catch; end; 1)", false))
+                           ("$(P)h(x) = 1\nf(@nospecialize(x::Integer)) = h(x)", false), ("f(@nospecialize(x::Integer)) = (typeof(x); 1)", true))
         mi = instance(make(source), :f, Int)
         @test fine(walks(mi, false))
         @test all(isempty, walks(mi, true)) == wide && any(isempty, walks(mi, true)) == wide
     end
+    # a `try` is refused in all code that can be reached
+    @test !any(isempty, walks(instance(make("f(@nospecialize(x::Integer)) = (try; [1][2]; catch; end; 1)"), :f, Int), false))
 end
 
 @testset "a recursion comes to an end" begin

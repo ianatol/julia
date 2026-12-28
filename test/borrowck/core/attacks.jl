@@ -13,11 +13,13 @@ isassigned(BorrowCoreTest.CORE) || load_core()
 
 const BCA = BorrowCoreTest.CORE[]
 attack(source, call) = run_check(load_case(Case("attack", :may, 1, call, Symbol[], "", source)), core_table())
+# (A `try` is refused, whatever is in it. Then there is nothing to compare, and this is only about the wrong one)
 function pair(name, call, wrong, right)
     r, s = attack(wrong, call), attack(right, call)
     @test (name, r.status in (:refused, :violations)) == (name, true)
-    @test (name, s.status) == (name, :accepted)
-    s.status === :accepted || println(name, ": ", s)
+    want = occursin(r"\btry\b", right) ? :refused : :accepted
+    @test (name, s.status) == (name, want)
+    s.status === want || println(name, ": ", s)
 end
 
 # The compiler does not know that a stack can overflow, or that there may be no memory. If inference does not know that a call can throw, or what, it leaves out a branch or a handler
@@ -196,19 +198,19 @@ end
     pair("a handler", "f, ()", bad * "@borrowck h(x::Tuple{Type{T},Any}) where T = (try; T; 1; catch; BAD(); end)\n@borrowck f() = h((Int, 1))", bad * "@borrowck h(x::Type{T}) where T = (try; T; [1][1]; catch; 2; end)\n@borrowck f() = h(Int)")
     pair("it is known that there is none", "f, ()", bad * "@borrowck h(x::Union{Nothing,T}) where T = (Core.donotdelete(); @isdefined(T) ? 7 : BAD())\n@borrowck f() = h(nothing)", bad * "@borrowck h(x::Union{Nothing,T}) where T = (Core.donotdelete(); @isdefined(T) ? 7 : 8)\n@borrowck f() = h(nothing)")
     # If the types of the call are not known, as below a trusted method, only the signature shows it: `(Int, 1)` is a `Tuple{DataType,Int}` and has no `T`, but inference says that `h` does not throw
-    h(sig, first="") = """
+    h(sig, body="try; return g(x); catch; return 2; end") = """
         mutable struct Any1; t::Any; end
         const HIDDEN = Any1((Int, 1))
         @noinline h($sig) where T = (Core.donotdelete(T); 1)
         h(x) = 5
         @own trusted=because g(x::Int) = h(HIDDEN.t)
-        @borrowck f(x::Int) = (try; $first return g(x); catch; return 2; end)
+        @borrowck f(x::Int) = ($body)
         """
     mi = load_case(Case("attack", :may, 1, "f, (Int,)", Symbol[], "", h("x::Tuple{Type{T},Any}")))
     @test_throws UndefVarError invokelatest(invokelatest(getglobal, mi.def.module, :f), 1)
     @test run_check(mi, core_table()).status === :refused
-    @test attack(h("x::Tuple{T,Any}", "[1][x];"), "f, (Int,)").status === :accepted && attack(h("x::Tuple{Type{T},Any}", "[1][x];"), "f, (Int,)").status === :refused
-    @test attack(h("x::Tuple{Any,Any}", "[1][x];") |> x -> replace(x, "Core.donotdelete(T)" => "Core.donotdelete(1)", "where T" => ""), "f, (Int,)").status === :accepted
+    @test attack(h("x::Tuple{T,Any}", "g(x)"), "f, (Int,)").status === :accepted && attack(h("x::Tuple{Type{T},Any}", "g(x)"), "f, (Int,)").status === :refused
+    @test attack(h("x::Tuple{Any,Any}", "g(x)") |> x -> replace(x, "Core.donotdelete(T)" => "Core.donotdelete(1)", "where T" => ""), "f, (Int,)").status === :accepted
 end
 
 # Inference replaces the types in a recursion by larger ones to come to an end, also if they get smaller each time but another method lies between
@@ -262,7 +264,7 @@ end
         ("a method of `!==`", "struct D; v::Int; end\nCore.:(!==)(a::D, b::D) = (RAN[] += 1; false)", "struct D; v::Int; end", "D(x) !== D(2)"),
         ("`convert` in a constructor of vectors", "struct D; v::Int; end\nBase.convert(::Type{D}, x::Int) = (RAN[] += 1; D(x))", "struct D; v::Int; end\nBase.convert(::Type{D}, x::Int) = (RAN[] += 1; D(x))", ("D[x]", "convert(D, x)")),
         # what the method returns is what inference says, so this has to be right too
-        ("the result", "h(x::S) where S = S === DataType ? 1 : 2\nstruct S1; t::Type{Int}; end\nconst R1 = Ref{S1}(S1(Int))", "h(x::S) where S = S === DataType ? 1 : 2\nstruct S1; t::DataType; end\nconst R1 = Ref{S1}(S1(Int))", "h(R1[].t)")]
+        ("the result", "h(x::S) where S = S === DataType ? 1 : 2\nstruct S1; t::Type{Int}; end\nconst R1 = Ref{S1}(S1(Int))", "h(x::S) where S = S === DataType ? 1 : 2\nstruct S1; t::Int; end\nconst R1 = Ref{S1}(S1(1))", "h(R1[].t)")]
         gw, gr = g isa Tuple ? g : (g, g)
         make(source, g) = T * source * "\n@own trusted=because g(x::Int) = ($g; nothing)\n@borrowck f(x::Int) = (g(x); x)"
         pair(name, "f, (Int,)", make(wrong, gw), make(right, gr))
@@ -430,6 +432,33 @@ end
     pair("a number", "f, (Int,)", N("y = n", "y", "return 0"), N("y = n", "z", "return 0"))
     pair("in a loop", "f, (Int,)", "@borrowck function f(n::Int)\n y = n\n try\n for i in 1:3\n try\n y = i; i > 1 && throw(1)\n catch\n continue\n end\n i == n && throw(2)\n end\n catch\n return y\n end\n 0\nend",
          "@borrowck function f(n::Int)\n y = n\n try\n for i in 1:3\n try\n z = i; i > 1 && throw(1)\n catch\n continue\n end\n i == n && throw(2)\n end\n catch\n return y\n end\n 0\nend")
+end
+
+# Programs that Julia compiles wrongly, without any violation in the source. Each was accepted once. Nothing here is about the values that they give (`julia --compile=min` shows the right ones):
+# the checker refuses their shape, and the one next to them has another shape
+@testset "what the compiler gets wrong" begin
+    any = "@noinline @own any1(n::Int) = n\n@borrowck @noinline ck(n::Int) = n > 3 ? throw(1) : n\n"
+    for (name, call, wrong, right) in Any[
+        # `cfg_simplify!` deletes the edge from the end of the loop to its start: -1 instead of 10
+        ("a loop in a `catch`", "f, (Int,)", any * "@borrowck @inline function sumto(b::Int, n::Int)\n try\n ck(b)\n catch\n s = 0\n for i in 1:n; s += i; end\n return s\n end\n -1\nend\n@borrowck f(b::Int) = sumto(b, 4)",
+            "@borrowck @inline sumto(n::Int) = (s = 0; for i in 1:n; s += i; end; s)\n@borrowck f(b::Int) = sumto(b)"),
+        ("a variable without a value in a `catch`", "f, (Int,)", any * "@borrowck function f(n::Int)\n local y\n if n > 5; y = Int8(1); end\n if n < 5 && n < 4; y = any1(n); end\n try; ck(n); catch; return (@isdefined(y) ? 1 : 2); end\n 0\nend",
+            any * "@borrowck f(n::Int) = (y = 0; n < 4 && (y = any1(n)); y)"),
+        # `sroa_pass!` replaces `v isa Int` by a variable, and uses it for `v` too
+        ("a loop variable that takes the result of its own test", "f, (Int,)", "@borrowck f(n::Int) = (v = 7; i = 0; while i < n; i += 1; v = v isa Int; end; v isa Int ? 1 : 2)",
+            "@borrowck f(n::Int) = (v = true; i = 0; while i < n; i += 1; v = !v; end; v ? 1 : 2)"),
+        ("the same, through an inlined function", "f, (Int,)", "@borrowck @inline g(v) = v === 1\n@borrowck f(n::Int) = (v = 1; for i in 1:n; v = g(v); end; v === 1 ? 1 : 2)",
+            "@borrowck @inline g(v) = v === 1 ? 2 : 1\n@borrowck f(n::Int) = (v = 1; for i in 1:n; v = g(v); end; v === 1 ? 1 : 2)"),
+        # inference says that `T` is `DataType`
+        ("a type parameter for two types", "f, (S,)", "struct S; x::DataType; y::DataType; end\n@borrowck g(::T, ::T) where T = T === DataType ? 1 : 2\n@borrowck f(s::S) = g(s.x, s.y)",
+            "struct S; x::DataType; y::DataType; end\n@borrowck f(s::S) = s.x === s.y ? 1 : 2"),
+        ("arithmetic with 16 bits", "f, (Float16,)", "@borrowck f(x::Float16) = x * x", "@borrowck f(x::Float32) = x * x")]
+        call = name == "arithmetic with 16 bits" ? (call, "f, (Float32,)") : (call, call)
+        r, s = attack(wrong, call[1]), attack(right, call[2])
+        @test (name, r.status, BorrowCoreTest.phrases(r)) == (name, :refused, [:native])
+        @test (name, s.status) == (name, :accepted)
+        s.status === :accepted || println(name, ": ", s)
+    end
 end
 
 # A pointer keeps nothing alive, and nothing says when it ends

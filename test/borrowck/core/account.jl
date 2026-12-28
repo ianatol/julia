@@ -409,7 +409,6 @@ pick(c::Bool, a::Obj, b::Obj) = (x = c ? a : b; x.v = a.v; x.x = 1; choose(c, a,
 splat(t::Tuple{Int,Float64}) = min(t...)
 va(xs...) = length(xs)
 splatted(a::Obj, t::Tuple{Obj,Int}) = va(a, t...)
-catches(f::Obj) = try; f.x = 1; throw(f); catch e; e isa Obj ? 1 : 2; end
 im(v::Vector{Int}) = (a = Im(v); b = (a, 1); b[1].v[1])
 kw(; a=1) = a
 callkw() = kw(; a=2)
@@ -419,7 +418,6 @@ same(a::Obj) = (b = barrier(:const, a); b === a)
 @own trusted=:just_a_test believed(x::Int) = x
 believes(x::Int) = believed(x)
 narrow(n::Union{Nothing,Node}) = n === nothing ? 0 : n
-kept(a::Obj, b::Obj) = (x = a; try; two(1); x = b; two(2); catch; end; x)
 sym(o::Obj) = getproperty(o, :v)
 neq(a::Obj, b::Obj) = a !== b
 end
@@ -427,9 +425,9 @@ end
 const AP = AccountPrograms
 const OWN_PROGRAMS = Any[
     (AP.unions, Tuple{Union{Int,Float64},Union{Int,Float64,Vector{Int}}}), (AP.loop, Tuple{Int}), (AP.pick, Tuple{Bool,AP.Obj,AP.Obj}), (AP.splat, Tuple{Tuple{Int,Float64}}),
-    (AP.splatted, Tuple{AP.Obj,Tuple{AP.Obj,Int}}), (AP.catches, Tuple{AP.Obj}), (AP.im, Tuple{Vector{Int}}), (AP.callkw, Tuple{}), (AP.moved, Tuple{Int}),
+    (AP.splatted, Tuple{AP.Obj,Tuple{AP.Obj,Int}}), (AP.im, Tuple{Vector{Int}}), (AP.callkw, Tuple{}), (AP.moved, Tuple{Int}),
     (AP.sym, Tuple{AP.Obj}), (AP.reads, Tuple{Vector{Int},Union{Vector{Int},Matrix{Int}}}), (AP.same, Tuple{AP.Obj}), (AP.believes, Tuple{Int}),
-    (AP.narrow, Tuple{Union{Nothing,AP.Node}}), (AP.kept, Tuple{AP.Obj,AP.Obj}), (AP.neq, Tuple{AP.Obj,AP.Obj})]
+    (AP.narrow, Tuple{Union{Nothing,AP.Node}}), (AP.neq, Tuple{AP.Obj,AP.Obj})]
 
 ############
 # Tests    #

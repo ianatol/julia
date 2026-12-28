@@ -90,43 +90,164 @@ end
     end
 end
 
-@testset "statements in a `try`" begin
+@testset "shapes of code that the compiler gets wrong" begin
     m = make("""
-        plain(x) = x + 1
         any(x) = Base.inferencebarrier(x)
-        try_(x) = try; any(x) + 1; catch; 2; end
-        @noinline below(x) = (try; any(x) + 1; catch; Base.donotdelete(x); end; nothing)
-        @noinline calls(x) = below(x)
-        calls2(x) = calls(x)
+        plain(n) = n + 1
+        # a `try`: with one that inference takes for dead, and one without a statement
+        try_(n) = try; any(n) + 1; catch; 2; end
+        try_empty(n) = (try; catch; end; n)
+        try_dead(n) = (n isa String && try; any(n); catch; return 5; end; n)
+        try_finally(n) = try; n; finally; any(n); end
+        try_below(n) = try_(n)                  # this is code of its own
+        # a variable without a value
+        unset(n) = (local y; n > 1 && (y = n); y)
+        unset_loop(n) = (local y; for i in 1:n; i > 1 && Base.donotdelete(y); y = i; end; 1)
+        # (nobody reads this one, and in the code it is another variable that says if it has a value)
+        unset_isdefined(n) = (local y; n > 1 && (y = n); @isdefined(y) ? 1 : 2)
+        unset_never(n) = (local y; if n > 1; y = 1; else; y = 2; end; y)
+        # a `Bool` or something else
+        bool_phi(n) = (v = n > 1 ? n > 2 : 1; v === 1 ? 1 : 2)
+        bool_nothing(n) = (v = n > 1 ? n > 2 : nothing; v === nothing ? 1 : 2)
+        bool_loop(n) = (v = 1; for i in 1:n; v = v === 1; end; Base.donotdelete(v); 1)
+        bool_return(n) = (n > 1 && return n; n > 0)
+        bool_argument(n, b) = n > 1 ? n : b
+        bool_literal(n) = (v = n > 1 ? true : 1; v === 1 && return false; n)
+        bool_returns(n) = (n > 1 && return n > 2; return 1)
+        bool_all(n) = (v = n > 1 ? n > 2 : n > 0; v ? 1 : 2)
+        bool_throws(n) = (n > 1 && return true; throw(n))
+        no_bool(n) = (v = n > 1 ? n : nothing; v === nothing ? 1 : 2)
+        # a type of which only the kind is known
+        both(x::T, y::T) where T = 1
+        one(x) = 1
+        kind(t::DataType, n) = both(t, n)
+        kind_tuple(t::DataType, n) = both((t, 1), n)
+        kind_union(t::Union{Int,UnionAll}, n) = both(t, n)
+        kind_splat(t::DataType, n) = both((t, n)...)
+        kind_all(t::DataType, u::UnionAll) = both(1, u)
+        kind_many(ts::DataType...) = both(ts...)
+        kind_array(ts::Vector{DataType}) = both(ts...)
+        kind_memory(ts::Memory{DataType}) = both(ts...)
+        kind_first(n, ts::Vector{UnionAll}) = both((n,)..., ts...)
+        kind_object(p) = both(p...)             # who knows what it gives
+        kind_calls(f, t::DataType) = f(t)
+        kind_none(t::DataType, n) = (two(t); 1) # there is no method
+        kind_either(t::DataType, n) = either(t)
+        either(x::Type{Int}) = 1
+        either(x::T) where T = 2
+        two(x::Int) = 1
+        kind_no_eltype(p) = both((Base.inferencebarrier(p)::Vector)...)
+        no_kind_array(ts::Vector{Int}) = both(ts...)
+        four(a::T, b, c, d) where T = 1
+        no_kind_args(n) = four(n, n, n, n)
+        no_kind_memory(ts::Memory{Int}) = both(ts...)
+        no_kind_many(ts::Int...) = both(ts...)
+        no_kind_tuple(t::Tuple{Int,Int}) = both(t...)
+        kind_simple(t::DataType, n) = one(t)    # no type parameter
+        kind_simple_splat(t::Tuple{DataType}) = one(t...)
+        kind_simple_object(p) = one(p...)
+        kind_builtin(t::DataType, n) = t === Int
+        kind_known(n) = both(Int, n)
+        # 16 bits
+        half(x) = x + x
+        half_make(n) = (Core.Intrinsics.sitofp(Float16, n); 1)
+        half_cut(x::Float32) = Core.Intrinsics.fptrunc(Core.BFloat16, x)
+        half_same(x) = x
+        half_int(x) = Core.Intrinsics.add_int(x, x)
         """)
-    for name in (:plain, :try_, :calls2)
-        ir, K = infer(m, name, Int)
-        @test (name, ir !== nothing) == (name, true)
+    DT = DataType
+    for (shape, names) in (("" , ((:plain, Int), (:try_below, Int), (:unset_never, Int), (:unset_isdefined, Int), (:bool_all, Int), (:bool_literal, Int), (:bool_throws, Int), (:no_bool, Int), (:kind_simple, DT, Int), (:kind_simple_splat, Tuple{DT}), (:kind_simple_object, Pair{Int,Int}), (:no_kind_array, Vector{Int}), (:no_kind_args, Int), (:no_kind_memory, Memory{Int}), (:no_kind_many, Int, Int, Int), (:no_kind_tuple, Tuple{Int,Int}), (:kind_builtin, DT, Int), (:kind_known, Int),
+                                  (:half_same, Float16), (:half_int, Int16), (:half, Float16))),    # (`+` is code of its own)
+                           (BC.SHAPE_TRY, ((:try_, Int), (:try_empty, Int), (:try_dead, Int), (:try_finally, Int))),
+                           (BC.SHAPE_UNSET, ((:unset, Int), (:unset_loop, Int))),
+                           (BC.SHAPE_BOOL, ((:bool_phi, Int), (:bool_nothing, Int), (:bool_loop, Int), (:bool_return, Int), (:bool_argument, Int, Bool), (:bool_returns, Int))),
+                           (BC.SHAPE_KIND, ((:kind, DT, Int), (:kind_tuple, DT, Int), (:kind_union, Union{Int,UnionAll}, Int), (:kind_splat, DT, Int), (:kind_all, DT, UnionAll), (:kind_many, DT, DT), (:kind_array, Vector{DT}), (:kind_memory, Memory{DT}),
+                                             (:kind_first, Int, Vector{UnionAll}), (:kind_object, Pair{Int,Int}), (:kind_no_eltype, Vector{Int}), (:kind_calls, Function, DT), (:kind_either, DT, Int), (:kind_none, DT, Int))),
+                           (BC.SHAPE_HALF, ((:half_make, Int), (:half_cut, Float32)))), (name, ts...) in names
+        ir, K = infer(m, name, ts...)
+        @test (name, ir === nothing, K.why[]) == (name, shape != "", shape)
+        # the audit asks in its own way
+        frame = invokelatest(BC.infer_frame, interpreter(), BC.FnKey(instance(m, name, ts...)))
+        code = BorrowCoreTest.without_shapes(() -> infer(m, name, ts...)[1])
+        walk = invokelatest(BC.AccountWalk, Base.get_world_counter(), invokelatest(BC.Ledger, Base.get_world_counter(), BC.FnKey(instance(m, name, ts...)), BC.RowTable()))
+        @test (name, isempty(invokelatest(BC.account_shape, walk, frame.src, code))) == (name, shape == "")
     end
 end
 
-@testset "exceptions that inference does not expect" begin
+# The parts of these rules, and code that lowering never makes
+@testset "shapes of code, by hand" begin
+    S, A, Phi, Ret, Un = Core.SSAValue, Core.Argument, Core.PhiNode, Core.ReturnNode, Union{Int,Bool}
+    K = interpreter()
+    key = BC.FnKey(instance(Base, :isone, Int))
+    walk = invokelatest(BC.AccountWalk, Base.get_world_counter(), invokelatest(BC.Ledger, Base.get_world_counter(), key, BC.RowTable()))
+    empty = Base.uncompressed_ir(which(isone, (Int,)))
+    # both rules: `nothing` or a text, and if they agree
+    function shape(ir)
+        k, a = invokelatest(BC.wrong_shape, K, false, ir), invokelatest(BC.account_shape, walk, empty, ir)
+        @test (k === nothing) == isempty(a)
+        return k
+    end
+    # one block
+    one(stmts, types; argtypes=Any[Any, Int, Bool, DataType, Tuple{DataType}]) = BorrowCoreTest.small_fn(Any[stmts...], Any[types...]; argtypes).ir
+    E(head, xs...) = Expr(head, xs...)
+    @test shape(one([E(:call, +, 1, 2)], [Int])) === nothing
+    for x in (E(:throw_undef_if_not, :x, A(3)), E(:isdefined, GlobalRef(Main, :x)))
+        @test shape(one([x], [Any])) == BC.SHAPE_UNSET
+    end
+    @test shape(one([E(:isdefined, E(:static_parameter, 1))], [Bool])) === nothing
+    # (the kernel asks for the source here)
+    for x in (Core.EnterNode(1), Core.UpsilonNode(1), Core.PhiCNode(Any[]), E(:the_exception), E(:leave, nothing), E(:pop_exception, S(1)))
+        @test invokelatest(BC.account_shape, walk, empty, one([x], [Any])) == "a `try`"
+    end
+    # 16 bits, as the result or as an operand
+    I = Core.Intrinsics
+    for (x, T, bad) in ((E(:call, I.sitofp, Float16, 1), Float16, true), (E(:call, I.fpext, Float64, Float16(1)), Float64, true), (E(:call, I.fpext, Float64, 1f0), Float64, false),
+                        (E(:call, I.add_int, 1, 1), Int, false), (E(:call, Core.tuple, Float16(1)), Tuple{Float16}, false), (E(:call, I.add_int, Int16(1), Int16(1)), Int16, false), (E(:call, I.not_int, 1), Union{}, false))
+        @test shape(one([x], [T])) == (bad ? BC.SHAPE_HALF : nothing)
+    end
+    # two ways to one block, with a phi node: its type, the values for each way, and which ways it names
+    function two(T, values, edges=Int32[1, 2]; ret=S(4), argtypes=Any[Any, Int, Bool, DataType, Tuple{DataType}])
+        phi = values isa Vector{Any} ? Phi(edges, values) : values
+        stmts = Any[Core.GotoIfNot(A(3), 3), E(:call, Core.tuple, 1), E(:call, identity, A(3)), phi, Ret(ret)]
+        s = C.InstructionStream(5)
+        for i in 1:5
+            s.stmt[i], s.type[i], s.info[i], s.flag[i] = stmts[i], (Any, Tuple{Int}, Bool, T, Union{})[i], C.NoCallInfo(), UInt32(0)
+        end
+        # 1 -> 2, 3; 2 -> 3 would be a loop, so: 1 -> 2, 3; block 2 and 3 -> 4
+        blocks = [C.BasicBlock(C.StmtRange(1, 1), Int[], Int[2, 3]), C.BasicBlock(C.StmtRange(2, 2), Int[1], Int[3]), C.BasicBlock(C.StmtRange(3, 3), Int[1], Int[4]), C.BasicBlock(C.StmtRange(4, 5), Int[2, 3], Int[])]
+        cfg = C.CFG(blocks, Int[2, 3, 4])
+        return C.IRCode(s, cfg, C.DebugInfoStream(s.line), argtypes, Expr[], C.VarState[])
+    end
+    way = Int32[2, 3]
+    @test shape(two(Int, Any[1, A(2)], way)) === nothing
+    @test shape(two(Bool, Any[S(3), A(3)], way)) === nothing
+    @test shape(two(Un, Any[true, 1], way)) === nothing                 # a constant of the source
+    @test shape(two(Un, Any[S(3), 1], way)) == shape(two(Un, Any[1, A(3)], way)) == BC.SHAPE_BOOL
+    # a way without a value, one that is not there, and one too many
+    hole = Phi(way, Vector{Any}(undef, 2)); hole.values[1] = 1
+    for x in (hole, Phi(Int32[2], Any[1]), Phi(Int32[2, 3, 1], Any[1, 2, 3]), Phi(way, Any[1]))
+        @test shape(two(Int, x)) == BC.SHAPE_UNSET
+    end
+    # returns
+    @test shape(one([Ret(A(3)), Ret(1)], [Union{}, Union{}])) == shape(one([Ret(1), Ret(A(3))], [Union{}, Union{}])) == BC.SHAPE_BOOL
+    @test shape(one([Ret(true), Ret(1)], [Union{}, Union{}])) === nothing
+    @test shape(one([E(:call, throw, 1), Ret(A(2)), Ret(S(1)), Ret(), Ret(A(2))], [Union{}, Union{}, Union{}, Union{}, Union{}])) === nothing
+    ir = one([E(:call, throw, 1), Ret(A(3))], [Union{}, Union{}])
+    ir.stmts.stmt[3] = Ret(S(1))        # instead of `return nothing`. It is never reached
+    @test shape(ir) === nothing
+    # which types are only known by their kind
+    DT, V = DataType, Vararg
+    PS(T, xs...) = C.PartialStruct(C.fallback_lattice, T, Any[xs...])
+    deep = foldl((T, _) -> Tuple{T}, 1:30; init=DT)
+    for (t, yes) in Any[(DT, true), (UnionAll, true), (Union, true), (Union{Int,DT}, true), (Union{DT,Int,String}, true), (Union{Int,String,UnionAll}, true), (Core.Const(Int), false), (Any, false), (Type, false), (Type{Int}, false),
+                        (Int, false), (Union{}, false), (Tuple{Int,DT}, true), (Tuple{Tuple{Union}}, true), (Tuple{V{DT}}, true), (Tuple{Int,V{Int}}, false), (Tuple{V{Any}}, false), (Tuple{T} where T<:DT, true), (Tuple{T} where T, false),
+                        (Vector{DT}, false), (Pair{DT,Int}, false), (Core.Const((Int,)), false), (PS(Tuple{DT,Int}, DT, Int), true), (PS(Tuple{DT,Int}, Core.Const(Int), Int), false), (PS(Tuple{V{DT}}, V{DT}), true), (PS(Tuple{V{Int}}, V{Int}), false), (deep, true)]
+        @test (t, BC.is_unknown_kind(t), BC.account_kind(t)) == (t, yes, yes)
+    end
+end
+
+@testset "what the compiler finds out when it runs a function" begin
     m = make("""
-        struct E1 <: Exception; end
-        deep(n::Int) = n <= 0 ? 0 : 1 + deep(n - 1)
-        any(x) = Base.inferencebarrier(x)       # so that the exception has the same type for both, `Any`
-        # The compiler takes `deep(n)` for something that throws nothing, so it leaves out each handler. (There are calls of `throw`, as otherwise there would be no code that uses the exception.)
-        may() = (Base.inferencebarrier(false)::Bool && throw(Base.inferencebarrier(1)); nothing)  # can throw, also for the compiler
-        a(n) = try; deep(n); catch; 2; end
-        a_right(n) = try; may(); deep(n); catch; 2; end
-        a_empty(n) = (try; deep(n); catch; end; n)
-        a_finally(n) = (try; try; deep(n); finally; Base.donotdelete(1); end; catch; end; 1)
-        # What the variable is after the exception. For the compiler the call that throws nothing can be left out of it, but then it has a wrong idea of `z`: of its type, its value, or if it has one
-        a_number(n) = (z = 1; try; may(); z = 2; deep(n); z = 1; may(); catch; return z; end; 0)
-        a_number_right(n) = (z = n; try; may(); z = n + 1; deep(n); z = n; may(); catch; return z; end; 0)
-        # not assigned in the `try`, or only assigned and not read
-        a_number_same(n) = (z = n; try; may(); deep(n); w = n + 1; may(); catch; return z; end; 0)
-        # if the compiler leaves out the first handler, the exception comes to the second one
-        a_next(n) = (z = n; try; try; z = n + 1; deep(n); z = n; catch; return 5; end; may(); catch; return z; end; 0)
-        a_next_type(n) = (z = n; try; try; n isa Int8 ? deep(n) : may(); catch; return 5; end; may(); catch; return z; end; 0)
-        a_next_handler(n) = (z = n; try; try; may(); catch; z = n + 1; deep(n); z = n; end; may(); catch; return z; end; 0)
-        a_next_right(n) = (z = n; try; try; may(); deep(n); catch; w = 5; return w; end; may(); catch; return z; end; 0)
-        # what the compiler finds out when it runs a function
         square(k) = (r = Ref(k); r[] * 1000)
         a_run(n) = square(5) + n
         a_run_right(n) = square(n) + n
@@ -142,185 +263,26 @@ end
         a_run_throws(n) = (n > 1 && (k -> k == 5 ? throw(k) : k)(5); n)
         @noinline inner(n) = square(5) + n
         a_run_inner(n) = inner(n)
-        # the compiler is right about these calls, but it might not be
-        a_number_varies(n) = (z = 1; try; may(); z = 2; may(); deep(n); z = 1; may(); catch; return z; end; 0)
-        a_undefined_varies(n) = (local z; try; may(); deep(n); z = 1; may(); z = 2; catch; return z; end; 0)
-        a_number_dead(n) = (z = 1; try; may(); z = 2; deep(n); z = 1; may(); catch; return 5; end; 0)
-        a_after(n) = (z = 1; try; may(); z = 2; deep(n); z = 1; may(); catch; end; z)
-        a_after_right(n) = (z = 1; try; may(); z = 2; deep(n); z = 1; may(); catch; end; z = n; z)
-        a_type(n) = (z = 1; try; may(); z = "a"; deep(n); z = 1; may(); catch; return z; end; 0)
-        a_symbol(n) = (z = :a; try; may(); z = :b; deep(n); z = :a; may(); catch; return z; end; :a)
-        a_pointer(n) = (z = Ptr{Int}(0); try; may(); z = Ptr{Int}(8); deep(n); z = Ptr{Int}(0); may(); catch; return z; end; z)
-        a_undefined(n) = (local z; try; deep(n); z = 1; may(); z = 2; catch; return z; end; 0)
-        a_undefined_right(n) = (local z; try; may(); deep(n); z = 1; may(); z = 2; catch; return 0; end; z)
-        a_isdefined(n) = (local z; try; deep(n); z = 1; may(); z = 2; catch; return @isdefined(z); end; true)
-        # a variable that is an operand, and only its type at this place is wrong: `getindex` gives an `Int` in both cases
-        struct S; x::Union{Int,Vector{Int}}; end
-        a_operand(n, s=S(n)) = (x = s.x; try; x isa Int ? deep(n) : may(); catch; return x[1]; end; 0)
-        # the code that is inferred for the constants of a call
-        hidden(m, n) = (x = [n]; try; m == 1 ? deep(n) : may(); catch; return n; end; x)
-        a_constant(n) = (x = hidden(1, n); x isa Int ? x : x[1])
-        a_constant2(n) = a_constant3(1, n)
-        a_constant3(m, n) = (x = hidden(m, n); x isa Int ? x : x[1])
-        a_constant_right(n) = (x = hidden(2, n); x isa Int ? x : x[1])
-        varies(m, n) = (z = m; try; may(); z = n; may(); catch; return z; end; 0)
-        a_constant_varies(n) = varies(1, n)
-        a_constant_varies_right(n) = varies(n + 1, n)
-        # one call is right, another one of the same method is not
-        a_constant_second(n) = (x = hidden(2, n); y = hidden(1, n); x isa Int ? x : y isa Int ? y : y[1])
-        # other ways to read a variable: as a condition, as a function, and if it may have no value before and after
-        a_bool(n) = (z = true; try; may(); z = n > 1; may(); catch; return z ? 1 : 2; end; 0)
-        a_function(n) = (z = sin; try; may(); z = cos; deep(n); z = sin; may(); catch; return z(1.0); end; 0.0)
-        a_maybe(n) = (local z; n > 1 && (z = n); try; may(); z = n + 1; may(); catch; return z; end; 0)
-        a_maybe_right(n) = (local z; n > 1 && (z = n); try; may(); catch; return z; end; 0)
-        # a `try` that is never reached, and a variable of a loop in it
-        a_never(n) = (n isa String && try; may(); catch; return 5; end; n)
-        a_local(n) = (try; for i in 1:n; local z; z = i; may(); z = 2; end; catch; return 5; end; n)
         makes_new() = TypeVar(:T)
-        # the result of a test of the exception, as a value
-        a_test_call(n) = try; n > 1 && throw(E1()); deep(n); catch e; Base.donotdelete(e isa E1); 4; end
-        a_test_twice(n) = try; n > 1 && throw(E1()); deep(n); catch e; n > 5 && return 4; e isa ErrorException ? 5 : 6; end
-        a_test_type(n) = try; n > 1 && throw(E1()); deep(n); catch e; Base.isa(n, e) ? 5 : 6; end
-        a_test(n) = try; n > 1 && throw(E1()); deep(n); catch e; b = e isa E1; Base.donotdelete(b); 4; end
-        a_test_or(n) = try; n > 1 && throw(E1()); deep(n); catch e; b = e isa E1 || n > 5; b ? 3 : 4; end
-        use(n, y) = (try; n > 1 && throw(E1()); catch e; e isa E1 && return 3; end; Base.donotdelete(y); 1)
-        use_isa(n) = try; n > 1 && throw(E1()); 1; catch e; Base.isa(e, E1) ? 3 : 4; end
-        @eval use_isa2(n) = try; n > 1 && throw(E1()); 1; catch e; \$(isa)(e, E1) ? 3 : 4; end
-        use_typeof(n) = try; n > 1 && throw(E1()); 1; catch e; typeof(e) === E1 ? 3 : 4; end
-        use_typeof2(n) = try; n > 1 && throw(Base.inferencebarrier(E1())); 1; catch e; Base.donotdelete(typeof(e)); 4; end
-        use_throw(n) = try; n > 1 && throw(E1()); 1; catch e; throw(e); end
-        use_rethrow(n) = try; n > 1 && throw(E1()); 1; catch e; rethrow(e); end
-        @eval use_isa3(n) = try; n > 1 && throw(E1()); 1; catch e; \$(GlobalRef(Core, :isa))(e, E1) ? 3 : 4; end
-        use_same(n) = try; n > 1 && throw(E1()); 1; catch e; e === nothing ? 3 : 4; end
-        use_call(n) = try; n > 1 && throw(any(E1())); 1; catch e; e(1); 1; end
-        use_tuple(n) = try; n > 1 && throw(any(E1())); 1; catch e; Base.donotdelete((e, 1)); 1; end
-        @eval use_new(n) = try; n > 1 && throw(any(E1())); 1; catch e; Base.donotdelete(\$(Expr(:new, :(Some{Any}), :e))); 1; end
-        use_return(n) = try; n > 1 && throw(any(E1())); any(1); catch e; return e; end
-        use_assign(n) = (try; n > 1 && throw(any(E1())); catch e; y = any(e); Base.donotdelete(y); end; 1)
-        # through other variables, one of them in a loop where the use stands first
-        use_slot(n) = (x = 1; try; n > 1 && throw(any(E1())); catch e; x = e; end; y = x; Base.donotdelete(y); 1)
-        use_loop(n) = (a = b = 1; while n > 0; Base.donotdelete(b); b = a; try; n > 1 && throw(any(E1())); catch e; a = e; end; n -= 1; end; 1)
-        # the same with an exception that the compiler knows
-        use_call1(n) = try; n > 1 && throw(E1()); 1; catch e; e(1); 1; end
-        use_tuple1(n) = try; n > 1 && throw(E1()); 1; catch e; Base.donotdelete((e, 1)); 1; end
-        @eval use_new1(n) = try; n > 1 && throw(E1()); 1; catch e; Base.donotdelete(\$(Expr(:new, :(Some{Any}), :e))); 1; end
-        use_return1(n) = try; n > 1 && throw(E1()); any(1); catch e; return e; end
-        use_assign1(n) = (try; n > 1 && throw(E1()); catch e; y = any(e); Base.donotdelete(y); end; 1)
-        use_slot1(n) = (x = 1; try; n > 1 && throw(E1()); catch e; x = e; end; y = x; Base.donotdelete(y); 1)
-        use_loop1(n) = (a = b = 1; while n > 0; Base.donotdelete(b); b = a; try; n > 1 && throw(E1()); catch e; a = e; end; n -= 1; end; 1)
-        # a `try` without a statement: inference does not look at its handler. If there is something to compare, this is refused
-        two(n) = (try; deep(n); catch; end; try; catch; Base.donotdelete(1); end; 1)
-        no_statement(n) = (try; catch; Base.donotdelete(1); end; 1)
         """)
-    for (name, fine) in ((:a, false), (:a_right, true), (:a_empty, false), (:a_finally, false), (:a_number, false), (:a_number_right, false), (:a_number_same, true), (:a_next, false), (:a_next_handler, false), (:a_next_right, true), (:a_number_varies, false), (:a_undefined_varies, false), (:a_number_dead, true), (:a_after, false), (:a_after_right, true), (:a_type, false),
-                         (:a_symbol, false), (:a_pointer, false), (:a_undefined, false), (:a_undefined_right, true), (:a_isdefined, false), (:a_operand, false), (:a_constant, false), (:a_constant2, false),
-                         (:a_constant3, true), (:a_constant_right, true), (:a_test, false), (:a_test_or, false),
-                         (:a_constant_varies, false), (:a_constant_varies_right, true), (:a_constant_second, false), (:a_bool, false), (:a_function, false), (:a_maybe, false), (:a_maybe_right, true), (:a_never, true), (:a_local, true),
-                         (:a_test_call, false), (:a_test_twice, true), (:a_test_type, false),
-                         (:use_isa, true), (:use_isa2, true), (:use_isa3, true), (:use_typeof, false), (:use_typeof2, true), (:use_throw, true), (:use_rethrow, true), (:use_same, false),
-                         # the compiler does not know what this exception is
-                         (:use_call, true), (:use_tuple, true), (:use_new, true), (:use_return, true), (:use_assign, true), (:use_slot, true), (:use_loop, true), (:use_call1, false), (:use_tuple1, false), (:use_new1, false),
-                         (:use_return1, false), (:use_assign1, false), (:use_slot1, false), (:use_loop1, false), (:no_statement, false), (:two, false))
-        name === :a_constant3 && (@test infer(m, name, Int, Int)[1] !== nothing; continue)
-        ir, K = infer(m, name, Int)
-        @test (name, ir !== nothing) == (name, fine)
-        @test (name, K.why[]) == (name, fine ? "" : "what is done after an exception can depend on one that the compiler does not expect")
-    end
-    @test infer(m, :use, Int, Vector{Int})[1] !== nothing
-    @test infer(m, :a_next_type, Integer)[1] === nothing
     for (name, fine) in ((:a_run, false), (:a_run_right, true), (:a_run_known, true), (:a_run_julia, true), (:a_run_added, false), (:a_run_prop, false), (:a_run_throws, true), (:a_run_inner, false))
         ir, K = infer(m, name, Int)
         @test (name, ir !== nothing, occursin("the compiler can run a function", K.why[])) == (name, fine, !fine)
     end
     # Do all edges belong to methods of Julia? Also those of what was inferred for constants, which has no name
-    ours, theirs = instance(m, :use_isa, Int), instance(Base, :isone, Int)
+    ours, theirs = instance(m, :square, Int), instance(Base, :isone, Int)
     local_proof(xs...) = C.LocalInferenceProof(C.WorldRange(Base.get_world_counter()), Core.svec(xs...))
     @test BC.only_julia(local_proof(theirs, theirs.def, 1, Tuple{Int})) && !BC.only_julia(local_proof(ours)) && !BC.only_julia(local_proof(theirs, ours.def)) && !BC.only_julia(local_proof(local_proof(ours)))
     code(f, ts) = (precompile(f, ts); Base.method_instance(f, ts).cache)
-    @test BC.only_julia(code(isone, (Int,))) && !BC.only_julia(invokelatest(code, get(m, :use_isa), (Int,))) && invokelatest(() -> BC.only_julia(local_proof(code(isone, (Int,)))))
-    # without a `try` nothing is compared: this one is another object each time
+    @test BC.only_julia(code(isone, (Int,))) && !BC.only_julia(invokelatest(code, get(m, :square), (Int,))) && invokelatest(() -> BC.only_julia(local_proof(code(isone, (Int,)))))
     @test infer(m, :makes_new)[1] !== nothing
-    # what no source is known for, with states that are changed by hand
-    function frames(name)
-        K, key = interpreter(), BC.FnKey(instance(m, name, Int))
-        return invokelatest(BC.infer_frame, K, key), invokelatest(BC.infer_frame, K.native, key)
-    end
-    K1(x) = Core.Const(x)
-    same(x, y) = invokelatest(BC.same_with_exceptions, x, y)
-    x, y = frames(:a_right)
-    @test same(x, y)
-    enter = findfirst(s -> s isa Core.EnterNode, x.src.code)
-    y.bestguess = String
-    @test !same(x, y)
-    x, y = frames(:a_right)
-    push!(y.src.code, nothing)
-    @test !same(x, y)
-    x, y = frames(:a_right)
-    push!(x.unreachable, 1)
-    @test !same(x, y)
-    # a handler that is not looked at, by one of them or by both; and a `try` without one
-    handler = x.src.code[enter].catch_dest
-    for (one, other) in ((true, false), (false, true), (true, true))
-        x, y = frames(:a_right)
-        one && push!(x.unreachable, handler)
-        other && push!(y.unreachable, handler)
-        @test !same(x, y)
-    end
-    x, y = frames(:a_right)
-    push!(x.unreachable, 0)
-    x.src.code[enter] = Core.EnterNode(0)
-    @test same(x, y)
-    # what a statement reads, and if a value is only a condition
-    S, L, R, J = Core.SSAValue, Core.SlotNumber, Core.ReturnNode, Core.GotoIfNot
-    call(xs...) = Expr(:call, xs...)
-    for (stmt, x, yes) in Any[(S(1), S(1), true), (S(2), S(1), false), (R(S(1)), S(1), true), (R(L(1)), S(1), false), (R(), S(1), false), (J(S(1), 2), S(1), true), (J(S(2), 1), S(1), false), (call(1, S(1)), S(1), true),
-                              (call(S(1), 1), S(1), true), (call(1, 2), S(1), false), (Expr(:(=), L(1), L(2)), L(1), false), (Expr(:(=), L(1), L(2)), L(2), true), (Expr(:(=), L(1), call(1, L(1))), L(1), true), (nothing, S(1), false)]
-        @test (stmt, x, BC.reads(stmt, x)) == (stmt, x, yes)
-    end
-    for (code, yes) in Any[(Any[call(1), J(S(1), 1), R(1)], true), (Any[call(1), J(S(1), 1), R(S(1))], false), (Any[call(1), J(S(1), 1), call(S(1))], false), (Any[call(1), J(S(1), 1), S(1)], false), (Any[Expr(:(=), L(1), call(1)), R(1)], false)]
-        @test (code, BC.only_condition(code, 1)) == (code, yes)
-    end
-    # the same method for the same arguments
-    result(name, ts...) = C.InferenceResult(instance(m, name, (t isa Core.Const ? Int : t for t in ts)...), Any[Core.Const(get(m, name)), ts...], falses(length(ts) + 1))
-    one = result(:hidden, K1(1), Int)
-    for (other, yes) in ((result(:hidden, K1(1), Int), true), (result(:hidden, K1(2), Int), false), (result(:varies, K1(1), Int), false))
-        @test BC.contains_result(C.InferenceResult[one], other) == yes && !BC.contains_result(C.InferenceResult[], other)
-    end
-    # the variables at the start of a block
-    for change in (v -> C.VarState(v.typ, v.ssadef, !v.undef), v -> C.VarState(Core.Const(77), v.ssadef, v.undef))
-        x, y = frames(:a_number_right)
-        live = invokelatest(BC.live_slots, x)
-        b, v = first((b, v) for b in reverse(eachindex(live)) for v in live[b] if y.bb_states[b] !== nothing)
-        vars = y.bb_states[b].vartable
-        vars[v] = change(vars[v])
-        @test !same(x, y)
-    end
-    PS(xs...) = C.PartialStruct(C.fallback_lattice, Tuple{Int,Int}, Any[xs...])
-    # two elements of the lattice
-    for x in (K1(1), Int, PS(Int, K1(1)), Any, Union{Int,Int8})
-        @test BC.same_type(x, x)
-    end
-    @test BC.same_type(PS(Int, K1(1)), PS(Int, K1(1))) && BC.same_type(Union{Int,Int8}, Union{Int8,Int})
-    for (p, q) in Any[(K1(1), K1(2)), (Int, K1(2)), (Bool, K1(true)), (Any, Int), (String, Any), (K1(1), K1(0x1)), (K1(:a), K1(:b)), (Symbol, K1(:b)), (K1(Ptr{Int}(0)), K1(Ptr{Int}(8))), (PS(Int, K1(1)), PS(Int, Int)), (Int, Union{Int,Int8})]
-        @test !BC.same_type(p, q) && !BC.same_type(q, p)
-    end
 end
 
 @testset "what is found does not depend on what was inferred before" begin
-    # The first call finds the code for the constants. It was once not looked at again, as the result is in the cache of inference
     m = make("""
-        deep(n::Int) = n <= 0 ? 0 : 1 + deep(n - 1)
-        may() = (Base.inferencebarrier(false)::Bool && throw(Base.inferencebarrier(1)); nothing)
-        hidden(m, n) = (x = [n]; try; m == 1 ? deep(n) : may(); catch; return n; end; x)
-        f(s::Symbol, n) = (x = hidden(1, n); x isa Int ? x : x[1])
         narrow(m, x) = m == 1 && x isa Signed ? 1 : 2
         g(s::Symbol, x) = narrow(1, x)
         """)
-    K = interpreter()
-    key = BC.FnKey(instance(m, :f, Symbol, Int), ((2, :a),))
-    for _ in 1:3
-        @test invokelatest(BC.infer_ir, K, key) === nothing && occursin("exception", K.why[])
-    end
     K = interpreter()
     for key in (BC.FnKey(instance(m, :g, Symbol, Integer)), BC.FnKey(instance(m, :g, Symbol, Integer), ((2, :a),)), BC.FnKey(instance(m, :g, Symbol, Integer), ((2, :b),)))
         @test invokelatest(BC.infer_ir, K, key) !== nothing && (Integer, Signed) in K.narrowed

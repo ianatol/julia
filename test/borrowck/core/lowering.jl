@@ -92,7 +92,7 @@ const LOWERING = [
     ("a new result or the argument, with a signature", [], Tuple{Vector{Int}}, "@own ret=:v f(v::Vector{Int}) = isempty(v) ? [1] : v"),
 ]
 
-# A variable that is assigned in a `try` and read after an exception. The kernel refuses this before anything is translated, see `same_in_try`. Without this rule, the solver has to be right about it
+# A variable that is assigned in a `try` and read after an exception. The kernel refuses each `try` before anything is translated, see `wrong_shape`. Without this rule, the solver has to be right about it
 const IN_TRY = [
     ("a handler uses what was replaced", [], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; w = [n]; try; w[n]; v = [2]; w[n + 1]; catch; end; v[1])"),
     ("a handler uses what was given up and replaced too late", [:use_after_move], Tuple{Int}, "@borrowck f(n::Int) = (v = [n]; w = [n]; try; drop!(v); w[n]; v = [2]; w[n + 1]; catch; end; v[1])"),
@@ -106,7 +106,7 @@ const IN_TRY = [
     else
         BC = BorrowCoreTest.CORE[]
         @testset "$what" for (what, rules, types, source) in LOWERING
-            r = own_program(source, types)
+            r = occursin("try;", source) ? BorrowCoreTest.without_shapes(() -> own_program(source, types)) : own_program(source, types)
             @test (r.status === :solved ? Symbol[] : r.status === :violations ? sort!(BorrowCoreTest.rules(r)) : r) == rules
             r.ledger === nothing && continue
             L = r.ledger
@@ -215,16 +215,11 @@ end
         for (what, rules, types, source) in IN_TRY
             @test (what, BorrowCoreTest.phrases(own_program(source, types))) == (what, [:native])
         end
-        old = "            to in live[b] && return false\n"
-        text = read(joinpath(BorrowCoreTest.COREDIR, "interface.jl"), String)
-        @test count(old, text) == 1
-        path = joinpath(mktempdir(), "interface.jl")
-        write(path, replace(text, old => ""))
-        load_core("interface.jl" => path)
-        for (what, rules, types, source) in IN_TRY
-            r = own_program(source, types)
-            @test (what, r.status === :solved ? Symbol[] : r.status === :violations ? sort!(BorrowCoreTest.rules(r)) : r) == (what, rules)
+        BorrowCoreTest.without_shapes() do
+            for (what, rules, types, source) in IN_TRY
+                r = own_program(source, types)
+                @test (what, r.status === :solved ? Symbol[] : r.status === :violations ? sort!(BorrowCoreTest.rules(r)) : r) == (what, rules)
+            end
         end
-        load_core()
     end
 end

@@ -1,11 +1,13 @@
 # All parts of the core together:
 #
-#     julia test/borrowck/core/joined.jl [--measure] [--table=audit|rows1|PATH]
+#     julia test/borrowck/core/joined.jl [--measure] [--table=audit|rows1|PATH] [--errors=K/N]
 #
 # 1. How far each safe program of stage 1 gets: the gate, the solver, `verify` and the accounting audit. A measurement, not a condition: the programs that are
 #    refused are listed here with their cause. What must hold is that no program is an internal error, and that the first and the second looks agree.
 # 2. For each rule of the audit: an error in the gate or in the lowering, and a program that the first parts would let pass with it. The audit has to find it, with
 #    this rule. Without the error the program is refused, or is a violation.
+#
+# The second part takes about 20 seconds for each error. `--errors=2/4` runs only it, for each fourth error, from the second one on, and `--errors=none` all but this part.
 #
 # With `--measure`, only the first part, with a table of all programs, and the sizes of the files.
 using Test
@@ -47,6 +49,8 @@ if "--measure" in ARGS
     exit()
 end
 
+const PART = (i = findfirst(startswith("--errors="), ARGS); i === nothing ? (1, 1) : ARGS[i] == "--errors=none" ? (1, 0) : (parse.(Int, split(ARGS[i][10:end], '/'))...,))
+if PART[2] <= 1
 @testset "all parts together" begin
     for c in vcat(PROGS, EXAMPLES, HISTORY)
         c.expect === :elsewhere && continue
@@ -86,6 +90,8 @@ end
     @test ask("@borrowck g(x::Union{Nothing,T}) where T = (Core.donotdelete(); @isdefined(T) ? 1 : 2)\n@borrowck f(i::Int) = g(nothing)") == (:accepted, [])
 end
 
+end
+
 # (rule, file, the text that is changed, the new text, call, program, a change of the table)
 const NEW = "macro new(T, args...) esc(Expr(:new, T, args...)) end\n"
 const ERRORS = [
@@ -117,8 +123,6 @@ const ERRORS = [
         "f, (Int,)", "@own trusted=because g(x::Int) = (ccall(:jl_call0, Any, (Ptr{Cvoid},), C_NULL); nothing)\n@borrowck f(x::Int) = (g(x); x)", identity),
     ("A12", "gate.jl", "trusted && stmt isa EnterNode && stmt.catch_dest != 0 && return", "false && return",
         "f, (Int,)", "@own trusted=because g(x::Int) = (try; [1][x]; catch; end; nothing)\n@borrowck f(x::Int) = (g(x); x)", identity),
-    ("A13", "interface.jl", "has_try(frame) && !(same_with_exceptions(frame, other) && same_in_try(interp, frame)) && return nothing", "",
-        "f, (Int,)", "@borrowck f(n::Int) = (y = 1; try; y = n; m = Vector{Int8}(undef, 70368744177664); y = 1; n == m[1] && throw(1); catch; return length(Vector{Int}(undef, y)); end; 0)", identity),
     ("A7", "gate.jl", "fieldname(t, i) === field && return true\n        end\n        return false", "fieldname(t, i) === field && return true\n        end\n        return true",
         "f, (Vector{Int},)", "@own v=:mut f(v::Vector{Int}) = (setfield!(v, :size, (100,)); v[50])", identity),
     ("A8", "gate.jl", "    m.purity == 0 || return NOT_READABLE_PROMISE\n", "",
@@ -143,11 +147,13 @@ const ERRORS = [
         "f, (Int,)", "@borrowck f(n::Int) = (T = Ref{DataType}(Int)[]; n isa T ? 1 : 2)", identity),
     ("A6", "gate.jl", "        u === Core.Box || u isa TypeVar && u.name === Base.Symbol(fieldname(t, i), \"_type\") || return false\n", "",
         "f, (Int,)", NEW * "struct var\"#F\" <: Function; a::Int; var\"#F\"(a) = a == 1 ? new(a) : throw(1); end\n@borrowck f(n::Int) = @new(var\"#F\", n).a", identity),
-    # a variable in a handler: another value of the same type, and the handler of the next `try`
-    ("A13", "interface.jl", "            to in live[b] && return false\n", "",
-        "f, (Int,)", "@borrowck f(n::Int) = (y = n; try; n == 2 && throw(1); y = n + 1; n == 3 && throw(1); y = n; catch; return y; end; 0)", identity),
-    ("A13", "interface.jl", "            h = gethandler(frame, h.enter_idx)\n", "            break\n",
-        "f, (Int,)", "@borrowck f(n::Int) = (y = n; try; try; y = n + 1; n == 3 && throw(1); y = n; catch; return 5; end; n == 2 && throw(1); catch; return y; end; 0)", identity),
+    # each shape of code that the compiler gets wrong
+    (("A15", "interface.jl", "    why === nothing || (interp.why[] = why; return nothing)\n    return ir\n", "    return ir\n", "f, (Int,)", source, identity) for source in (
+        "@borrowck f(n::Int) = try; [1][n]; catch; 2; end",
+        "@borrowck f(n::Int) = (local y; n > 1 && (y = n); n + 1; y)",
+        "@borrowck f(n::Int) = n > 1 ? n : n > 0",
+        "@borrowck f(n::Int) = (v = 1; for i in 1:n; v = v === 1; end; v === 1 ? 1 : 2)",
+        "@borrowck f(n::Int) = (x = Core.Intrinsics.sitofp(Float16, n); 1)"))...,
     ("A13", "interface.jl", "    isempty(native.known.lost) || return nothing\n", "",
         "f, (Int,)", "@borrowck f(n::Int) = (h = k -> (r = Ref(k); r[] * 1000); h(5) + n)", identity),
     # an error in what the gate and the audit share
@@ -162,8 +168,14 @@ function with_rows(change)
     return change === identity ? t : BC.RowTable(map(change, t.rows), t.makers, t.needs)
 end
 
+const SOME = PART[2] == 0 ? empty(ERRORS) : ERRORS[PART[1]:PART[2]:end]
 "What each part says to a program: `(the status, or the report if it is not :solved, codes of verify, codes of the audit)`"
 function looks(source::String, call::String, table)
+    # what has a `try` gets to the later parts only without the rule against it
+    return occursin("try;", source) && !SHAPES[] ? BorrowCoreTest.without_shapes(() -> _looks(source, call, table)) : _looks(source, call, table)
+end
+const SHAPES = Ref(false)
+function _looks(source::String, call::String, table)
     mi = load_case(Case("joined", :may, 1, call, Symbol[], "", source))
     r = run_check(mi, table; upto=:solve)
     r.status === :solved || return r, String[], String[]
@@ -173,24 +185,27 @@ function looks(source::String, call::String, table)
 end
 
 @testset "errors that the audit finds" begin
-    for (rule, file, old, new, call, source, change) in ERRORS
+    for (rule, file, old, new, call, source, change) in SOME
+        SHAPES[] = rule == "A15"
         r = looks(source, call, invokelatest(with_rows, change))[1]
         @test r isa Report && r.status in (:refused, :violations)
     end
-    for (rule, file, old, new, call, source, change) in ERRORS
+    for (rule, file, old, new, call, source, change) in SOME
         text = read(joinpath(BorrowCoreTest.COREDIR, file), String)
         @test (rule, count(old, text)) == (rule, 1)
         path = joinpath(mktempdir(), file)
         write(path, replace(text, old => new))
         load_core(file => path)
+        SHAPES[] = rule == "A15"
         status, verify, audit = looks(source, call, invokelatest(with_rows, change))
         println(rpad(rule, 4), " ", rpad(file, 10), " verify: ", rpad(isempty(verify) ? "nothing" : join(verify, ' '), 10), " audit: ", join(audit, ' '))
         @test (rule, status, rule in audit) == (rule, :solved, true)
     end
-    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:14
+    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:15
     load_core()
 end
 
+if PART[1] == 1
 # Somebody replaces the method that `M.x` calls. This is last, as much has to be compiled again after it
 @testset "another method for the fields of modules" begin
     source = "@borrowck f(i::Int) = (Base.identity; i)"
@@ -209,4 +224,5 @@ end
         wrong ? (@test r[1] === :solved && "A1" in r[3]) : (@test r[1] isa Report && BorrowCoreTest.phrases(r[1]) == [:no_method])
     end
     load_core()
+end
 end

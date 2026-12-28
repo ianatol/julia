@@ -13,11 +13,11 @@ using ..Compiler:
     AbstractInterpreter, BasicBlock, BckCodeCache, CFG, CachedMethodTable, Const, IRCode, IR_FLAG_INBOUNDS,
     IR_FLAGS_REMOVABLE, InferenceCache, InferenceParams, InferenceResult, InferenceState, InternalCodeCache,
     InternalMethodTable, MethodMatch, OptimizationParams, OptimizationState, WorldRange,
-    AbstractEvalBasicStatementResult, AbsIntState, ArgInfo, Conditional, Effects, Future, RTEffects, StatementState, VarTable,
+    AbsIntState, ArgInfo, Conditional, Effects, Future, RTEffects, StatementState, VarTable,
     abstract_eval_value, TryCatchFrame, block_for_inst, frame_parent, gethandler, ignorelimited, instanceof_tfunc, widenslotwrapper,
     InferenceProof, IRInterpretationState, InvokeCall, MethodCallResult, StmtInfo,
     argextype, compact!, find_free_typevars, method_table, run_passes_ipo_safe, singleton_type, specialize_method,
-    typeinf, typeinf_frame, typeintersect, uniontypes, widenconst, _uncompressed_ir
+    findall, MethodLookupResult, typeinf, typeinf_frame, typeintersect, uniontypes, widenconst, _uncompressed_ir
 
 # Is this a module of Julia itself? The compiler is one with a root of its own. The standard libraries are not
 is_julia_module(mod::Module) = (root = moduleroot(mod); root === Core || root === Base || root === moduleroot(Compiler))
@@ -621,9 +621,7 @@ struct KernelInterpreter <: AbstractInterpreter
     codes::IdDict{MethodInstance,CodeInstance}
     inf_params::InferenceParams
     opt_params::OptimizationParams
-    native::Union{Nothing,KernelInterpreter}    # the same, but with the idea that the compiler has of exceptions. This one has `nothing` here
-    tried::Vector{InferenceResult}              # what `infer_ir` inferred for the constants of a call, with a statement in a `try`
-    states::IdDict{InferenceResult,Vector{Any}} # for each statement in a `try` that `infer_ir` saw: what is known of the variables before it
+    native::Union{Nothing,KernelInterpreter}    # the same, but it stands for the compiler, which may run a call or look at its optimised code: see `known`. This one has `nothing` here
     why::RefValue{String}                       # if `infer_ir` gave nothing: why inference can be wrong about the code, or "" if it had no result
     sources::IdDict{Method,Tuple{Bool,Bool}}    # what `look_at_source` found
     narrowed::Vector{Tuple{Any,Any}}            # what `infer_ir` saw of tests whose result inference takes from an intersection, see `Compiler.abstract_call_builtin` below
@@ -631,7 +629,7 @@ struct KernelInterpreter <: AbstractInterpreter
 end
 function KernelInterpreter(world::UInt, native::Bool=false)
     return KernelInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), IdDict{MethodInstance,CodeInstance}(), InferenceParams(),
-        OptimizationParams(), native ? nothing : KernelInterpreter(world, true), InferenceResult[], IdDict{InferenceResult,Vector{Any}}(), RefValue(""), IdDict{Method,Tuple{Bool,Bool}}(), Tuple{Any,Any}[], Evaluated())
+        OptimizationParams(), native ? nothing : KernelInterpreter(world, true), RefValue(""), IdDict{Method,Tuple{Bool,Bool}}(), Tuple{Any,Any}[], Evaluated())
 end
 Compiler.InferenceParams(interp::KernelInterpreter) = interp.inf_params
 Compiler.OptimizationParams(interp::KernelInterpreter) = interp.opt_params
@@ -660,33 +658,6 @@ function in_body(sv::InferenceState)
         up isa InferenceState || return false
         sv = up
     end
-end
-
-# Any statement in a `try` can throw anything. The compiler has another idea: it leaves out what it does not model (a stack overflow, an interrupt, no memory), and does not look at
-# a handler, or at a branch in it, if nothing that it knows of leads there. `same_with_exceptions` says if this makes a difference
-function Compiler.abstract_eval_basic_statement(interp::KernelInterpreter, @nospecialize(stmt), sstate::StatementState, sv::InferenceState,
-                                                result::Union{Nothing,Future{RTEffects}})
-    r = invoke(Compiler.abstract_eval_basic_statement, Tuple{AbstractInterpreter,Any,StatementState,InferenceState,Union{Nothing,Future{RTEffects}}},
-        interp, stmt, sstate, sv, result)
-    r isa Future && return r
-    gethandler(sv) === nothing && return r
-    sv.result.overridden_by_const === nothing || contains_result(interp.tried, sv.result) || push!(interp.tried, sv.result)
-    interp.native === nothing && return r
-    sstate.vtypes === nothing || (get!(() -> Any[nothing for _ in sv.src.code], interp.states, sv.result)[sv.currpc] = copy(sstate.vtypes))
-    return AbstractEvalBasicStatementResult(r.rt, Any, Effects(), r.changes, r.refinements, r.currsaw_latestworld)
-end
-
-# Is the same method for the same arguments there already?
-function contains_result(rs::Vector{InferenceResult}, r::InferenceResult)
-    for x in rs
-        x.linfo === r.linfo && length(x.argtypes) == length(r.argtypes) || continue
-        same = true
-        for i = 1:length(x.argtypes)
-            same &= same_type(x.argtypes[i], r.argtypes[i])
-        end
-        same && return true
-    end
-    return false
 end
 
 # `isa`, `typeassert`, `===` and `new` give a value a smaller type than it had: inference takes the intersection of two types, which is not always right. So this writes down
@@ -972,6 +943,115 @@ end
 # The code of the checker   #
 #############################
 
+# Shapes of code that the compiler is known to get wrong. Nothing here tries to find out if it does so in the case at hand: other mistakes of the same kind are likely, so the whole shape is
+# refused, wherever it stands, also in code of Julia that a program only reaches. `nothing` or a text. The audit has its own version, `account_shape`.
+#
+# 1. A `try`. Inference, the optimiser and the code generator all have wrong ideas of what can be thrown, of what a variable is then, and of the code that follows. (`tries` is the answer of
+#    `has_try` for the source, as a `try` that inference takes for dead is gone in `ir`.)
+# 2. A variable without a value on some way: the code generator gives it any value, or none, where one is read or copied.
+# 3. A variable that is a `Bool` or something else. The optimiser replaces a test like `v isa T` by a variable of its own, and loses a value of it if the result of the test gets into `v` again.
+#    (`true` and `false` as they are written in the source are no result of a test.)
+# 4. A `DataType`, `UnionAll` or `Union` of which it is not known which one it is, as an argument of a method: `T` in `f(::T, ::T) where T` is another one for the types `Int` and `Real`
+#    than inference says. Builtin functions such as `===` have no such `T`, nor has a method without type parameters. (The gate looks up the same calls, and these lookups are evidence.)
+# 5. An intrinsic function for a `Float16` or `BFloat16`, for which there is code in the runtime that gives other bits than the native one.
+const SHAPE_TRY   = "a `try`, and the compiler can be wrong about what happens after an exception"
+const SHAPE_UNSET = "a variable that has no value on some way to where it is used"
+const SHAPE_BOOL  = "a variable or result that is a `Bool` or something else, and the compiler can mix up its values"
+const SHAPE_KIND  = "a call with a type of which it is not known which one it is"
+const SHAPE_HALF  = "arithmetic with a number of 16 bits, whose result depends on how it is compiled"
+
+function wrong_shape(interp::KernelInterpreter, tries::Bool, ir::IRCode)
+    tries && return SHAPE_TRY
+    tested = others = false         # is there a `return` with a `Bool` that is not a constant, and one with something else?
+    for i = 1:length(ir.stmts)
+        stmt = ir.stmts[i][:stmt]
+        if stmt isa PhiNode
+            length(stmt.values) == length(stmt.edges) == number_of_ways(ir, i) || return SHAPE_UNSET
+            for k = 1:length(stmt.values)
+                isassigned(stmt.values, k) || return SHAPE_UNSET
+                is_computed(stmt.values[k]) && widenconst(argextype(stmt.values[k], ir)) === Bool && widenconst(ir.stmts[i][:type]) !== Bool && return SHAPE_BOOL
+            end
+        elseif stmt isa ReturnNode && Core.isdefined(stmt, :val)
+            t = widenconst(argextype(stmt.val, ir))
+            t === Union{} && continue
+            tested |= t === Bool && is_computed(stmt.val)
+            others |= t !== Bool
+            tested && others && return SHAPE_BOOL
+        elseif isexpr(stmt, :throw_undef_if_not) || isexpr(stmt, :isdefined) && !isexpr(stmt.args[1], :static_parameter)
+            return SHAPE_UNSET
+        elseif isexpr(stmt, :call)
+            f = singleton_type(argextype(stmt.args[1], ir))
+            if f isa IntrinsicFunction
+                is_half(ir.stmts[i][:type]) && return SHAPE_HALF
+                for x in stmt.args
+                    is_half(argextype(x, ir)) && return SHAPE_HALF
+                end
+            elseif !(f isa Builtin) || f === Core._apply_iterate
+                passes_kind(ir, stmt) && !no_parameters(interp, ir, stmt) && return SHAPE_KIND
+            end
+        end
+    end
+    return nothing
+end
+
+# (Inference puts what it takes for dead into a `Const`)
+function has_try(src::CodeInfo)
+    for stmt in src.code
+        (stmt isa Const ? stmt.val : stmt) isa EnterNode && return true
+    end
+    return false
+end
+# Can an argument be a type of which only the kind is known? The elements of `x...` are arguments too. They are known for a tuple, an array and a `Memory`
+function passes_kind(ir::IRCode, call::Expr)
+    splat = singleton_type(argextype(call.args[1], ir)) === Core._apply_iterate
+    for i = 1:length(call.args)
+        t = argextype(call.args[i], ir)
+        is_unknown_kind(t) && return true
+        T = widenconst(t)
+        splat && i > 3 && !(T <: Tuple) || continue
+        T <: Union{Array,Memory} && T isa DataType || return true
+        is_unknown_kind(eltype(T)) && return true
+    end
+    return false
+end
+# Is it known which methods this call can reach, and has none of them a type parameter?
+function no_parameters(interp::KernelInterpreter, ir::IRCode, call::Expr)
+    ops = call_operands(ir, call, true)
+    # (for `f(x...)` with elements that are not known: each method that `f` has)
+    sig = ops !== nothing ? Tuple{Any[widenconst(o.type) for o in ops]...} :
+        length(call.args) >= 3 ? Tuple{widenconst(argextype(call.args[3], ir)),Vararg{Any}} : return false
+    r = findall(sig, interp.method_table; limit=4)
+    r isa MethodLookupResult && !isempty(r.matches) || return false
+    for m in r.matches
+        (m::MethodMatch).method.sig isa DataType || return false
+    end
+    return true
+end
+is_computed(@nospecialize(x)) = x isa SSAValue || x isa Argument
+is_half(@nospecialize(t)) = (t = widenconst(t); t === Float16 || t === Core.BFloat16)
+function number_of_ways(ir::IRCode, i::Int)
+    return length(ir.cfg.blocks[Compiler.block_for_inst(ir, i)].preds)
+end
+function is_unknown_kind(@nospecialize(t))
+    t isa Const && return false
+    t isa TypeofVararg && return is_unknown_kind(Base.unwrapva(t))
+    if t isa Compiler.PartialStruct
+        for f in t.fields
+            is_unknown_kind(f) && return true
+        end
+        return false
+    end
+    t = widenconst(t)
+    t isa UnionAll && return is_unknown_kind(unwrap_unionall(t))
+    t isa Union && return is_unknown_kind(t.a) || is_unknown_kind(t.b)
+    (t === DataType || t === UnionAll || t === Union) && return true
+    t isa DataType && t.name === Tuple.name || return false
+    for p in t.parameters
+        is_unknown_kind(p isa TypeVar ? p.ub : p) && return true
+    end
+    return false
+end
+
 # The code of `key`: after inference and conversion to SSA form, with every call that the source has and that can be reached.
 # Two interpreters give the same statements with the same numbers. `nothing` if inference gave no result, if it threw an error, which it
 # does for some code that lowering never makes, or if it can be wrong about this code. `interp.why[]` has the reason of the last one.
@@ -1001,25 +1081,14 @@ function infer_ir_or_throw(interp::KernelInterpreter, key::FnKey)
     frame = infer_frame(interp, key)
     frame === nothing && return nothing
     general === nothing || Compiler.:⊑(widenslotwrapper(frame.bestguess), widenslotwrapper(general.bestguess)) || return nothing
-    interp.why[] = "what is done after an exception can depend on one that the compiler does not expect"
     native = interp.native::KernelInterpreter
     forget!(native)
     other = infer_frame(native, key)
     other === nothing && return nothing
-    # (without a `try` there is nothing to compare, and some objects are made again each time)
-    has_try(frame) && !(same_with_exceptions(frame, other) && same_in_try(interp, frame)) && return nothing
-    # The compiler may use the code that it infers for the constants of a call instead of that for all values. So the same has to hold for it
-    done = 0
-    while done < length(native.tried)
-        done += 1
-        done <= MAX_TRIED || return nothing
-        x = native.tried[done]
-        a, b = infer_again(interp, x), infer_again(native, x)
-        a !== nothing && b !== nothing && same_with_exceptions(a, b) && same_in_try(interp, a) || return nothing
-    end
     interp.why[] = "the compiler can run a function while it compiles, and then knows more than the check"
     isempty(native.known.lost) || return nothing
     interp.why[] = ""
+    tries = has_try(frame.src)          # the passes change this source
     opt = OptimizationState(frame, interp)
     ir = run_passes_ipo_safe(opt.src, opt, "CC: SLOT2REG")
     # `compact!` would drop calls that inference calls removable
@@ -1027,17 +1096,10 @@ function infer_ir_or_throw(interp::KernelInterpreter, key::FnKey)
     for i = 1:length(flags)
         flags[i] &= ~IR_FLAGS_REMOVABLE
     end
-    return compact!(ir)
-end
-
-const MAX_TRIED = 200
-
-function has_try(frame::InferenceState)
-    for stmt in frame.src.code
-        stmt = stmt isa Const ? stmt.val : stmt     # (one that is never reached)
-        stmt isa EnterNode && stmt.catch_dest != 0 && return true
-    end
-    return false
+    ir = compact!(ir)
+    why = wrong_shape(interp, tries, ir)
+    why === nothing || (interp.why[] = why; return nothing)
+    return ir
 end
 
 # What was inferred for the constants of a call is only looked at when it is inferred, and would else be found again
@@ -1045,17 +1107,8 @@ function forget!(interp::KernelInterpreter)
     empty!(interp.inf_cache.results)
     empty!(interp.inf_cache.index)
     empty!(interp.narrowed)
-    empty!(interp.tried)
-    empty!(interp.states)
     forget!(interp.known)
     return nothing
-end
-
-function infer_again(interp::KernelInterpreter, x::InferenceResult)
-    frame = InferenceState(InferenceResult(x.linfo, copy(x.argtypes), copy(x.overridden_by_const::BitVector)), :no, interp)
-    frame === nothing && return nothing
-    typeinf(interp, frame)
-    return Compiler.is_inferred(frame) ? frame : nothing
 end
 
 function infer_frame(interp::KernelInterpreter, key::FnKey)
@@ -1077,152 +1130,6 @@ function infer_frame(interp::KernelInterpreter, key::FnKey)
         typeinf(interp, frame)
         return Compiler.is_inferred(frame) ? frame : nothing
     end
-end
-
-# The same element of the lattice
-same_type(@nospecialize(a), @nospecialize(b)) = a === b || Compiler.:⊑(a, b) && Compiler.:⊑(b, a)
-
-# Does the compiler know the same about a body as `frame`, in which each statement of a `try` can throw anything? If not, its code can go on with a wrong value after an exception that it
-# did not expect. A number matters as much as a type: the compiler puts it into some uses of a variable, and others have the value that the variable has. So does a handler that it leaves
-# out: what it does is then not done, and the exception goes on. The exception itself can have another type, if it is only tested to choose a branch
-function same_with_exceptions(frame::InferenceState, native::InferenceState)
-    code = frame.src.code
-    length(native.src.code) == length(code) || return false
-    same_type(widenslotwrapper(frame.bestguess), widenslotwrapper(native.bestguess)) || return false
-    values, slots = BitSet(), BitSet()              # those that hold the exception, if its type is another one
-    held(@nospecialize x) = x isa SSAValue ? x.id in values : x isa SlotNumber && x.id in slots
-    more = true
-    while more
-        more = false
-        for i = 1:length(code)
-            i in native.unreachable && continue
-            stmt = code[i]
-            lhs = isexpr(stmt, :(=)) ? stmt.args[1] : nothing
-            lhs === nothing || (stmt = stmt.args[2])
-            held(stmt) || isexpr(stmt, :the_exception) && !same_type(frame.src.ssavaluetypes[i], native.src.ssavaluetypes[i]) || continue
-            i in values || (more = true)
-            push!(values, i)
-            lhs isa SlotNumber && !(lhs.id in slots) && (more = true; push!(slots, lhs.id))
-        end
-    end
-    for i = 1:length(code)
-        stmt = code[i]
-        if stmt isa EnterNode && stmt.catch_dest != 0 && !(i in frame.unreachable)
-            (stmt.catch_dest in frame.unreachable || !(i in native.unreachable) && stmt.catch_dest in native.unreachable) && return false
-        end
-        i in native.unreachable && continue
-        i in frame.unreachable && return false
-        i in values && continue
-        isexpr(stmt, :(=)) && (stmt = stmt.args[2])
-        tests = false
-        if stmt isa ReturnNode
-            isdefined(stmt, :val) && held(stmt.val) && return false
-        elseif stmt isa Expr
-            for k = 1:length(stmt.args)
-                held(stmt.args[k]) || continue
-                f = k == 2 && stmt.head === :call ? stmt.args[1] : nothing
-                f = f isa SSAValue ? singleton_type(frame.src.ssavaluetypes[f.id]) : f isa GlobalRef ? singleton_type(argextype(f, frame.src, frame.sptypes)) : f
-                f === isa || f === throw || f === rethrow || return false
-                tests |= f === isa
-            end
-        end
-        same_type(frame.src.ssavaluetypes[i], native.src.ssavaluetypes[i]) || tests && only_condition(code, i) || return false
-    end
-    # what is known of each variable that is read later, at the start of each block. In the block it only depends on the statements
-    live = live_slots(frame)
-    for b = 1:length(live)
-        y = native.bb_states[b]
-        y === nothing && continue
-        x = frame.bb_states[b]
-        x === nothing && return false
-        for v in live[b]
-            v in slots && continue
-            p, q = x.vartable[v], y.vartable[v]
-            p.undef === q.undef && same_type(p.typ, q.typ) || return false
-            for w in live[b]
-                (x.aliases[w] == v) === (y.aliases[w] == v) || return false
-            end
-        end
-    end
-    return true
-end
-
-# For a variable that is read after an exception, the compiler has the types of all places in the `try` where it thinks that something can throw. Which ones these are depends on what it finds out
-# about each call, and nobody else knows it exactly. So such a variable is not assigned in the `try`, and what is known of it has to be the same everywhere there: then it does not matter.
-# If the compiler leaves out a handler, the exception goes on to the next one, so this is about each `try` around a statement
-function same_in_try(interp::KernelInterpreter, frame::InferenceState)
-    states = get(interp.states, frame.result, nothing)
-    states === nothing && return true       # there is no `try`
-    live = live_slots(frame)
-    for i = 1:length(states)
-        now = states[i]
-        now === nothing && continue
-        stmt = frame.src.code[i]
-        to = stmt isa NewvarNode ? stmt.slot.id : isexpr(stmt, :(=)) && stmt.args[1] isa SlotNumber ? stmt.args[1].id : 0
-        h = gethandler(frame, i)
-        while h !== nothing
-            enter = frame.src.code[h.enter_idx]::EnterNode
-            enter.catch_dest == 0 && return false       # a scope in a `try`
-            b = block_for_inst(frame.cfg, enter.catch_dest)
-            after = frame.bb_states[b]
-            after === nothing && return false
-            to in live[b] && return false
-            for v in live[b]
-                x, y = now[v], after.vartable[v]
-                x.undef === y.undef && same_type(widenslotwrapper(ignorelimited(x.typ)), y.typ) || return false
-            end
-            h = gethandler(frame, h.enter_idx)
-        end
-    end
-    return true
-end
-
-# Is the value of this statement only the condition of jumps?
-function only_condition(code::Vector{Any}, i::Int)
-    isexpr(code[i], :(=)) && return false
-    for stmt in code
-        stmt isa GotoIfNot && stmt.cond === SSAValue(i) && continue
-        reads(stmt, SSAValue(i)) && return false
-    end
-    return true
-end
-function reads(@nospecialize(stmt), @nospecialize(x))
-    stmt === x && return true
-    stmt isa ReturnNode && return Core.isdefined(stmt, :val) && stmt.val === x
-    stmt isa GotoIfNot && return stmt.cond === x
-    stmt isa Expr || return false
-    for k = (stmt.head === :(=) ? 2 : 1):length(stmt.args)
-        reads(stmt.args[k], x) && return true
-    end
-    return false
-end
-
-# The variables that can be read after the start of each block before they are assigned again. (Those that only a handler reads are found where the handler starts)
-function live_slots(frame::InferenceState)
-    code, blocks, n = frame.src.code, frame.cfg.blocks, length(frame.src.slotnames)
-    live = BitSet[BitSet() for _ = 1:length(blocks)]
-    more = true
-    while more
-        more = false
-        for b = length(blocks):-1:1
-            now = BitSet()
-            for s in blocks[b].succs
-                union!(now, live[s])
-            end
-            for i = last(blocks[b].stmts):-1:first(blocks[b].stmts)
-                stmt = code[i]
-                isexpr(stmt, :(=)) && stmt.args[1] isa SlotNumber && delete!(now, stmt.args[1].id)
-                stmt isa NewvarNode && delete!(now, stmt.slot.id)
-                for v = 1:n
-                    v in now || reads(stmt, SlotNumber(v)) && push!(now, v)
-                end
-            end
-            now == live[b] && continue
-            live[b] = now
-            more = true
-        end
-    end
-    return live
 end
 
 ##############

@@ -311,6 +311,7 @@ const PROGS = Case[
 
 # Not accepted, although the plan counts them for stage 1: the phrase of the refusal, and the cause. See interface.md, "Known refusals"
 const KNOWN_REFUSALS = Dict(
+    "s_try" => (:native, "it has a `try`, and the compiler can be wrong about what happens after an exception"),
     "s_zip" => (:signature, "`zip(v, w)` puts both arrays into one object that is the result of a call, so `v` and `w` are linked"))
 # The same for the audited records only. With the test data of rows1.jl these programs are accepted
 const AUDIT_REFUSALS = Dict(

@@ -20,6 +20,7 @@
 # A9    each statement has the operations that it should have
 # A11   the operations of a statement are about the values that the statement has as operands
 # A14   no value is a pointer or has one in it, and the type of a test is known
+# A15   no code has a shape that the compiler is known to get wrong, such as a `try`
 # A12   no code that the compiler makes for more types than those of the call depends on a type that it does not know. Below a trusted method, no method of the program has a
 #       promise about its effects, no promise of Julia speaks for code of the program, each call is known, and there is no `try`
 # A13   the type of each statement follows from those of its operands, and the code has everything that can run (typecheck.jl)
@@ -260,6 +261,8 @@ function account_types!(w::AccountWalk)
     end
     for nd in w.types.order
         key = nd.key
+        shape = nd.src isa CodeInfo && nd.ir isa IRCode ? account_shape(w, nd.src, nd.ir) : ""
+        isempty(shape) || account_fail!(w, 0, "A15", str(shape, ", in ", key.mi))
         exact = isdispatchtuple(key.mi.specTypes) && key.known === ()
         # Code of a program, of a row and of what a row or a trusted method calls: all that runs is of one of these instances
         (key.native || exact) && !haskey(w.types.given, key) || continue
@@ -387,6 +390,111 @@ function account_body!(w::AccountWalk, fn::KFn)
     end
     c === nothing || account_flow!(w, c, ir)
     return nothing
+end
+
+# A15: no code that can run, of the program or of Julia, and no native code for it, has a shape that the compiler gets wrong. This does not ask if it is wrong here. It was written after
+# `wrong_shape` of interface.jl, which is what the kernel asks, but asks in another way: it goes from the values to their uses.
+function account_shape(w::AccountWalk, src::CodeInfo, ir::IRCode)
+    any_try = false
+    for x in src.code
+        any_try |= (x isa Const ? x.val : x) isa EnterNode
+    end
+    any_try && return "a `try`"
+    results = Any[]
+    for block in ir.cfg.blocks, i in block.stmts
+        x = ir.stmts.stmt[i]
+        T = widenconst(ir.stmts.type[i])
+        if x isa PhiNode
+            # each way into the block has to bring a value, and there is no other way
+            for from in block.preds
+                k = 0
+                for j = 1:length(x.edges)
+                    x.edges[j] == from && isassigned(x.values, j) && (k = j)
+                end
+                k == 0 && return "a variable that may have no value"
+                account_bools(Any[x.values[k]], ir, T) || return "a variable that is not always a `Bool`"
+            end
+            length(x.edges) == length(block.preds) || return "a variable with values from nowhere"
+        elseif x isa Union{EnterNode,PhiCNode,UpsilonNode} || isexpr(x, :the_exception) || isexpr(x, :leave) || isexpr(x, :pop_exception)
+            return "a `try`"
+        elseif isexpr(x, :throw_undef_if_not)
+            return "a variable that may have no value"
+        elseif isexpr(x, :isdefined)
+            isexpr(x.args[1], :static_parameter) || return "a variable that may have no value"
+        elseif x isa ReturnNode
+            isdefined(x, :val) && push!(results, x.val)
+        elseif isexpr(x, :call)
+            f = singleton_type(argextype(x.args[1], ir))
+            for a in x.args
+                t = argextype(a, ir)
+                f isa IntrinsicFunction && (account_16_bits(T) || account_16_bits(widenconst(t))) && return "arithmetic with 16 bits"
+            end
+            f isa Builtin && f !== Core._apply_iterate && continue
+            account_kinds(ir, x) || account_simple_methods(w, ir, x) || return "an argument that is a type, of which only the kind is known"
+        end
+    end
+    return account_bools(results, ir, Union{}) ? "" : "a result that is not always a `Bool`"
+end
+# Are all arguments, and the elements of all `x...`, something of which inference has the right type?
+function account_kinds(ir::IRCode, call::Expr)
+    n = singleton_type(argextype(call.args[1], ir)) === Core._apply_iterate ? 3 : length(call.args)     # after this, only elements
+    for (k, a) in enumerate(call.args)
+        t = argextype(a, ir)
+        account_kind(t) && return false
+        k <= n && continue
+        T = widenconst(t)
+        T <: Tuple && continue
+        # nobody follows what other objects give as elements
+        T isa DataType && (T <: Array || T <: Memory) && !account_kind(eltype(T)) || return false
+    end
+    return true
+end
+# What inference says about such an argument only matters if a method has a type parameter
+function account_simple_methods(w::AccountWalk, ir::IRCode, call::Expr)
+    ops = account_operands(ir, call, true)
+    if ops === nothing
+        # the elements of `x...` are not known, so this can be any method of the function
+        length(call.args) < 3 && return false
+        ms = account_lookup(w, Any[widenconst(argextype(call.args[3], ir)), Vararg{Any}])
+    else
+        ms = account_lookup(w, account_types(ops))
+    end
+    ms === nothing && return false
+    for m in ms
+        m.method.sig isa UnionAll && return false
+    end
+    return !isempty(ms)
+end
+# These values, and one of the type `T`, are all a `Bool`, or none of them is one that was computed: a `Bool` in the source is not the result of a test
+function account_bools(xs::Vector{Any}, ir::IRCode, @nospecialize(T))
+    computed, all = false, T <: Bool
+    for x in xs
+        t = widenconst(argextype(x, ir))
+        all &= t <: Bool
+        t === Bool && (computed |= x isa Union{SSAValue,Argument})
+    end
+    return all || !computed
+end
+account_16_bits(@nospecialize(t)) = t isa DataType && isprimitivetype(t) && t <: AbstractFloat && Core.sizeof(t) == 2
+# Can this be a `DataType`, `UnionAll` or `Union`, or a tuple with one, of which it is not known which one it is? (Larger types as `Any` are no such claim, and `Type{X}` is a matter of `account_unsure`)
+function account_kind(@nospecialize(t))
+    t isa Const && return false
+    if t isa PartialStruct
+        for f in t.fields
+            account_kind(f) && return true
+        end
+        return false
+    end
+    t = unwrapva(t)
+    t = t isa TypeVar ? t.ub : widenconst(t)
+    for u in uniontypes(unwrap_unionall(t))
+        (u === DataType || u === UnionAll || u === Union) && return true
+        u isa DataType && u.name === Tuple.name || continue
+        for p in u.parameters
+            account_kind(p) && return true
+        end
+    end
+    return false
 end
 
 # A14: nobody knows how long a pointer is valid

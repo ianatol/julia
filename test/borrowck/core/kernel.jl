@@ -430,8 +430,9 @@ remove_comparisons() = foreach(m -> m.module in (Core, Base) || Base.delete_meth
         calls = !occursin("ARG", call) ? (call, call) : what == "types of a row" ? ("f, (Vector{Int},)", "f, (Array{Int,3},)") : ("f, (Vector{Int},)", "f, (Vector{T},)")
         startswith(call, "f, (S") && (calls = (call, call))
         @testset "$what" begin
-            @test verdict(right, calls[1]) == Symbol[]
-            @test phrase in verdict(what == "`return_type`" ? "f() = Base.Compiler.return_type(+, Tuple{Int,Int})\nconst R = Base.Compiler.return_type\nf() = R(+, Tuple{Int,Int})" : wrong, calls[2])
+            shaped(f) = occursin("try", right) ? BorrowCoreTest.without_shapes(f) : f()
+            @test shaped(() -> verdict(right, calls[1])) == Symbol[]
+            @test phrase in shaped(() -> verdict(what == "`return_type`" ? "f() = Base.Compiler.return_type(+, Tuple{Int,Int})\nconst R = Base.Compiler.return_type\nf() = R(+, Tuple{Int,Int})" : wrong, calls[2]))
         end
     end
     remove_comparisons()
@@ -485,11 +486,11 @@ remove_comparisons() = foreach(m -> m.module in (Core, Base) || Base.delete_meth
         # C functions
         re = "f(n::Int) = try; n == 5 && throw(n); n; catch; rethrow(); end"
         name = "(:jl_rethrow,)"
-        @test verdict(re, n; table=change_row(15; foreign=[(name, false)])) == []
-        @test verdict(re, n; table=change_row(15; foreign=[("jl_rethrow", false)])) == []
-        @test verdict(re, n; table=change_row(15; foreign=[(name, true)])) == [:closure]
-        @test verdict(re, n; table=change_row(15; foreign=[("jl_throw", false)])) == [:closure]
-        @test verdict(re, n; table=change_row(15; foreign=Tuple{String,Bool}[])) == [:closure]
+        @test BorrowCoreTest.without_shapes(() -> verdict(re, n; table=change_row(15; foreign=[(name, false)]))) == []
+        @test BorrowCoreTest.without_shapes(() -> verdict(re, n; table=change_row(15; foreign=[("jl_rethrow", false)]))) == []
+        @test BorrowCoreTest.without_shapes(() -> verdict(re, n; table=change_row(15; foreign=[(name, true)]))) == [:closure]
+        @test BorrowCoreTest.without_shapes(() -> verdict(re, n; table=change_row(15; foreign=[("jl_throw", false)]))) == [:closure]
+        @test BorrowCoreTest.without_shapes(() -> verdict(re, n; table=change_row(15; foreign=Tuple{String,Bool}[]))) == [:closure]
         # every method of the tuple `f(x...)` in it is followed
         two = "f(n::Int) = Matrix{Int}(undef, n, n)"
         @test verdict(two, n) == []
@@ -690,6 +691,8 @@ end
         ps = BorrowCoreTest.phrases(r)
         if c.id == "bounds"
             @test (c.id, ps) == (c.id, [:bounds])
+        elseif c.id == "s_try"
+            @test (c.id, ps) == (c.id, [:native])
         elseif c.stage == 1
             @test (c.id, ps) == (c.id, [])
             n += isempty(ps)
@@ -810,7 +813,7 @@ end
     # the size of a constant that is not a type and not plain
     @test phrase_of(ask_call(Core.sizeof, Any[K("text")])) === :builtin && !is_refused(ask_call(Core.sizeof, Any[K(Int)]))
     # the exception as the operand of `isa` without a type
-    @test :builtin in verdict("f(n::Int) = try; n == 5 && throw(n); 1; catch e; isa(e); 2; end", "f, (Int,)")
+    @test :builtin in BorrowCoreTest.without_shapes(() -> verdict("f(n::Int) = try; n == 5 && throw(n); 1; catch e; isa(e); 2; end", "f, (Int,)"))
 end
 
 @testset "audited code" begin
@@ -831,7 +834,7 @@ end
     @test verdict("f(v::Vector{Bool}) = v[1]", "f, (Vector{Bool},)"; table=change_row(3; premises=Tuple{UInt8,Int}[(BC.P_ANY_BITS, 2)])) == [:premise]
     @test !BC.premise_ok(small_fn(Any[], Any[]), 1, Any[Core.TypeEgal{Vector}], BC.P_ANY_BITS, 1)
     again = "f(n::Int) = try; n == 5 && throw(n); n; catch; rethrow(); end"
-    @test verdict(again, "f, (Int,)"; table=change_row(15; premises=Tuple{UInt8,Int}[(0x77, 1)])) == [:premise]
+    @test BorrowCoreTest.without_shapes(() -> verdict(again, "f, (Int,)"; table=change_row(15; premises=Tuple{UInt8,Int}[(0x77, 1)]))) == [:premise]
     # Methods of a test with a row for `g`, and `h` below it
     function below(source)
         mod = Module(:KernelBelow)

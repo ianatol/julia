@@ -17,7 +17,7 @@ const BA = BorrowAudit
 
 define(code) = Base.include_string(Base, code, "bckrecords.jl")
 const ROOT = "function _bckr_root(a::Vector{T}, i::Int) where T\n    @boundscheck _bckr_check(a, i)\n    return Core.memoryrefget(Core.memoryrefnew(a.ref, i, false), :not_atomic, false)\nend"
-const CHECK = "Base.@assume_effects :nothrow function _bckr_check(a, i::Int)\n    return i > _bckr_limit && ccall(:jl_breakpoint, Cvoid, (Any,), a)\nend"
+const CHECK = "Base.@assume_effects :nothrow function _bckr_check(a, i::Int)\n    return i > _bckr_limit ? ccall(:jl_breakpoint, Cvoid, (Any,), a) : nothing\nend"
 const LIMIT = "const _bckr_limit = 7"
 const OUTER = "_bckr_outer(a::Vector{Int}) = _bckr_root(a, 1)"
 # Deleting a method brings back the one that it had replaced

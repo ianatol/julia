@@ -327,10 +327,8 @@ end
         meets(@nospecialize(a), @nospecialize(b), @nospecialize(r)) = true
         parameters_known(mi::MethodInstance) = true
         lowered(src::CodeInfo) = true
-        same_with_exceptions(frame::InferenceState, native::InferenceState) = true
-        function Compiler.abstract_eval_basic_statement(interp::KernelInterpreter, @nospecialize(stmt), sstate::StatementState, sv::InferenceState, result::Union{Nothing,Future{RTEffects}})
-            invoke(Compiler.abstract_eval_basic_statement, Tuple{AbstractInterpreter,Any,StatementState,InferenceState,Union{Nothing,Future{RTEffects}}}, interp, stmt, sstate, sv, result)
-        end
+        wrong_shape(interp::KernelInterpreter, tries::Bool, ir::IRCode) = nothing
+        account_shape(w::AccountWalk, src::CodeInfo, ir::IRCode) = ""
     end)
     found = IdDict{Any,Any}()
     second() = Core.eval(BCT, quote

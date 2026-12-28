@@ -147,7 +147,7 @@ this is all that is known is refused** (`:not_concrete`). `is_vague_type(t)` tel
 * `Type`, `Type{X}`, `Type{<:X}`, also in a union, below a `where`, or as a bound of a type parameter;
 * a tuple type with such an element, on any level, also in `Vararg` or `PartialStruct`, as the type of a tuple is made of the types of its elements: `(Int, 1)` is a `Tuple{DataType,Int}`.
 * Not `Vector{Type{Int}}` or another struct: there the parameter is a part of the type of the object. But what is read from it is such an operand.
-* `DataType`, `UnionAll` and `Union` are concrete, and right. In code that is only walked through (below), `Type` alone is right as well: inference makes no `T` of it.
+* `DataType`, `UnionAll` and `Union` are concrete, and right, but a call that can reach a method with a type parameter is refused (see "Shapes of code that are refused"). In code that is only walked through (below), `Type` alone is right as well: inference makes no `T` of it.
 
 ### Native code
 
@@ -195,23 +195,36 @@ All that these walks look up is evidence too.
 
 The kernel and the audit both take types from inference. `infer_ir` gives no code if one of these things, which are wrong or not modelled in Julia itself, can matter. It is the only way to code, for bodies, rows, native code and below trusted methods, and the audit has the same function, so here it is no second opinion. The second opinion is `typecheck.jl` (A13), see "What `typecheck` tests":
 
-* **Exceptions.** Inference does not know that a stack can overflow, that there may be no memory, or that somebody presses Ctrl-C. It leaves out a handler, or a branch in it, or has a wrong idea of what a variable is after the exception.
-  `KernelInterpreter` says that each statement in a `try` can throw anything. For a body with a `try`:
-  * its results are compared with those that the compiler has (`same_with_exceptions`): the type of each statement, and for each variable that is read later, at the start of each block, its type, and if it has a value. A number counts like a type, as the compiler puts a constant that it believes in
-    into some uses of a variable, and others have the value from run time (`Vector{Int}(undef, y)` had another length than memory). No handler may be missing. The exception itself may have another type, if it is only an operand of `isa`, `throw` and `rethrow`, and the result of this `isa` is only the
-    condition of a jump. The same is done for the code that is inferred for the constants of a call on the way, as the compiler may use it;
-  * a variable that is read after the exception may not be assigned in the `try`, and what is known of it has to be the same everywhere there (`same_in_try`). For the compiler, only the statements that can throw count, and which ones it takes for such depends on much that this cannot repeat. If all of them say the same, this does not matter.
-    That two values have the same type is not enough, as the compiler can know more of one of them. This is so for each `try` around a statement, and not only for the innermost one: if the compiler leaves out a handler, the exception goes on to the next one.
+* **Shapes of code**, see the next section.
 * **What the compiler runs.** If it knows the arguments of a call and that there are no effects, the compiler runs the function and has a constant, or it goes through the optimised code of the function with what it knows. The check may not run a program that is not checked. But then the compiler knows more than what was tested, and with this it can
   make each of its mistakes again. So the interpreters that stand for the compiler write down each such call (`Evaluated`), and if the check does not know the result as well as the compiler can, the program is refused. A method with a signature is no exception: `_borrowck_guard` does not change what the compiler thinks of it. `Core.donotdelete()` in its body does: the
-  compiler never runs such a method. Methods of Julia that only reach methods of Julia (`only_julia`, by the edges of inference) are run as the compiler does it, so that what comes out is a claim like others: A13 has to confirm it by its own rules, and in a method with a `try` the check has to know the result too.
+  compiler never runs such a method. Methods of Julia that only reach methods of Julia (`only_julia`, by the edges of inference) are run as the compiler does it, so that what comes out is a claim like others: A13 has to confirm it by its own rules, like all others.
   What was inferred for the constants of a call is forgotten before each body, or the second one that needs it would not be looked at (`forget!`).
 * **Intersections.** `typeintersect` can be too small. Where a value gets a smaller type by `isa`, `typeassert`, `===`, `Core.ifelse` or `new`, `meets` tests with subtyping alone that no value is lost, and refuses if it does not know. The same is done for the types with which a method is found, if these are not exact.
 * **Type parameters.** For `x::Tuple{Type{T}}` and the argument `(Int,)` there is no `T`, but inference takes it for defined. `parameters_known` refuses methods that use a type parameter and have a `Type{T}` anywhere but as the type of an argument, `where` of the type itself not counted (`hides_type`).
 * **The source.** A macro can put any object into it. `lowered` refuses a source in which one that belongs to lowering or the compiler (`GotoNode`, `GotoIfNot`, `ReturnNode`, `EnterNode`, `NewvarNode`, `Argument`, phi nodes, ...) stands where lowering never puts it, a `return` without a value, and a place in the code that does not exist.
 * **Constant arguments.** The body for a constant `Symbol` may not have a larger result than the one without it, as the compiler keeps the other result then.
 
+### Shapes of code that are refused
+
+The compiler has mistakes that this checker does not try to predict. An earlier version asked for each `try` if the compiler would be right about it, and each round of attacks found another way in which it was not. So now the shape itself is refused, wherever it stands: in checked code, in code of Julia
+below a row or a trusted method, and in native code. `wrong_shape` does this in `infer_ir`, and `account_shape` (A15) in the audit, for each body that A13 looks at. They were written in different ways, and `joined.jl` switches the first one off to see that the second one finds each shape alone.
+
+| shape | what goes wrong |
+|:--|:--|
+| a `try`, also one that inference takes for dead | inference does not know that a stack can overflow or that there may be no memory, and leaves out a handler or has a wrong idea of a variable. The optimiser deletes edges in a `catch`, and a loop there ends too early |
+| a variable that has no value on some way to a place where it is used | it can get the value of another way |
+| a variable, or what a method returns, that is a computed `Bool` in one case and something else in another one | the optimiser replaces `v isa T` or `v === x` by a variable, and mixes it up with `v` if `v` can be the result of this test. `true` and `false` as constants of the source are no such result |
+| a `DataType`, `UnionAll` or `Union` that is not known, as an argument of a call that can reach a method with a type parameter | inference takes `T` in `f(::T, ::T) where T` for `DataType`, but for the types `Int` and `Real` as arguments it is `Type` |
+| an intrinsic function with a `Float16` or `BFloat16` | there are several ways to compute it, with other bits |
+
+This is about shapes that are known to go wrong. A mistake of the compiler in any other code is not found, see "assumed" below. The parts behind these rules (operations with a handler in the solver, phic nodes in `typecheck.jl`, the premise `P_IN_HANDLER` and with it the row of `rethrow`) are still there, and are tested with
+`without_shapes` of `core.jl`, but no program gets there. What the shapes cost: of the safe programs of the tests, one (`s_try`).
+
+Not refused, and not wrong in memory: a program that the compiler never finishes to compile, one that gets slower code, and one that ends with an error of dispatch.
+
 ### What is reached below a row
+
 
 `closed`, and A4 in the audit, follow each call in the code of the row for the types of the instance. If the types in a call are not concrete, all methods that match are followed, at most `MAX_REACHED`, and each has to be in `below` or has to have a row. Refused are: a call of something that is not known, a call for which a
 type is not known (above), a builtin function that is not in `QUIET_BUILTINS`, an opaque closure, and `f(x...)` if the elements of `x` are not known. What was found is evidence, also that there was no method, so a method that is defined later is noticed.
@@ -361,6 +374,7 @@ What `verify` cannot see: whether an operation is missing or belongs to another 
 Section 9 of the plan has the rules A1 to A9. It is only asked if there are no refusals and no violations, and returns refusals with the phrase `:accounting`, and a detail that starts with the code, a space and the name of the function: `"A2 f#1: ..."`. It makes a `KernelInterpreter` of its own and calls `infer_ir` with the same keys, which gives the same statements with the same numbers.
 
 * A14: no value is a pointer or has one in it (`account_pointer`), and `isa` and `typeassert` have a type that is confirmed as a constant. This is a list of its own, not that of the gate.
+* A15: no code that can run, checked, native or below a trusted method, has one of the refused shapes (`account_shape`).
 * A5: no constant of the kind `K_TRACKED` occurs, since that is a violation, which would have ended the check before.
 * A8: also a trusted method has no promise about effects itself. A3: it does not belong to Julia.
 * A2: `:isdefined` is only right for a type parameter that exists, with a result of the type `Bool`.
@@ -420,7 +434,7 @@ How much did it find by itself, when it was written? 402 programs of the attacke
 
 | switched off | accepted then without A13 | of these, refused by A13 | not refused |
 |:--|:--|:--|:--|
-| the tests in `infer_ir`, and that everything can throw in a `try` | 55 that were not accepted before | 53 | 2: a type parameter without a value in a `try`, where the code has the test and the handler, so it is right |
+| the tests in `infer_ir`, and that everything can throw in a `try` (there were no refused shapes then) | 55 that were not accepted before | 53 | 2: a type parameter without a value in a `try`, where the code has the test and the handler, so it is right |
 | also `widened`, `growing_recursion` and all of A12 for native code | 129 | 81 | 48: 44 are accepted with all tests as well, the 2 above, and 2 for which inference has the right types |
 
 What it costs: 8 of the 55 programs of this collection that were accepted without A13 are refused, see "Known refusals". Each program of stage 1 that was accepted still is.
@@ -437,16 +451,15 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
   accepted.
 * `s_some`: `pairs(v)` calls `axes` for a `OneTo{Int}`. Record 9 is only for arrays, as only these were audited, and a method with a row is not read for other types.
 
-* A type that is not constant as an operand, see "Types as values": `x.t === Int` for a field `t::Type{Int}`, `T[]` for a type out of a container. With a field `t::DataType` the program can be accepted.
+* A type that is not constant as an operand, see "Types as values": `x.t === Int` for a field `t::Type{Int}`, `T[]` for a type out of a container. With a field `t::DataType` the program can be accepted, if no method with a type parameter gets it.
 * `f(@nospecialize(x::Integer)) = g(typeof(x))` and the like, see "Native code", even if `g` does not care about the type.
 * A method that uses `T` and has an argument like `x::Tuple{Type{T},Int}`, or a tuple of types as a bound. With `x::Type{T}` or `x::Tuple{T,Int}` the program can be accepted.
-* A `try` in which nothing throws, as the compiler sees it: `try; x > 1 && (y = [5]); catch; end`.
+* Each `try`, `@isdefined` or not, and the other shapes of "Shapes of code that are refused": `s_try`.
 * A trusted method that prints something, or calls something that is only known when it runs.
 * A field of a type like `(Tuple{Any,T} where T)`, if it is tested with `isa` against a type with a type variable that is there twice.
 * After somebody defined more methods for `getproperty` than inference looks at (3 for a type that is not known), everything that uses `reinterpret(UInt, ::Int)`, which includes ranges with a step and indexing of matrices.
 
 * `x::T...` with types or many elements, or a function as `@nospecialize` argument, whose type is used (`typeof(x)`): the native code is for a wider type, and there is no rule for a type that is made of a type that is not known exactly. Also `iterate(::Tuple)`, `zip(v, w...)` and recursion over such varargs.
-* A `try` in which a variable that is read after an exception changes what is known of it: `s = 0; try; s = h(); g(); catch; return s; end`, where `s` is the constant 0 first and any `Int` later, or a variable that has no value at first. With a first value that is no constant, like an argument, the program can be accepted.
 * `llvmcall`, also below a trusted method, and `Expr(:throw_undef_if_not)` in the source.
 * A keyword function that is called with keywords (it was refused before, too).
 
