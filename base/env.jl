@@ -255,10 +255,19 @@ function length(::EnvDict)
     return i
 end
 
+# Whether to leave out the contents of `ENV` when it is shown, since these often contain secrets.
+# N.B.: This is not a property of `io`, so that it also applies to e.g. `repr(ENV)`.
+const redact_env = ScopedValues.ScopedValue(false)
+
 function show(io::IO, ::EnvDict)
+    redact_env[] && return print(io, "<Base.EnvDict>")
     for (k,v) = ENV
         println(io, "$k=$v")
     end
+end
+function show(io::IO, mime::MIME"text/plain", env::EnvDict)
+    redact_env[] && return show(io, env)
+    @invoke show(io::IO, mime::MIME"text/plain", env::AbstractDict)
 end
 
 """

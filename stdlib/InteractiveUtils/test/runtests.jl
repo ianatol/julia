@@ -150,6 +150,29 @@ tag = "ANY"
 @test !warntype_hastag(ImportIntrinsics15819.sqrt15819, Tuple{Float64}, tag)
 @test !warntype_hastag(ImportIntrinsics15819.sqrt15819, Tuple{Float32}, tag)
 
+@testset "code_warntype with explicit IR format" begin
+    warntype_explicit(x, c) = (y = c ? 1 : nothing; z = x[1]; (y, z))
+    str = sprint(code_warntype, warntype_explicit, (Vector{Any}, Bool); context=:irformat=>:explicit)
+    @test occursin("\n_2 arg \"x\" :: Vector{Any}\n", str)
+    @test occursin(r"\n_\d+ local \"y\" :: Union\{Nothing, Int\d+\} ; small-union\n", str)
+    @test occursin(r"\n_\d+ local \"z\" :: Any ; unstable\n", str)
+    @test occursin(r"\nreturn :: Tuple\{.*\} ; unstable\n", str)
+    @test occursin(r"\n  %\d+ :: Tuple\{.*\} = builtin Core\.tuple\(.*\) ; unstable", str)
+    @test !occursin("ANY", str)
+    # calls are not resolved before optimization, so don't claim they are dynamic
+    @test !occursin("dynamic", str)
+    @test !occursin("loc=", sprint(io -> code_warntype(io, warntype_explicit, (Vector{Any}, Bool); debuginfo=:none);
+                                   context=:irformat=>:explicit))
+    # issue #57960
+    withenv("JULIA_TEST_SECRET" => "hunter2") do
+        @test !occursin("hunter2", sprint(code_warntype, () -> ENV, (); context=:irformat=>:explicit))
+    end
+    # static parameters are part of the code, and cannot span multiple lines
+    str = sprint(code_warntype, ((::Val{T}) where {T}) -> T, (Val{Symbol("a\nb")},); context=:irformat=>:explicit)
+    @test !occursin("Static Parameters", str) && !occursin("\nb", str)
+    @test occursin("\nstatic_parameter 1 \"T\" :: Core.Const(Symbol(\"a\\nb\"))\n", str)
+end
+
 @testset "code_warntype OpaqueClosure" begin
     g = Base.Experimental.@opaque Tuple{Float64}->_ x -> 0.0
     @test warntype_hastag(g, Tuple{Float64}, "::Float64")

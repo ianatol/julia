@@ -40,6 +40,9 @@ Compiler/Runtime improvements
   values whose call result is unused. Inference deliberately widens the return type of unused
   calls to `Any` to avoid committing a backedge, so the annotation carried no real information
   ([#52772]).
+* `CodeInfo`, `IRCode` and the output of `code_warntype` can be printed in a plain-text format with one
+  self-contained line per statement that does not rely on layout, color or Unicode symbols, for use by
+  scripts and language models. Select it with the `:irformat => :explicit` `IOContext` property.
 * Julia now starts much faster when loading a system image, even when it is very large, and many
   pages of the image can be shared between processes, reducing memory consumption on machines
   running many instances of Julia ([#64840]).
