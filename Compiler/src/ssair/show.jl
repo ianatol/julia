@@ -10,7 +10,7 @@ import Base: show
 using Base: isexpr, prec_decl, show_tuple_as_call, show_unquoted, with_output_color
 using .Compiler: ALWAYS_FALSE, ALWAYS_TRUE, BasicBlock, CFG, CachedMethodTable,
     DebugInfoStream, EMPTY_SPTYPES, Effects, IRCode, IncrementalCompact, InferenceResult,
-    InferenceState, InvalidIRError, LimitedAccuracy, NativeInterpreter, StmtRange,
+    InferenceState, InvalidIRError, LimitedAccuracy, NativeInterpreter, Refined, StmtRange,
     Timings, VarState, argextype, block_for_inst, compute_basic_blocks, edge_debuginfo,
     get_ci_abi, get_ci_mi, has_prev_debuginfo, new_node_order, prev_debuginfo,
     scan_ssa_use!, singleton_type, source_location, sptypes_from_meth_instance, widenconst
@@ -1040,6 +1040,26 @@ function show_ir(io::IO, ci::CodeInfo, config::IRShowConfig=default_config(io, c
     finish_show_ir(io, cfg, config)
 end
 
+# Whether the statement or new node `id`, in the numbering of `compact.ir`, has been compacted already
+function is_compacted(compact::IncrementalCompact, id::Int)
+    nstmts, nnew = length(compact.ir.stmts), length(compact.ir.new_nodes)
+    1 <= id <= nstmts && return id < compact.idx
+    id -= nstmts
+    1 <= id <= nnew && return id in compacted_new_nodes(compact)
+    id -= nnew
+    return 1 <= id <= length(compact.pending_nodes) && !(id in compact.pending_perm)
+end
+
+# The indices into `compact.ir.new_nodes` of the nodes that have been compacted already
+compacted_new_nodes(compact::IncrementalCompact) = @view compact.perm[1:min(compact.new_nodes_idx-1, end)]
+
+# What the compacted statement `id`, in the numbering of `compact.ir`, has been replaced by
+function renamed_value(compact::IncrementalCompact, id::Int)
+    isassigned(compact.ssa_rename, id) || return UNDEF
+    val = compact.ssa_rename[id]
+    return isa(val, Refined) ? val.val : val
+end
+
 function show_ir(io::IO, compact::IncrementalCompact, config::IRShowConfig=default_config(io, compact.ir))
     cfg = compact.ir.cfg
 
@@ -1049,10 +1069,10 @@ function show_ir(io::IO, compact::IncrementalCompact, config::IRShowConfig=defau
     # merge uses in uncompacted region into compacted uses
     used_compacted = BitSet(i for (i, x) in pairs(compact.used_ssas) if x != 0)
     used_uncompacted = stmts_used(io, compact.ir)
-    for (i, ssa) = enumerate(compact.ssa_rename)
-        if isa(ssa, SSAValue) && ssa.id in used_uncompacted
-            push!(used_compacted, i)
-        end
+    for id in used_uncompacted
+        is_compacted(compact, id) || continue
+        ssa = renamed_value(compact, id)
+        isa(ssa, SSAValue) && push!(used_compacted, ssa.id)
     end
 
     # while compacting, the end of the active result bb will not have been determined

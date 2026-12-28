@@ -3163,6 +3163,17 @@ end
     @test contains(str, "%1 = \e[31m%7")
 end
 
+# whether a compacted statement is used by an uncompacted one depends on its new number
+let ir = only(Base.code_ircode(x -> (x + 1) * 3, (Int,)))[1]
+    Core.Compiler.insert_node!(ir, 1, Core.Compiler.NewInstruction(Expr(:call, GlobalRef(Main, :unused_node)), Int))
+    compact = Core.Compiler.IncrementalCompact(ir)
+    state = Core.Compiler.iterate(compact)
+    state = Core.Compiler.iterate(compact, state[2])
+    str = sprint(show, compact)
+    @test occursin("%2 = intrinsic Base.add_int", str)
+    @test !occursin(r"%\d+ = +dynamic Main.unused_node", str)
+end
+
 @testset "issue #46947: IncrementalCompact double display of just-compacted nodes" begin
     # get some IR
     foo(i) = i == 1 ? 1 : 2
