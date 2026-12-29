@@ -14,20 +14,21 @@ check(world, mi, table) -> Ledger          gate.jl, with tables.jl and kinds.jl 
 lower_all!(L)                              lower.jl                                 L.cfns with operations
 solve!(L)                                  solve.jl                                 regions, signatures, usable variables, violations
 policy!(L)                                 policy.jl                                more violations, and lints
+loop_stores!(L)                            stores.jl                                more refusals
 verify(L) -> Vector{Refusal}               verify.jl                                a second look at the solution
 account(world, mi, L) -> Vector{Refusal}   account.jl                               a second look at the program
 verdict(world, mi, table) -> Verdict       verdict.jl                               all of this, with the errors in a form for `check_program`
 ```
 
-After `check`, stop if `refused(L)`. After `policy!`, stop if `violated(L)`. The answer is yes only if both second looks return nothing. `run_check` in
+After `check`, stop if `refused(L)`. After `policy!`, stop if `violated(L)`, and after `loop_stores!` if `refused(L)`. The answer is yes only if both second looks return nothing. `run_check` in
 `test/borrowck/core/core.jl` does this, and is the only place that calls all of them.
 
 | file | may use | may not use |
 |:--|:--|:--|
-| `interface.jl` | | |
+| `interface.jl` | `../borrowck_disjoint.jl`, which says which values can be in two types at once. The other checker uses it as well | |
 | `tables.jl`, `kinds.jl`, `gate.jl` | `interface.jl` | inferred effects, `CallInfo`, names of functions or modules (but `is_julia_module` says what belongs to Julia) |
-| `lower.jl`, `solve.jl`, `policy.jl` | `interface.jl`, `kind` | the gate |
-| `verify.jl` | `interface.jl`, `kind` | `lower.jl`, `solve.jl`, `policy.jl` |
+| `lower.jl`, `solve.jl`, `policy.jl`, `stores.jl` | `interface.jl`, `kind` | the gate |
+| `verify.jl` | `interface.jl`, `kind` | `lower.jl`, `solve.jl`, `policy.jl`, `stores.jl` |
 | `account.jl` | `interface.jl`, except `call_operands` and `split_cases`, and `typecheck.jl` | everything else, also `kind`: it has its own |
 | `typecheck.jl` | `interface.jl`, except `call_operands` and `split_cases`, and `account_runs_nothing`, `account_in`, `account_larger`, `account_right` and the lists of `account.jl` | the ledger, tfuncs, effects, abstract interpretation (but to get the claims), `typeintersect` for a type |
 | `records.jl` | `interface.jl` | |
@@ -217,10 +218,22 @@ below a row or a trusted method, and in native code. `wrong_shape` does this in 
 | a `try`, also one that inference takes for dead | inference does not know that a stack can overflow or that there may be no memory, and leaves out a handler or has a wrong idea of a variable. The optimiser deletes edges in a `catch`, and a loop there ends too early |
 | a variable that has no value on some way to a place where it is used | it can get the value of another way |
 | a variable, or what a method returns, that is a computed `Bool` in one case and something else in another one | the optimiser replaces `v isa T` or `v === x` by a variable, and mixes it up with `v` if `v` can be the result of this test. `true` and `false` as constants of the source are no such result |
+| the same for a part of a tuple or of another object, for what is stored in a field that is not declared as `Bool`, for `Core.ifelse`, and for the result of a call that can reach several methods | the optimiser takes objects apart, and puts the code of methods in the place of calls, before it makes this mistake. So the variable that gets mixed up may not be in the code that the checker reads |
 | a `DataType`, `UnionAll` or `Union` that is not known, as an argument of a call that can reach a method with a type parameter | inference takes `T` in `f(::T, ::T) where T` for `DataType`, but for the types `Int` and `Real` as arguments it is `Type` |
 | an intrinsic function with a `Float16` or `BFloat16` | there are several ways to compute it, with other bits |
 
-This is about shapes that are known to go wrong. A mistake of the compiler in any other code is not found, see "assumed" below. The parts behind these rules (operations with a handler in the solver, phic nodes in `typecheck.jl`, the premise `P_IN_HANDLER` and with it the row of `rethrow`) are still there, and are tested with
+One more is not a shape of one method, and has a part of its own: `loop_stores!` (stores.jl), and A16 in the audit.
+
+**References that are stored in a loop.** When a reference is stored in an object, the collector has to be told if the object is old. LLVM's pass `JuliaLICM` moves this message in front of a loop if the object and the reference are the same in each round
+(JuliaLang/julia#65995). A collection in the loop then makes it useless, and what is stored is freed while it can still be reached. If the store is not reached at all, for example because it is in a branch, then the object need not even exist, and the message reads a header at a random place. So a store that
+can run more than once is refused, unless the object or the reference was surely created since the last time. `stores.jl` asks for the loops of the code, `A16` asks if there is a way from the store back to it that does not go through the statement that creates one of the two.
+
+* A store is a `setfield!`, or a call of a row or trusted method that may change one operand and gets another one that it can keep. What is stored without a reference (a number in an `Array{Int}`) is none, but a number in a field of a type like `Union{Int,Vector{Int}}` is one, as it gets a box.
+* It can run more than once if it is in a loop, if a call by which the program gets there is in one, or if there is recursion.
+* Created is what `new` makes for a mutable type, and the result of a call of a body or row that returns an object of its own. A tuple or another immutable object is never created anew, as it can consist of the same references.
+* If object and reference are arguments, then the callers are asked. With recursion the answer is no.
+
+This is about mistakes that are known, and about the code that the checker reads. What the optimiser makes of it later, and a mistake of the compiler in any other code, is not looked at, see "assumed" below. The parts behind these rules (operations with a handler in the solver, phic nodes in `typecheck.jl`, the premise `P_IN_HANDLER` and with it the row of `rethrow`) are still there, and are tested with
 `without_shapes` of `core.jl`, but no program gets there. What the shapes cost: of the safe programs of the tests, one (`s_try`).
 
 Not refused, and not wrong in memory: a program that the compiler never finishes to compile, one that gets slower code, and one that ends with an error of dispatch.
@@ -377,6 +390,7 @@ Section 9 of the plan has the rules A1 to A9. It is only asked if there are no r
 
 * A14: no value is a pointer or has one in it (`account_pointer`), and `isa` and `typeassert` have a type that is confirmed as a constant. This is a list of its own, not that of the gate.
 * A15: no code that can run, checked, native or below a trusted method, has one of the refused shapes (`account_shape`).
+* A16: a store that can run twice stores another reference, or in another object, each time (`account_stores!`).
 * A5: no constant of the kind `K_TRACKED` occurs, since that is a violation, which would have ended the check before.
 * A8: also a trusted method has no promise about effects itself. A3: it does not belong to Julia.
 * A2: `:isdefined` is only right for a type parameter that exists, with a result of the type `Bool`.
@@ -468,7 +482,7 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
 
 ## Tests
 
-Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl` (with `account_parts.jl`), `typecheck.jl` (wrong types and wrong statements planted into all bodies of the small programs, with `--every` also into their native code, and old attacks without the other tests), `records.jl`, `stale.jl` (a changed program gets a new answer, and its old code is not used any more), `types.jl` (types as values, native code, what is compared at each check, and what was found late), `attacks.jl` (programs of attackers, each with one that is right), `evidence.jl`, and
+Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl` (with `account_parts.jl`), `typecheck.jl` (wrong types and wrong statements planted into all bodies of the small programs, with `--every` also into their native code, and old attacks without the other tests), `records.jl`, `stale.jl` (a changed program gets a new answer, and its old code is not used any more), `types.jl` (types as values, native code, what is compared at each check, and what was found late), `attacks.jl` (programs of attackers, each with one that is right), `fuzz_native.jl` (random programs, compiled and interpreted), `evidence.jl`, and
 
 `julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no new build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
 

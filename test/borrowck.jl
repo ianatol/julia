@@ -1929,10 +1929,10 @@ struct Scale; w::Vector{Float64}; end
     @borrowck f2(n::Int) = (a = fill(2.0, n); v = Figure[Poly(a), Disc(1.0)]; m = collect(s for s in v); length(m))
     keeps(f1, BC.BCK_WHY_OTHERS)
     keeps(f2, BC.BCK_WHY_OTHERS)
-    # nor for `fill!` in `fill`, since more than three methods match
+    # nor for `fill!` in `fill`, since more than three methods match, and those that are found may not be all
     @borrowck mk(n::Int) = (v = Shade[Shade1(2.0), Shade2(1.0)]; fill(v[1], n)::Vector{Shade1})
     @borrowck f3(n::Int) = (a = mk(n); a[n].x)
-    keeps(f3, BC.BCK_WHY_OTHERS)
+    keeps(f3, BC.BCK_WHY_UNRESOLVED)
     # a method that is defined later makes no difference
     @eval abstract type LateFigure end
     @eval struct LatePoly <: LateFigure; pts::Vector{Float64}; end
@@ -3112,6 +3112,86 @@ end
     @test all(==(fill(2.0, 5000)), Base.invokelatest(getglobal, mod, :POOL))
 end
 
+# `typeintersect` does not find `h1` for these types, so inference takes the other method for the only one. When the program runs, `h1` is called
+@testset "a method that the lookup misses" begin
+    base = quote
+        using Base: @borrowck, @own, check_program
+        const KEPT = Any[]
+        struct M; x::Union{Int8,Vector{Int16}}; y::Union{Vector{Int16},Vector{Int8},String}; z::Union{Int16,Vector{Int8}}; end
+        h1(y) = (push!(KEPT, y); 1)
+        @borrowck @noinline h(x, y, z) = y === "abc" ? 4 : 3
+        @noinline @own ret=y mk(y::Vector{Int8}) = length(y) == 0 ? M(Int16[1], y, y) : length(y) == 1 ? M(Int8(1), "a", y) : M(Int8(1), y, Int16(1))
+        @borrowck f1(n::Int) = (y = fill(Int8(1), n); b = mk(y); r = h(b.x, b.y, b.z); w = fill(Int8(9), n); r + w[1])
+        @noinline @borrowck g2(b::M) = h(b.x, b.y, b.z)
+        @borrowck f2(n::Int) = (y = fill(Int8(1), n); r = g2(M(Int8(1), y, Int16(1))); w = fill(Int8(9), n); r + w[1])
+        @borrowck f3(n::Int) = (y = fill(Int8(1), n); b = mk(y); r = h((b.x, b.y, b.z)...); w = fill(Int8(9), n); r + w[1])
+    end
+    unseen = :(@noinline h(x::Union{S,T}, y::Vector{S}, z::T) where {S,T} = h1(y))
+    for first in (true, false)
+        mod = Module()
+        Core.eval(mod, base)
+        first && Core.eval(mod, unseen)
+        Base.invokelatest() do
+            for f in (mod.f1, mod.f2, mod.f3), n in (100, 5000)
+                first && @test rules(f, (Int,)) != []
+                try; f(n); catch e; e isa BorrowCheckError || rethrow(); end
+            end
+        end
+        first || Core.eval(mod, unseen)
+        Base.invokelatest() do
+            for f in (mod.f1, mod.f2, mod.f3), n in (100, 5000)
+                @test rules(f, (Int,)) != []
+                try; f(n); catch e; e isa BorrowCheckError || rethrow(); end
+            end
+            @test all(y -> all(==(1), y), mod.KEPT)
+        end
+    end
+end
+
+# Such functions are safe for all arguments, and their signatures are true
+@testset "trusted functions of others that move a buffer" begin
+    code = """
+        using Base: @borrowck, @own
+        @noinline @own trusted=:shares_the_buffer a=:mut b=into(a) function share!(a::Vector{Int}, b::Vector{Int})
+            setfield!(a, :ref, b.ref); setfield!(a, :size, b.size)
+            return nothing
+        end
+        @borrowck f1(n::Int) = (a = [1]; b = fill(1, n); share!(a, b); w = fill(9, n); w[1] - 9 + sum(a))
+        @own a=:mut b=into(a) @noinline outer!(a::Vector{Int}, b::Vector{Int}) = share!(a, b)
+        @borrowck f2(n::Int) = (a = [1]; b = fill(1, n); outer!(a, b); w = fill(9, n); w[1] - 9 + sum(a))
+        @noinline @own trusted=:takes_the_buffer a=:mut function steal!(a::Vector{Int})
+            r = Vector{Int}(undef, 0)
+            setfield!(r, :ref, a.ref); setfield!(r, :size, a.size)
+            setfield!(a, :ref, memoryref(Memory{Int}(undef, 0))); setfield!(a, :size, (0,))
+            return r
+        end
+        @borrowck f3(n::Int) = (a = fill(1, n); b = steal!(a); w = fill(9, n); w[1] - 9 + sum(b))
+        @noinline @borrowck steal2!(a::Vector{Int}) = steal!(a)
+        @borrowck f4(n::Int) = (a = fill(1, n); b = steal2!(a); w = fill(9, n); w[1] - 9 + sum(b))
+        @borrowck f5(n::Int) = (a = fill(1, n); b = steal!(a); push!(a, 1); w = fill(9, n); w[1] - 9 + sum(b))
+        for f in (f1, f2, f3, f4, f5), n in (100, 1000, 100_000)
+            r = try; f(n); catch e; e isa Base.BorrowCheckError ? n : rethrow(); end
+            r == n || println(f, " ", n, " ", r)
+        end
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == ""
+end
+
+# A call that always throws an error, but not one that the checker may stumble over
+@testset "calls of builtin functions with a wrong number of arguments" begin
+    for f in (Core.getfield, Core.setfield!, Core.tuple, typeassert, Core.ifelse, isa, isdefined, Core.memoryrefnew, Core.memoryrefget, Core.memoryrefset!, Core.memorynew,
+              Core.memoryrefoffset, Core.memoryref_isassigned, Core.svec, Core.apply_type, getglobal, setglobal!, throw, Core.compilerbarrier,
+              Core.finalizer, Core._apply_iterate, invoke, applicable, Core.replacefield!, Core.modifyfield!, Core.swapfield!, Core.bitcast, Core.Intrinsics.add_int,
+              Core.Intrinsics.sdiv_int, Core.Intrinsics.pointerref, Core.donotdelete, Core.current_scope, Core.invokelatest)
+        for k in 0:7
+            args = Any[:a, QuoteNode(:x), 1, 2, 3, 4, 5][1:k]
+            g = @eval @borrowck $(gensym(:f))(n::Int) = (a = [n]; $f($(args...)); 1)
+            # it returns, with or without an error for the program
+            @test Base.invokelatest(Base._check_ownership, g, (Int,)) !== nothing
+        end
+    end
+end
+
 struct Looped; parent::Vector{Looped}; v::Int; end
 struct LoopedAny; parent::Any; v::Int; end
 struct LoopedMatrix; parent::Matrix{LoopedMatrix}; v::Int; end
@@ -3547,7 +3627,9 @@ mutable struct LooseNumber; x::Int; end
     @borrowck f12(h::H) = (g = () -> loose_one(h.t); g())
     @borrowck f13(h::H) = fetch(Threads.@spawn loose_one(h.t))
     @borrowck f14(h::H) = Base.RefValue(h.t) isa Base.RefValue{DataType}
-    for (i, f) in enumerate((f1, f3, f4, f5, f6, f7, f9, f10, f12, f13, f14))
+    # (for keywords, it is not even known if all methods were found)
+    @test any(contains("it is not certain which methods of `kwcall`"), msgs(f6, (H,)))
+    for (i, f) in enumerate((f1, f3, f4, f5, f7, f9, f10, f12, f13, f14))
         tt = f === f3 ? (Vector{Type{Vector{Int}}},) : f === f4 ? (Tuple{Type{Vector{Int}}},) : f === f9 ? (Base.RefValue{Type{<:Vector}},) : (H,)
         refused(f, tt) || println(stderr, i, " ", msgs(f, tt))
         @test refused(f, tt)

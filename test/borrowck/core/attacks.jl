@@ -576,3 +576,65 @@ end
         pair(name, replace(call, "%" => x[1]), replace(source, "%" => x[1]), replace(source, "%" => x[2]), replace(call, "%" => x[2]))
     end
 end
+
+# LLVM moves the message to the collector that a reference was stored out of a loop, if the object and the reference are the same in each round. A collection in the loop then makes it useless, and what
+# was stored is freed (JuliaLang/julia#65995). If the store is not reached, then the object need not exist, and the program crashes. Next to each: another object in each round
+@testset "references that are stored in a loop" begin
+    P = """
+        mutable struct H; a::Vector{Int}; end
+        mutable struct K; h::Union{Nothing,H}; end
+        @own h=:mut c=into(h) set(h::H, c::Vector{Int}) = (h.a = c; nothing)
+        @noinline @own h=:mut c=into(h) set2(h::H, c::Vector{Int}) = (set(h, c); nothing)
+        @borrowck use(n::Int) = (s = 0; for i in 1:n; s += length([i, i]); end; s)
+        """
+    for (name, wrong, right) in (
+        ("a field", "h = H([1]); c = [2]; for i in 1:n; use(n); h.a = c; end; h.a[1]", "h = H([1]); c = [2]; for i in 1:n; use(n); h.a = [i]; end; h.a[1]"),
+        ("before the loop", "h = H([1]); c = [2]; for i in 1:n; use(n); h.a = c; end; h.a[1]", "h = H([1]); c = [2]; h.a = c; for i in 1:n; use(n); end; h.a[1]"),
+        ("while", "h = H([1]); c = [2]; i = 0; while i < n; i += 1; use(n); h.a = c; end; h.a[1]", "h = H([1]); c = [2]; i = 0; while i < n; i += 1; use(n); h.a = copy(c); end; h.a[1]"),
+        ("the object is new", "h = H([1]); c = [2]; s = 0; for i in 1:n; h.a = c; s += h.a[1]; end; s", "c = [2]; s = 0; for i in 1:n; h = H([1]); h.a = c; s += h.a[1]; end; s"),
+        ("an inner loop", "h = H([1]); for i in 1:n; c = [i]; for j in 1:n; use(n); h.a = c; end; end; h.a[1]", "h = H([1]); for i in 1:n; for j in 1:n; c = [i]; use(n); h.a = c; end; end; h.a[1]"),
+        ("an array", "v = Vector{Vector{Int}}(undef, 1); c = [2]; for i in 1:n; use(n); v[1] = c; end; v[1][1]", "v = Vector{Vector{Int}}(undef, 1); for i in 1:n; use(n); v[1] = [i]; end; v[1][1]"),
+        ("push!", "v = Vector{Int}[]; c = [2]; for i in 1:n; push!(v, c); end; length(v)", "v = Vector{Int}[]; for i in 1:n; push!(v, [i]); end; length(v)"),
+        ("a call", "h = H([1]); c = [2]; for i in 1:n; use(n); set(h, c); end; h.a[1]", "h = H([1]); for i in 1:n; use(n); set(h, [2]); end; h.a[1]"),
+        ("two calls", "h = H([1]); c = [2]; for i in 1:n; use(n); set2(h, c); end; h.a[1]", "h = H([1]); c = [2]; use(n); set2(h, c); h.a[1]"),
+        ("one of two", "h = H([1]); c = [2]; for i in 1:n; use(n); h.a = i > 3 ? c : [i]; end; h.a[1]", "h = H([1]); c = [2]; for i in 1:n; use(n); h.a = i > 3 ? copy(c) : [i]; end; h.a[1]"),
+        # not reached
+        ("no object", "c = [2]; x = n > 3 ? H(c) : nothing; s = 0; for i in 1:n; if x isa H && i > 5; x.a = c; end; s += i; end; s",
+                      "c = [2]; x = n > 3 ? H(c) : nothing; s = 0; if x isa H && n > 5; x.a = c; end; for i in 1:n; s += i; end; s"),
+        ("no object in a field", "c = [2]; k = K(nothing); for i in 1:n; h = k.h; if h !== nothing; h.a = c; end; end; 1",
+                                 "c = [2]; k = K(nothing); h = k.h; if h !== nothing; h.a = c; end; 1"))
+        pair(name, "f, (Int,)", P * "@borrowck f(n::Int) = ($wrong)", P * "@borrowck f(n::Int) = ($right)")
+    end
+    pair("recursion", "f, (Int,)", P * "@own h=:mut c=into(h) g(h::H, c::Vector{Int}, n::Int) = (h.a = c; n < 1 ? 0 : g(h, c, n - 1))\n@borrowck f(n::Int) = (h = H([1]); g(h, [2], n))",
+         P * "@own h=:mut c=into(h) g(h::H, c::Vector{Int}, n::Int) = (h.a = [n]; n < 1 ? 0 : g(h, c, n - 1))\n@borrowck f(n::Int) = (h = H([1]); g(h, [2], n))")
+    pair("a trusted method", "f, (Int,)", P * "@own h=:mut c=into(h) trusted=because g(h::H, c::Vector{Int}) = (h.a = c; nothing)\n@borrowck f(n::Int) = (h = H([1]); c = [2]; for i in 1:n; g(h, c); end; h.a[1])",
+         P * "@own h=:mut c=into(h) trusted=because g(h::H, c::Vector{Int}) = (h.a = c; nothing)\n@borrowck f(n::Int) = (h = H([1]); c = [2]; g(h, c); h.a[1])")
+end
+
+# The optimiser takes tuples and objects apart, and puts the code of methods in the place of calls. A test then becomes a variable that is mixed up with others only there
+@testset "a part that is a `Bool` or something else" begin
+    P = "struct P; x::Union{Nothing,Bool,Int}; end\nmutable struct Q; x::Union{Nothing,Bool,Int}; end\nstruct R{T}; x::T; y::Int; end\n@noinline @borrowck g(x::Int) = x > 1\n@noinline @borrowck g(x::Float64) = 1\n"
+    for (name, wrong, right) in (
+        ("a tuple in a loop", "v = ([1],); for i in 1:n; v = (v[1] isa Vector{Int},); end; v[1] isa Bool ? 1 : 2", "v = (true,); for i in 1:n; v = (v[1] === true,); end; v[1] ? 1 : 2"),
+        ("a struct in a loop", "v = R([1], 1); for i in 1:n; v = R(v.x isa Vector{Int}, 1); end; v.x isa Bool ? 1 : 2", "v = R(false, 1); for i in 1:n; v = R(!v.x, 1); end; v.x ? 1 : 2"),
+        ("a tuple in a tuple", "v = (1, ([1],)); for i in 1:n; v = (1, (v[2][1] isa Vector{Int},)); end; v[2][1] isa Bool ? 1 : 2", "v = (1, (true,)); for i in 1:n; v = (1, (!v[2][1],)); end; v[2][1] ? 1 : 2"),
+        ("a field", "P(n > 1).x === nothing ? 1 : 2", "P(n).x === nothing ? 1 : 2"),
+        ("a field that changes", "q = Q(1); q.x = n > 1; q.x === nothing ? 1 : 2", "q = Q(1); q.x = n; q.x === nothing ? 1 : 2"),
+        ("ifelse", "Core.ifelse(n > 3, n > 1, nothing) === nothing ? 1 : 2", "Core.ifelse(n > 3, n > 1, false) ? 1 : 2"),
+        ("two methods", "g(n > 1 ? n : 1.0) === 1 ? 1 : 2", "g(n) ? 1 : 2"))
+        pair(name, "f, (Int,)", P * "@borrowck f(n::Int) = ($wrong)", P * "@borrowck f(n::Int) = ($right)")
+    end
+end
+
+# Each call has a type with twice as many parts
+@testset "types that grow" begin
+    pair("twice", "f, (Int,)", "@noinline @borrowck g(x::Tuple, n::Int) = n == 0 ? 0 : g((x, x), n - 1)\n@borrowck f(n::Int) = g((1,), n)",
+         "@noinline @borrowck g(x::Tuple, n::Int) = n == 0 ? 0 : g((n,), n - 1)\n@borrowck f(n::Int) = g((1,), n)")
+end
+
+# What the audit once found wrong, as it did not see that a variable is copied to itself
+@testset "a variable that gets its own value" begin
+    for source in ("(v = [1]; for i in 1:n; v = v; end; v[1])", "(v = [1]; w = [2]; for i in 1:n; v, w = w, v; end; v[1])", "(v = [1]; w = [2]; u = [3]; for i in 1:n; u, v, w = w, u, v; end; v[1])")
+        @test attack("@borrowck f(n::Int) = $source", "f, (Int,)").status === :accepted
+    end
+end

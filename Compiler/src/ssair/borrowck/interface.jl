@@ -123,6 +123,7 @@ const PHRASES = Pair{Symbol,String}[
     :too_large    => "the program is too large",
     :setup        => "programs cannot be checked in this session",
     :accounting   => "the accounting of the checker does not agree",
+    :loop_store   => "a reference is stored in a loop, and the compiler can tell the garbage collector about it too early",
     :solution     => "the second look at the regions does not agree",
     :internal     => "internal error of the borrow checker"]
 
@@ -136,6 +137,7 @@ const NOT_READABLE_SOURCE       = "its source has an object that only the compil
 const NOT_READABLE_TRUSTED      = "it only says that it can be trusted. For a method of Julia, this needs an audit"
 const TOO_LARGE_PROGRAM         = "more than 3000 instances"
 const TOO_LARGE_METHOD          = "more than 200 instances of one method"
+const TOO_LARGE_TYPE            = "types with more than 2000 parts"
 
 struct Refusal
     idx::Int32          # the statement; 0 for the whole body
@@ -822,130 +824,6 @@ function names_other(@nospecialize(t), bound::Vector{Any})
     return false
 end
 
-#################
-# Intersections #
-#################
-
-# `typeintersect(a, b)` can be too small: it takes two type variables for one if they stand in a `Union`. So its results are not believed. Is each value of `a` that is in `b` also in `r`?
-# This only relies on subtyping, and says no if it does not know
-function meets(@nospecialize(a), @nospecialize(b), @nospecialize(r))
-    (a <: r || b <: r) && return true
-    for t in pieces(a), u in pieces(b)
-        t <: r || u <: r || disjoint(t, u) || tuples_meet(t, u, r) || return false
-    end
-    return true
-end
-
-function pieces(@nospecialize(t))
-    u = unwrap_unionall(t)
-    return u isa Union ? Any[Base.rewrap_unionall(x, t) for x in uniontypes(u)] : Any[t]
-end
-
-# The elements of two tuple types for the values that can be in both, each with its own type variables. `nothing` if they are no tuples, or if the number of elements is not known
-function elements(@nospecialize(a), @nospecialize(b))
-    n = max(fixed_length(a), fixed_length(b))
-    n >= 0 || return nothing
-    return elements(a, n), elements(b, n)
-end
-function fixed_length(@nospecialize(t))     # -1 if there is none, -2 if it is no tuple
-    u = unwrap_unionall(t)
-    u isa DataType && u.name === Tuple.name || return typemin(Int)
-    return Base.isvatuple(u) ? -1 : length(u.parameters)
-end
-# `nothing` if there cannot be `n` elements
-function elements(@nospecialize(t), n::Int)
-    u = unwrap_unionall(t)::DataType
-    ps, out = u.parameters, Any[]
-    m = length(ps)
-    va = Base.isvatuple(u)
-    (va ? n >= m - 1 : n == m) || return nothing
-    for i = 1:n
-        p = va && i >= m ? (Base.isdefined(ps[m], :T) ? ps[m].T : Any) : ps[i]
-        push!(out, Base.rewrap_unionall(p, t))
-    end
-    return out
-end
-
-function tuples_meet(@nospecialize(a), @nospecialize(b), @nospecialize(r))
-    min(fixed_length(a), fixed_length(b)) >= -1 || return false
-    both = elements(a, b)
-    both === nothing && return false
-    xs, ys = both
-    (xs === nothing || ys === nothing) && return true
-    a1, b1 = with_types(a, ys), with_types(b, xs)
-    (a1 === a && b1 === b) || return meets(a1, b1, r)
-    zs = Any[]
-    for i = 1:length(xs)
-        z = Union{}
-        for t in pieces(xs[i]), u in pieces(ys[i])
-            disjoint(t, u) || (z = Union{z, u <: t ? u : t})
-        end
-        z === Union{} && return true
-        push!(zs, z)
-    end
-    return Tuple{zs...} <: r
-end
-
-# If the element of a tuple is the type `X`, and it is declared as `Type{T}`, then `T` is `X`. `others` are the elements of the other tuple type
-function with_types(@nospecialize(t), others::Vector{Any})
-    t isa UnionAll || return t
-    ps = (unwrap_unionall(t)::DataType).parameters
-    for i = 1:min(length(ps), length(others))
-        only_type(others[i]) && Base.isTypeEq(ps[i]) && type_parameter(ps[i]) === t.var || continue
-        X = type_parameter(others[i])
-        Base.has_free_typevars(t.var.ub) || Base.has_free_typevars(t.var.lb) || !(t.var.lb <: X <: t.var.ub) || return t{X}
-    end
-    return t
-end
-# A type `Core.TypeEgal{X}`, of which `X` is the only value
-only_type(@nospecialize(t)) = Base.isTypeEgal(t) && !Base.has_free_typevars(t)
-
-# Is there surely no value that is in both types?
-function disjoint(@nospecialize(a), @nospecialize(b))
-    (a === Union{} || b === Union{}) && return true
-    if min(fixed_length(a), fixed_length(b)) >= -1
-        both = elements(a, b)
-        both === nothing && return false
-        xs, ys = both
-        (xs === nothing || ys === nothing) && return true
-        for i = 1:length(xs)
-            none = true
-            for t in pieces(xs[i]), u in pieces(ys[i])
-                none &= disjoint(t, u)
-            end
-            none && return true
-        end
-        return false
-    end
-    only_type(a) && return !(type_parameter(a) isa b)
-    only_type(b) && return !(type_parameter(b) isa a)
-    is_no_type(b) && a <: Type && return true
-    is_no_type(a) && b <: Type && return true
-    one_type(a) && return !(a <: b)
-    one_type(b) && return !(b <: a)
-    x, y = unwrap_unionall(a), unwrap_unionall(b)
-    x isa DataType && y isa DataType || return false
-    # each value has one type with this name, with the same parameters, if it is not a tuple or itself a type
-    x.name === y.name && return a isa DataType && b isa DataType && !(a <: Type) && !(b <: Type) && a != b
-    return !has_supertype(x, y.name) && !has_supertype(y, x.name)
-end
-# Is a type (`Int`, `Vector`, ...) surely no value of this one? All types are values of `Any`, of `Type`, and of one of the kinds of types
-function is_no_type(@nospecialize(t))
-    u = unwrap_unionall(t)
-    return u isa DataType && u !== Any && !(t <: Type) && !Base.iskindtype(u)
-end
-# Do all values of this type have the type itself as their type, and is a subtype of another one the only way to be in it?
-one_type(@nospecialize(t)) = isconcretetype(t) && !(t <: Tuple) && !(t <: Type)
-function has_supertype(t::DataType, name::Core.TypeName)
-    name === Any.name && return true
-    while t !== Any
-        t.name === name && return true
-        t = supertype(t)
-        t isa DataType || return true
-    end
-    return false
-end
-
 #############################
 # The code of the checker   #
 #############################
@@ -957,7 +835,8 @@ end
 #    `first_try` for the source, as a `try` that inference takes for dead is gone in `ir`.)
 # 2. A variable without a value on some way: the code generator gives it any value, or none, where one is read or copied.
 # 3. A variable that is a `Bool` or something else. The optimiser replaces a test like `v isa T` by a variable of its own, and loses a value of it if the result of the test gets into `v` again.
-#    (`true` and `false` as they are written in the source are no result of a test.)
+#    (`true` and `false` as they are written in the source are no result of a test.) It takes tuples and other objects apart before that, and puts the code of the methods that a call can reach in
+#    its place. So the same holds for each field that is a `Bool` in some of the values and something else in others, for what is put in such a field, and for the result of a call.
 # 4. A `DataType`, `UnionAll` or `Union` of which it is not known which one it is, as an argument of a method: `T` in `f(::T, ::T) where T` is another one for the types `Int` and `Real`
 #    than inference says. Builtin functions such as `===` have no such `T`, nor has a method without type parameters. (The gate looks up the same calls, and these lookups are evidence.)
 # 5. An intrinsic function for a `Float16` or `BFloat16`, for which there is code in the runtime that gives other bits than the native one.
@@ -970,25 +849,40 @@ const SHAPE_HALF  = "arithmetic with a number of 16 bits, whose result depends o
 # `nothing`, or the shape and the statement that has it. The statement is only for reports, and 0 for a `try`
 function wrong_shape(interp::KernelInterpreter, tries::Bool, ir::IRCode)
     tries && return SHAPE_TRY, 0
-    tested = others = false         # is there a `return` with a `Bool` that is not a constant, and one with something else?
+    results = Int[]                 # all `return`
     for i = 1:length(ir.stmts)
         stmt = ir.stmts[i][:stmt]
         if stmt isa PhiNode
             length(stmt.values) == length(stmt.edges) == number_of_ways(ir, i) || return SHAPE_UNSET, i
             for k = 1:length(stmt.values)
                 isassigned(stmt.values, k) || return SHAPE_UNSET, i
-                is_computed(stmt.values[k]) && widenconst(argextype(stmt.values[k], ir)) === Bool && widenconst(ir.stmts[i][:type]) !== Bool && return SHAPE_BOOL, i
+                mixes_bool(argextype(stmt.values[k], ir), ir.stmts[i][:type], stmt.values[k]) && return SHAPE_BOOL, i
             end
         elseif stmt isa ReturnNode && Core.isdefined(stmt, :val)
-            t = widenconst(argextype(stmt.val, ir))
-            t === Union{} && continue
-            tested |= t === Bool && is_computed(stmt.val)
-            others |= t !== Bool
-            tested && others && return SHAPE_BOOL, i
+            push!(results, i)
         elseif isexpr(stmt, :throw_undef_if_not) || isexpr(stmt, :isdefined) && !isexpr(stmt.args[1], :static_parameter)
             return SHAPE_UNSET, i
+        elseif isexpr(stmt, :new)
+            T = widenconst(ir.stmts[i][:type])
+            for k = 2:length(stmt.args)
+                mixes_bool(argextype(stmt.args[k], ir), part_of(T, k - 1, false), stmt.args[k]) && return SHAPE_BOOL, i
+            end
+        elseif isexpr(stmt, :splatnew)
+            T, t = widenconst(ir.stmts[i][:type]), widenconst(argextype(stmt.args[2], ir))
+            (T isa DataType && T.name === Tuple.name) || mixes_bool(t, T isa DataType && isconcretetype(T) ? Tuple{fieldtypes(T)...} : Any) && return SHAPE_BOOL, i
         elseif isexpr(stmt, :call)
             f = singleton_type(argextype(stmt.args[1], ir))
+            if f === setfield! && length(stmt.args) >= 4
+                T, name = widenconst(argextype(stmt.args[2], ir)), argextype(stmt.args[3], ir)
+                k = T isa DataType && isconcretetype(T) && name isa Const ? field_number(T, name.val) : 0
+                mixes_bool(argextype(stmt.args[4], ir), k == 0 ? Any : fieldtype(T, k), stmt.args[4]) && return SHAPE_BOOL, i
+            elseif f === Core.ifelse && length(stmt.args) == 4
+                for k = 3:4
+                    mixes_bool(argextype(stmt.args[k], ir), ir.stmts[i][:type], stmt.args[k]) && return SHAPE_BOOL, i
+                end
+            elseif !(f isa Union{Builtin,IntrinsicFunction}) || f === Core._apply_iterate
+                has_mixed_bool(ir.stmts[i][:type]) && !is_one_call(interp, ir, stmt) && return SHAPE_BOOL, i
+            end
             if f isa IntrinsicFunction
                 is_half(ir.stmts[i][:type]) && return SHAPE_HALF, i
                 for x in stmt.args
@@ -999,7 +893,49 @@ function wrong_shape(interp::KernelInterpreter, tries::Bool, ir::IRCode)
             end
         end
     end
+    T = Union{}
+    for i in results
+        T = Union{T,widenconst(argextype((ir.stmts[i][:stmt]::ReturnNode).val, ir))}
+    end
+    for i in results
+        x = (ir.stmts[i][:stmt]::ReturnNode).val
+        mixes_bool(argextype(x, ir), T, x) && return SHAPE_BOOL, i
+    end
     return nothing
+end
+# A value `x` of the type `from` becomes one of the values of the type `to`. Is a part of it a `Bool`, and the same part of the others something else?
+function mixes_bool(@nospecialize(from), @nospecialize(to), @nospecialize(x)=SSAValue(0))
+    from, to = widenconst(from), widenconst(to)
+    from === Bool && return !(to === Bool || to === Union{}) && is_computed(x)
+    from === to && return false         # it was mixed before, where this value came from
+    from isa Union && return mixes_bool(from.a, to) || mixes_bool(from.b, to)
+    from isa DataType && has_known_parts(from) || return false
+    for i = 1:fieldcount(from)
+        # (a field that can change is not followed by the optimiser if the object is one of several. For an object with an identity, only the fields of other known types
+        # are compared, as all that is thrown is stored somewhere in a field of an abstract type)
+        ismutabletype(from) && !isconst(from, i) && continue
+        mixes_bool(fieldtype(from, i), part_of(to, i, ismutabletype(from))) && return true
+    end
+    return false
+end
+has_known_parts(T::DataType) = isconcretetype(T) && isstructtype(T) && !(T <: GenericMemory) && T !== String && T !== Symbol
+# The types that the part `i` of a value of this type can have
+function part_of(@nospecialize(t), i::Int, known::Bool)
+    t isa Union && return Union{part_of(t.a, i, known),part_of(t.b, i, known)}
+    t isa DataType && (isconcretetype(t) || t <: Tuple && !Base.isvatuple(t)) || return known ? Union{} : Any
+    return isstructtype(t) && i <= fieldcount(t) ? fieldtype(t, i) : Union{}
+end
+# The same for the result of a call, which can come from several methods
+function has_mixed_bool(@nospecialize(t), whole=t)
+    t = widenconst(t)
+    t isa Union && return has_mixed_bool(t.a, whole) || has_mixed_bool(t.b, whole)
+    mixes_bool(t, whole) && return true
+    if t isa DataType && t.name === Tuple.name
+        for p in t.parameters
+            p isa Type && has_mixed_bool(p) && return true
+        end
+    end
+    return false
 end
 
 # (Inference puts what it takes for dead into a `Const`)
@@ -1022,6 +958,17 @@ function passes_kind(ir::IRCode, call::Expr)
         is_unknown_kind(eltype(T)) && return true
     end
     return false
+end
+# Does this call reach one method, with one type for each argument? Then the optimiser puts only one code in its place, and the `return` in it are looked at there
+function is_one_call(interp::KernelInterpreter, ir::IRCode, call::Expr)
+    ops = call_operands(ir, call, true)
+    ops === nothing && return false
+    ts = Any[widenconst(o.type) for o in ops]
+    for t in ts
+        t isa Union && return false
+    end
+    r = findall(Tuple{ts...}, interp.method_table; limit=2)
+    return r isa MethodLookupResult && length(r.matches) == 1
 end
 # Is it known which methods this call can reach, and has none of them a type parameter?
 function no_parameters(interp::KernelInterpreter, ir::IRCode, call::Expr)

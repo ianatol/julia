@@ -21,6 +21,7 @@
 # A11   the operations of a statement are about the values that the statement has as operands
 # A14   no value is a pointer or has one in it, and the type of a test is known
 # A15   no code has a shape that the compiler is known to get wrong, such as a `try`
+# A16   no reference is stored twice in the same object without that one of the two was created in between
 # A12   no code that the compiler makes for more types than those of the call depends on a type that it does not know. Below a trusted method, no method of the program has a
 #       promise about its effects, no promise of Julia speaks for code of the program, each call is known, and there is no `try`
 # A13   the type of each statement follows from those of its operands, and the code has everything that can run (typecheck.jl)
@@ -235,6 +236,7 @@ function account_program!(w::AccountWalk, mi::MethodInstance)
         haskey(w.seen, L.order[i].key) || account_fail!(w, 0, "A2", str("nothing calls body ", cfn_name(L.order[i].key, i)))
     end
     account_recursion!(w)
+    isempty(w.found) && account_stores!(w)  # it goes along the calls, and relies on them
     return nothing
 end
 
@@ -413,6 +415,7 @@ function account_shape(w::AccountWalk, src::CodeInfo, ir::IRCode)
                 end
                 k == 0 && return "a variable that may have no value"
                 account_bools(Any[x.values[k]], ir, T) || return "a variable that is not always a `Bool`"
+                account_join_bools(Any[argextype(x.values[k], ir)], T) || return "a variable with a part that is not always a `Bool`"
             end
             length(x.edges) == length(block.preds) || return "a variable with values from nowhere"
         elseif x isa Union{EnterNode,PhiCNode,UpsilonNode} || isexpr(x, :the_exception) || isexpr(x, :leave) || isexpr(x, :pop_exception)
@@ -423,17 +426,79 @@ function account_shape(w::AccountWalk, src::CodeInfo, ir::IRCode)
             isexpr(x.args[1], :static_parameter) || return "a variable that may have no value"
         elseif x isa ReturnNode
             isdefined(x, :val) && push!(results, x.val)
+        elseif isexpr(x, :new) || isexpr(x, :splatnew)
+            fields = T isa DataType && isconcretetype(T) && T.name !== Tuple.name ? Any[fieldtype(T, k) for k = 1:fieldcount(T)] : T isa DataType && T.name === Tuple.name ? nothing : Any[]
+            for k = 2:length(x.args)
+                fields === nothing && break
+                if isexpr(x, :splatnew)
+                    account_join_bools(Any[argextype(x.args[k], ir)], isconcretetype(T) ? Tuple{fields...} : Any) || return "a field that is not only for a `Bool` gets one"
+                    continue
+                end
+                into = k - 1 <= length(fields) ? fields[k-1] : Any
+                account_bools(Any[x.args[k]], ir, into) && account_join_bools(Any[argextype(x.args[k], ir)], into) || return "a field that is not only for a `Bool` gets one"
+            end
         elseif isexpr(x, :call)
             f = singleton_type(argextype(x.args[1], ir))
             for a in x.args
                 t = argextype(a, ir)
                 f isa IntrinsicFunction && (account_16_bits(T) || account_16_bits(widenconst(t))) && return "arithmetic with 16 bits"
             end
+            if f === setfield! || f === Core.ifelse
+                S = widenconst(argextype(x.args[2], ir))
+                into, from = T, 3
+                if f === setfield!
+                    name = length(x.args) >= 4 ? argextype(x.args[3], ir) : nothing
+                    into, from = S isa DataType && isconcretetype(S) && name isa Const ? fieldtype(S, name.val) : Any, 4
+                end
+                for a in x.args[from:end]
+                    account_bools(Any[a], ir, into) && account_join_bools(Any[argextype(a, ir)], into) || return "a place that is not only for a `Bool` gets one"
+                end
+            end
             f isa Builtin && f !== Core._apply_iterate && continue
+            # (if all results have the same type, then a `Bool` in it was put there by a statement that is looked at itself)
+            f isa IntrinsicFunction || T === Union{} || isconcretetype(T) || account_part_bools(Any[Tuple{T}], Union{}) || account_single_call(w, ir, x) ||
+                return "a call whose result is not always a `Bool`"
             account_kinds(ir, x) || account_simple_methods(w, ir, x) || return "an argument that is a type, of which only the kind is known"
         end
     end
-    return account_bools(results, ir, Union{}) ? "" : "a result that is not always a `Bool`"
+    account_bools(results, ir, Union{}) || return "a result that is not always a `Bool`"
+    types = Any[argextype(x, ir) for x in results]
+    return account_join_bools(types, Union{}) ? "" : "a result with a part that is not always a `Bool`"
+end
+# The same for the parts of values of the types `ts`, which become values of the type `T`. If all have the same type, then nothing is joined here
+function account_join_bools(ts::Vector{Any}, @nospecialize(T))
+    U = T === Union{} && !isempty(ts) ? widenconst(ts[1]) : T
+    return all(t -> widenconst(t) === U, ts) || account_part_bools(ts, T)
+end
+# The same for what is in tuples and other objects, which the compiler takes apart: the types of all parts of all these values, by their place. The values themselves are not looked at here
+function account_part_bools(ts::Vector{Any}, @nospecialize(T))
+    parts = Pair{Vector{Int},Any}[]
+    for t in (ts..., T)
+        account_parts!(parts, Int[], widenconst(t))
+    end
+    for (at, t) in parts
+        t === Bool && !isempty(at) || continue      # (`account_bools` looks at the values themselves)
+        for (other, u) in parts
+            # something else at the same place, or a place of which nothing is known
+            u === Bool || (u === nothing ? length(other) <= length(at) && at[1:length(other)] == other && all(>(0), at) : map(abs, other) == map(abs, at)) && return false
+        end
+    end
+    return true
+end
+# `nothing` as a type means that this part can be anything
+function account_parts!(parts::Vector{Pair{Vector{Int},Any}}, at::Vector{Int}, @nospecialize(t))
+    for u in uniontypes(t)
+        u === Union{} && continue
+        known = u isa DataType && (isconcretetype(u) || u.name === Tuple.name && !isvatuple(u))
+        push!(parts, at => (known ? u : nothing))
+        known && isstructtype(u) && length(at) < 10 || continue
+        for i = 1:fieldcount(u)
+            !ismutabletype(u) || isconst(u, i) || continue
+            # (a negative number is a field of an object with an identity. It is not compared with what is not known at all, as all that is thrown is stored in such places)
+            account_parts!(parts, Int[at..., ismutabletype(u) ? -i : i], fieldtype(u, i))
+        end
+    end
+    return nothing
 end
 # Are all arguments, and the elements of all `x...`, something of which inference has the right type?
 function account_kinds(ir::IRCode, call::Expr)
@@ -448,6 +513,15 @@ function account_kinds(ir::IRCode, call::Expr)
         T isa DataType && (T <: Array || T <: Memory) && !account_kind(eltype(T)) || return false
     end
     return true
+end
+# Only one method can be called, and none of the arguments has a type for which the compiler makes several cases
+function account_single_call(w::AccountWalk, ir::IRCode, call::Expr)
+    ops = account_operands(ir, call, true)
+    ops === nothing && return false
+    ts = account_types(ops)
+    any(t -> length(uniontypes(t)) > 1, ts) && return false
+    ms = account_lookup(w, ts)
+    return ms !== nothing && length(ms) == 1
 end
 # What inference says about such an argument only matters if a method has a type parameter
 function account_simple_methods(w::AccountWalk, ir::IRCode, call::Expr)
@@ -1557,6 +1631,325 @@ function account_recursion!(w::AccountWalk)
     return nothing
 end
 
+##################
+# Stores (A16)   #
+##################
+
+# The compiler can move the message to the collector that `y` is now in `x` out of a loop if `x` and `y` are the same in each round. So: when a store runs, and it can have run before, then `x` or `y`
+# did not exist then. This asks if there is a way in the code from the store back to it that does not go through the statement which makes the object. stores.jl asks the same with loops.
+struct AccountStore
+    number::Int         # the body
+    idx::Int
+    x::Any              # a value of the body, or `nothing` if it is not known
+    y::Any
+end
+
+function account_stores!(w::AccountWalk)
+    L = w.ledger
+    n = length(L.order)
+    calls = Vector{Tuple{Int,Int}}[Tuple{Int,Int}[] for _ = 1:n]
+    for fn in L.order, t in fn.tickets
+        t.kind === T_BODY && push!(calls[L.fns[t.callee].number], (fn.number, Int(t.idx)))
+    end
+    again = account_again(L, calls)
+    todo, seen = AccountStore[], IdDict{Any,Nothing}()
+    for fn in L.order
+        w.name = cfn_name(fn.key, fn.number)
+        account_find_stores!(w, fn, todo)
+    end
+    w.name = ""
+    while !isempty(todo)
+        s = pop!(todo)
+        haskey(seen, s) && continue
+        seen[s] = nothing
+        fn = L.order[s.number]
+        here = account_returns(fn.ir, s.idx, 0)
+        here || again[s.number] || continue
+        account_made_anew(w, fn, s.idx, s.x) || account_made_anew(w, fn, s.idx, s.y) || account_ask_callers!(w, s, here, calls[s.number], todo)
+    end
+    return nothing
+end
+# Neither object was made since the last time. If both are arguments, or one is and nothing is known of the other, then the callers say if they are the same each time
+function account_ask_callers!(w::AccountWalk, s::AccountStore, here::Bool, callers::Vector{Tuple{Int,Int}}, todo::Vector{AccountStore})
+    fn = w.ledger.order[s.number]
+    a, b = account_from_outside(fn, s.x), account_from_outside(fn, s.y)
+    (here || a == 0 && b == 0 || account_calls_itself(w, s.number)) && return account_fail!(w, s.idx, "A16", str("a reference is stored in a loop, in ", cfn_name(fn.key, fn.number)))
+    for (j, idx) in callers
+        above = w.ledger.order[j]
+        ops = account_operands(above.ir, above.ir.stmts.stmt[idx])
+        push!(todo, AccountStore(j, idx, a == 0 ? nothing : account_origin(w, above, ops, a), b == 0 ? nothing : account_origin(w, above, ops, b)))
+    end
+    return nothing
+end
+function account_calls_itself(w::AccountWalk, number::Int)
+    todo, seen = Int[number], BitSet()
+    while !isempty(todo)
+        for t in w.ledger.order[pop!(todo)].tickets
+            t.kind === T_BODY || continue
+            to = w.ledger.fns[t.callee].number
+            to == number && return true
+            to in seen || (push!(seen, to); push!(todo, to))
+        end
+    end
+    return false
+end
+# Which bodies can run more than once? Take away those that nothing calls any more, until all that is left calls itself or is called by something that does. Then add what is called in a loop
+function account_again(L::Ledger, calls::Vector{Vector{Tuple{Int,Int}}})
+    n = length(calls)
+    below = Vector{Int}[Int[] for _ = 1:n]
+    left = Int[length(c) for c in calls]
+    todo, again = Int[], fill!(Vector{Bool}(undef, n), true)
+    for i = 1:n
+        for (j, _) in calls[i]
+            push!(below[j], i)
+        end
+        left[i] == 0 && push!(todo, i)
+    end
+    while !isempty(todo)
+        i = pop!(todo)
+        again[i] = false
+        for k in below[i]
+            (left[k] -= 1) == 0 && push!(todo, k)
+        end
+    end
+    for i = 1:n, (j, idx) in calls[i]
+        account_returns(L.order[j].ir, idx, 0) && push!(todo, i)
+    end
+    while !isempty(todo)
+        i = pop!(todo)
+        fresh = !again[i]
+        again[i] = true
+        fresh && append!(todo, below[i])
+    end
+    return again
+end
+
+# Can the statement `idx` run again after it has run, without that the statement `not` runs in between?
+function account_returns(ir::IRCode, idx::Int, not::Int)
+    blocks = ir.cfg.blocks
+    home = findfirst(b -> idx in b.stmts, blocks)::Int
+    skip = not == 0 ? 0 : findfirst(b -> not in b.stmts, blocks)::Int
+    # in the same block, the way from its start to `idx` goes through `not`, unless it is behind it
+    skip == home && not >= idx && return true
+    todo, seen = copy(blocks[home].succs), BitSet()
+    while !isempty(todo)
+        b = pop!(todo)
+        (b == skip || b in seen) && continue
+        b == home && return true
+        push!(seen, b)
+        append!(todo, blocks[b].succs)
+    end
+    return false
+end
+
+# The value before statements that only pass it on
+function account_origin(w::AccountWalk, fn::KFn, ops::Vector{AccountOperand}, k::Int)
+    ops[k].element && return nothing
+    x = ops[k].x
+    while x isa SSAValue
+        stmt = fn.ir.stmts.stmt[x.id]
+        if stmt isa PiNode
+            x = stmt.val
+        elseif isexpr(stmt, :call)
+            i = 0
+            for t in fn.tickets
+                t.idx == x.id || continue
+                j = t.kind === T_BODY ? account_gives_back(w.ledger.fns[t.callee]) : 0
+                i = j == 0 || i != 0 && i != j ? -1 : j
+                i == -1 && break
+            end
+            i > 0 || return x
+            args = account_operands(fn.ir, stmt)
+            args[i].element && return x
+            x = args[i].x
+        else
+            return x
+        end
+    end
+    return x
+end
+# The argument that is the result of this body, whatever happens in it, or 0
+function account_gives_back(fn::KFn)
+    all = Int[]
+    for i = 1:length(fn.ir.stmts)
+        r = fn.ir.stmts.stmt[i]
+        r isa ReturnNode && isdefined(r, :val) || continue
+        x = r.val
+        while x isa SSAValue && fn.ir.stmts.stmt[x.id] isa PiNode
+            x = fn.ir.stmts.stmt[x.id].val
+        end
+        push!(all, account_from_outside(fn, x))
+    end
+    return isempty(all) || any(!=(all[1]), all) ? 0 : all[1]
+end
+# The number of an argument that is passed on its own
+function account_from_outside(fn::KFn, @nospecialize(x))
+    x isa Argument || return 0
+    m = fn.key.mi.def::Method
+    return m.isva && x.n == length(fn.ir.argtypes) ? 0 : x.n
+end
+
+# Between two runs of the statement `idx`, is `x` always created again?
+function account_made_anew(w::AccountWalk, fn::KFn, idx::Int, @nospecialize(x), depth::Int=0)
+    x isa SSAValue && depth < 6 || return false
+    account_returns(fn.ir, idx, x.id) && return false
+    stmt = fn.ir.stmts.stmt[x.id]
+    stmt isa PhiNode || return account_creates(w, fn, x, depth, _ -> false)
+    # each value has to be created again before it gets here again
+    home = findfirst(b -> x.id in b.stmts, fn.ir.cfg.blocks)::Int
+    for k = 1:length(stmt.values)
+        isassigned(stmt.values, k) || return false
+        account_made_between(w, fn, home, Int(stmt.edges[k]), stmt.values[k], depth + 1) || return false
+    end
+    return true
+end
+# Is `y` created on each way from the start of the block `from` to the end of the block `to`?
+function account_made_between(w::AccountWalk, fn::KFn, from::Int, to::Int, @nospecialize(y), depth::Int)
+    while y isa SSAValue && fn.ir.stmts.stmt[y.id] isa PiNode
+        y = fn.ir.stmts.stmt[y.id].val
+    end
+    y isa SSAValue && !(fn.ir.stmts.stmt[y.id] isa PhiNode) && account_creates(w, fn, y, depth, _ -> false) || return false
+    id = y.id
+    made = 0
+    for b = 1:length(fn.ir.cfg.blocks)
+        id in fn.ir.cfg.blocks[b].stmts && (made = b)
+    end
+    return !account_way_between(fn.ir, from, to, made)
+end
+# Is there a way from the start of the block `from` to the end of the block `to` that does not go through the block `not`?
+function account_way_between(ir::IRCode, from::Int, to::Int, not::Int)
+    todo, seen = Int[from], BitSet()
+    while !isempty(todo)
+        b = pop!(todo)
+        (b == not || b in seen) && continue
+        b == to && return true
+        push!(seen, b)
+        append!(todo, ir.cfg.blocks[b].succs)
+    end
+    return false
+end
+# Is `x` always an object that this statement makes, or that a call makes which does the same? `phi` says it for the values of a phi node
+function account_creates(w::AccountWalk, fn::KFn, @nospecialize(x), depth::Int, phi)
+    x isa SSAValue && depth < 6 || return false
+    stmt = fn.ir.stmts.stmt[x.id]
+    stmt isa PiNode && return account_creates(w, fn, stmt.val, depth, phi)
+    if stmt isa PhiNode
+        for k = 1:length(stmt.values)
+            isassigned(stmt.values, k) && phi(stmt.values[k]) || return false
+        end
+        return true
+    end
+    all(u -> u isa DataType && isconcretetype(u) && ismutabletype(u), uniontypes(widenconst(fn.ir.stmts.type[x.id]))) || return false
+    isexpr(stmt, :new) && return true
+    isexpr(stmt, :call) || return false
+    n = 0
+    for t in fn.tickets
+        t.idx == x.id || continue
+        n += 1
+        if t.kind === T_BODY
+            callee = w.ledger.fns[t.callee]
+            for i = 1:length(callee.ir.stmts)
+                r = callee.ir.stmts.stmt[i]
+                r isa ReturnNode && isdefined(r, :val) || continue
+                account_result_is_new(w, callee, r.val, depth + 1) || return false
+            end
+        elseif t.kind === T_ROW
+            # a result that is no new object comes from an argument, and then its type can be found there
+            row = account_find_row(w.ledger, Int(t.id))
+            row === nothing && return false
+            row.ret == RET_NEW || row.ret > 0 && account_no_way(account_operands(fn.ir, stmt), widenconst(fn.ir.stmts.type[x.id])) || return false
+        else
+            return false
+        end
+    end
+    return n > 0
+end
+# Is no object of the type `T` an operand, or in one?
+function account_no_way(ops::Union{Nothing,Vector{AccountOperand}}, @nospecialize(T))
+    ops === nothing && return false
+    all, k = Any[], 0
+    for o in ops
+        append!(all, uniontypes(widenconst(o.type)))
+    end
+    while k < length(all)
+        k += 1
+        u = all[k]
+        (account_silent(u) || u === String || isbitstype(u) || u <: Type) && continue
+        u isa DataType && isconcretetype(u) && disjoint(u, T) && k < 40 || return false
+        for F in (u <: Union{GenericMemory,GenericMemoryRef} ? (eltype(u),) : fieldtypes(u)), v in uniontypes(F)
+            any(==(v), all) || push!(all, v)
+        end
+    end
+    return true
+end
+account_result_is_new(w::AccountWalk, fn::KFn, @nospecialize(x), depth::Int) = account_creates(w, fn, x, depth, y -> account_result_is_new(w, fn, y, depth + 1))
+function account_find_row(L::Ledger, id::Int)
+    k = findfirst(r -> r.id == id, L.table.rows)
+    return k === nothing ? nothing : L.table.rows[k]
+end
+
+# All statements of a body that can put a reference to one operand in another one
+function account_find_stores!(w::AccountWalk, fn::KFn, found::Vector{AccountStore})
+    for t in fn.tickets
+        i = Int(t.idx)
+        (t.kind === T_BUILTIN || t.kind === T_ROW || t.kind === T_TRUSTED) || continue
+        ops = account_operands(fn.ir, fn.ir.stmts.stmt[i])
+        if t.kind === T_BUILTIN
+            f = singleton_type(ops[1].type)
+            f !== setfield! && account_in(f, ACCOUNT_BUILTINS) && continue
+            if f === setfield! && length(ops) == 4
+                T, name = widenconst(ops[2].type), ops[3].type
+                F = T isa DataType && isconcretetype(T) && name isa Const ? fieldtype(T, name.val) : Any
+                account_silent(ops[4].type) || account_flat(F) || push!(found, AccountStore(fn.number, i, account_origin(w, fn, ops, 2), account_origin(w, fn, ops, 4)))
+            else
+                account_fail!(w, i, "A16", "it is not known what this builtin function stores")
+            end
+            continue
+        end
+        row = t.kind === T_ROW ? account_find_row(w.ledger, Int(t.id)) : nothing
+        for a = 1:length(ops)
+            changes = row === nothing ? account_tracked(widenconst(ops[a].type)) : row.modes[min(a, end)] in (MODE_M, MODE_V)
+            changes && !account_flat(widenconst(ops[a].type)) || continue
+            for b = 1:length(ops)
+                (a == b || account_silent(ops[b].type)) && continue
+                together = row !== nothing && row.groups[min(a, end)] == row.groups[min(b, end)] != 0 && !account_flat(widenconst(ops[b].type))
+                together || account_holds(widenconst(ops[a].type), widenconst(ops[b].type)) || continue
+                push!(found, AccountStore(fn.number, i, account_origin(w, fn, ops, a), account_origin(w, fn, ops, b)))
+            end
+        end
+    end
+    return nothing
+end
+# Values that are never freed, for which the compiler sends no message
+function account_silent(@nospecialize(t))
+    T = widenconst(t)
+    return T === Union{} || T === Bool || T === Symbol || T isa DataType && isdefined(T, :instance)
+end
+# Is a place of this type one without a reference?
+account_flat(@nospecialize(T)) = all(u -> u isa DataType && isconcretetype(u) && isbitstype(u), uniontypes(T)) && Base.allocatedinline(T)
+# Is there a place in a `T`, or in what it refers to, that can get a reference because of a `V`? For a number that is a place where it is put in a box
+function account_holds(@nospecialize(T), @nospecialize(V))
+    places, seen = Any[T], Any[]
+    number = V isa DataType && isconcretetype(V) && isbitstype(V)
+    while !isempty(places)
+        P = pop!(places)
+        for u in uniontypes(P)
+            u in seen && continue
+            push!(seen, u)
+            u isa DataType && isconcretetype(u) && length(seen) < 50 || return true
+            (u === String || u === Symbol || isbitstype(u)) && continue
+            inner = u <: Union{GenericMemory,GenericMemoryRef} ? Any[eltype(u)] : Any[fieldtypes(u)...]
+            for F in inner
+                account_flat(F) && continue
+                buffer = F isa DataType && F <: Union{GenericMemory,GenericMemoryRef}
+                buffer || number && (disjoint(F, V) || Base.allocatedinline(F)) || return true
+                push!(places, F)
+            end
+        end
+    end
+    return false
+end
+
 ##############
 # Operations #
 ##############
@@ -1773,17 +2166,15 @@ function account_origins(c::CFn, ops::Vector{Vector{Op}})
     return out
 end
 
-# The values that the variable `v` stands for, as an operand in the statement `i`. 0 if it stands for nothing
-function account_source!(out::Vector{Int}, origins::Vector{Vector{Int}}, together::Vector{Op}, v::Int, path::Vector{Int}=Int[])
+# The values that the variable `v` stands for, as an operand in the statement `i`. 0 if it stands for nothing. Only the operations before the number `before` have been done
+function account_source!(out::Vector{Int}, origins::Vector{Vector{Int}}, together::Vector{Op}, v::Int, before::Int)
     made = false
-    if !account_in(v, path)
-        push!(path, v)
-        for op in together
-            op.dst == v || continue
-            made = true
-            for a in op.args
-                a == 0 || account_source!(out, origins, together, a, path)
-            end
+    for k = 1:before-1
+        op = together[k]
+        op.dst == v || continue
+        made = true
+        for a in op.args
+            a == 0 || account_source!(out, origins, together, a, k)
         end
     end
     made && return out
@@ -1792,8 +2183,9 @@ function account_source!(out::Vector{Int}, origins::Vector{Vector{Int}}, togethe
 end
 
 # Is the variable `v` about the values `names`, and about nothing else? All that is found is added to `seen`
-function account_about!(w::AccountWalk, i::Int, origins::Vector{Vector{Int}}, together::Vector{Op}, v::Int, names::Vector{Int}, seen::Vector{Int})
-    found = account_source!(Int[], origins, together, v)
+function account_about!(w::AccountWalk, i::Int, origins::Vector{Vector{Int}}, together::Vector{Op}, v::Int, names::Vector{Int}, seen::Vector{Int},
+                        before::Int=length(together)+1)
+    found = account_source!(Int[], origins, together, v, before)
     for x in found
         x != 0 && account_in(x, names) && continue
         account_fail!(w, i, "A11", str("variable ", v, " holds ", x > 0 ? str("the value of statement ", x) : x < 0 ? str("argument ", -x) : "nothing that is known",
@@ -1866,8 +2258,8 @@ end
 # All operands of all `ops` are about `all`, and each of `must` is there
 function account_only!(w::AccountWalk, i::Int, origins::Vector{Vector{Int}}, ops::Vector{Op}, all::Vector{Int}, must::Vector{Int})
     seen = Int[]
-    for op in ops, v in op.args
-        v == 0 || account_about!(w, i, origins, ops, v, all, seen)
+    for k = 1:length(ops), v in ops[k].args
+        v == 0 || account_about!(w, i, origins, ops, v, all, seen, k)
     end
     account_covers!(w, i, seen, must)
     return nothing

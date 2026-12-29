@@ -57,6 +57,7 @@ const REFUSAL_CODES = Pair{Symbol,Symbol}[
     :too_large    => :too_large,
     :setup        => :setup,
     :accounting   => :internal_error,
+    :loop_store   => :loop_store,
     :solution     => :internal_error,
     :internal     => :internal_error]
 const SHAPE_CODES = Pair{String,Symbol}[
@@ -235,6 +236,7 @@ function verdict(world::UInt, mi::MethodInstance, table::RowTable=ROW_TABLE[])
         lower_all!(L)
         solve!(L)
         policy!(L)
+        loop_stores!(L)
         for c in L.cfns
             c.number <= length(L.order) || (isempty(c.violations) || push!(problems, Problem(:internal, :internal_error, "a trusted function has a violation", nothing, NO_PLACE, 0)); continue)
             for (vs, kind) in ((c.violations, :violation), (c.lints, :lint)), v in vs
@@ -244,6 +246,9 @@ function verdict(world::UInt, mi::MethodInstance, table::RowTable=ROW_TABLE[])
             end
         end
         violated(L) == any_error(problems) || push!(problems, Problem(:internal, :internal_error, "a violation was lost", nothing, NO_PLACE, 0))
+        for fn in L.order, r in fn.refusals
+            add_problem!(problems, L, calls, callers, fn, r)
+        end
         any_error(problems) && return Verdict(false, problems, methods)
 
         part = "the second look at the regions"

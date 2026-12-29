@@ -193,7 +193,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
             bck_str(BCK_WHY_HANDLER, ": ", why, ", in ", (where_::MethodInstance).specTypes)))
         return true
     end
-    r = findall(tt, method_table(interp); limit=16)
+    r = bck_findall(prog, tt, 16)
     (r === nothing || length(r) == 0) && return why_all("its methods are not known", nothing)
     strict = given === GIVEN_FOLLOWED # code of a user
     all_ = strict # look at all functions, also at those whose types say that no such object gets there
@@ -209,6 +209,8 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
     roots = length(todo)
     first_ = copy(todo)
     seen = IdSet{Any}()
+    skipped = nothing # a method in which a call was not looked at, since the method throws an error after it
+    handler = false   # was there any handler?
     while !isempty(todo)
         x = popfirst!(todo)
         mi = isa(x, CodeInstance) ? get_ci_mi(x) : x::MethodInstance
@@ -241,13 +243,16 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
         end
         why = bck_method_handlers(prog, m, mi, strict)
         why === nothing || return why_all(why, mi)
+        handler |= bck_has_handler(prog, m, mi)
         ci = isa(x, CodeInstance) ? x : get(code_cache(interp), mi, nothing)
         frame = nothing
         # A call that inference did not resolve has no edge. It taints the effect `nonoverlayed`, here and in all callers.
         if !(isa(ci, CodeInstance) && isdefined(ci, :edges) && isdefined(ci, :rettype) && decode_effects(ci.ipo_purity_bits).nonoverlayed === ALWAYS_TRUE)
             frame = bck_frame(prog, mi)
             frame === nothing && return why_all("inference failed", mi)
-            bck_unresolved_may_hold(frame, all_ ? nothing : held) && return why_all("a call is not resolved", mi)
+            u = bck_unresolved_may_hold(frame, all_ ? nothing : held, !strict)
+            u === false || (skipped = mi)
+            u === true && return why_all("a call is not resolved", mi)
             edges = materialize_inference_edges(frame.edges)
             rt = widenconst(ignorelimited(frame.result.result))
         else
@@ -260,6 +265,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
             all_ = true
             empty!(seen); empty!(todo); append!(todo, first_)
             roots = length(todo)
+            skipped = nothing
             continue
         end
         i = 1
@@ -278,7 +284,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
                 end
                 i += n + 1
                 methods || continue
-                ms = findall(sig, method_table(interp); limit=n)
+                ms = bck_findall(prog, sig, n, true)
                 ms === nothing && return why_all("a call is not resolved", mi)
                 for match in ms
                     push!(todo, specialize_method(match))
@@ -288,7 +294,13 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
             end
         end
     end
+    # Without a handler, the error leaves the function `tt` as well, and what its caller does with an error is looked at there
+    skipped === nothing || !handler || return why_all("a call is not resolved, before an error that may be caught", skipped)
     return false
+end
+function bck_has_handler(prog::BckProgram, m::Method, mi::MethodInstance)
+    src = isdefined(m, :generator) ? retrieve_code_info(mi, get_inference_world(prog.interp)) : isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    return Base.any(s -> isa(s, EnterNode) && s.catch_dest != 0, (src::CodeInfo).code)
 end
 
 # Functions of the C library and the runtime that have no handler of their own, call no Julia function, and keep none of their arguments.
@@ -450,9 +462,10 @@ function bck_may_hold(@nospecialize(t), held::Vector{Any}, seen::Vector{Any}=Any
 end
 
 # Is there a call in this method that inference did not resolve, and that gets something which may refer to one of these types? With
-# `nothing`, that does not matter.
-function bck_unresolved_may_hold(frame::InferenceState, held::Union{Nothing,Vector{Any}})
+# `nothing`, that does not matter. The result is `nothing` if the method always throws an error after these calls, for which `errors` has to be set.
+function bck_unresolved_may_hold(frame::InferenceState, held::Union{Nothing,Vector{Any}}, errors::Bool)
     src = frame.src
+    r = false
     for i = 1:length(src.code)
         stmt = src.code[i]
         isexpr(stmt, :(=)) && (stmt = stmt.args[2])
@@ -480,9 +493,32 @@ function bck_unresolved_may_hold(frame::InferenceState, held::Union{Nothing,Vect
             ok && continue
         end
         bck_all_edges(info) && continue
-        held === nothing && return true
-        for a in stmt.args
-            bck_may_hold(argextype(a, src, frame.sptypes), held) && return true
+        if held !== nothing
+            Base.any(a -> bck_may_hold(argextype(a, src, frame.sptypes), held), stmt.args) || continue
+        end
+        errors && !bck_may_return(frame, i) || return true
+        r = nothing
+    end
+    return r
+end
+# Can the method return after the statement `i`? As far as inference knows which calls always throw an error. (A handler in the method does not count here.)
+function bck_may_return(frame::InferenceState, i::Int)
+    code = frame.src.code
+    reached = BitSet()
+    todo = Int[i]
+    while !isempty(todo)
+        i = pop!(todo)
+        (i in reached || i > length(code) || !was_reached(frame, i)) && continue
+        push!(reached, i)
+        s = code[i]
+        if isa(s, ReturnNode)
+            isdefined(s, :val) && return true
+        elseif isa(s, GotoNode)
+            push!(todo, s.label)
+        elseif isa(s, GotoIfNot)
+            push!(todo, s.dest, i + 1)
+        elseif frame.ssavaluetypes[i] !== Bottom
+            push!(todo, i + 1)
         end
     end
     return false
@@ -613,6 +649,9 @@ function bck_can_refer(@nospecialize t)
     return false
 end
 
+# Functions of the table give no array the buffer of another one of their arguments. Others can, also below a method that was checked, and their signature says so
+bck_never_links(callee::BckFn) = callee.status === :trusted && callee.mi === nothing
+
 # May a finalizer for an object of type `t` reach something that a hint could free?
 # It may run long after its object died, and in the newest world, where the function may have another method than the one that
 # was checked. So only the type counts here, and not what the finalizer does.
@@ -697,7 +736,7 @@ function bck_reach_op!(prog::BckProgram, R::BckReach, fn::BckFn, op::BckOp)
                 isempty(S) && continue
                 m = callee.mode[g]
                 m === M_MOVE && bck_join!(R, Int[ext], S)
-                m === M_BORROW || !any(a -> bck_can_refer(bck_vartype(fn, a)), S) || bck_join!(R, S, S)
+                m === M_BORROW || bck_never_links(callee) && !any(a -> bck_can_refer(bck_vartype(fn, a)), S) || bck_join!(R, S, S)
                 callee.ret == g && (result = S)
             end
             caught = bck_caught(prog, callee)
@@ -801,8 +840,9 @@ function bck_may_share(fn::BckFn, r::Int, seen::Vector{Tuple{BckFn,Int}}=Tuple{B
                 S = Int[op.args[i] for i = 1:length(op.args) if callee.group[i] == g && inr(op.args[i])]
                 isempty(S) && continue
                 callee.mode[g] === M_MOVE && return true
-                # an array that is alone cannot be put anywhere
-                length(S) == 1 && callee.ret != g && bck_has_buffer(bck_vartype(fn, S[1])) && continue
+                # An array that is alone cannot be put anywhere. But code of others that changes it can take the buffer out of it
+                length(S) == 1 && callee.ret != g && bck_has_buffer(bck_vartype(fn, S[1])) &&
+                    (callee.mode[g] === M_BORROW || bck_never_links(callee)) && continue
                 if callee.status !== :trusted
                     bck_may_share(callee, bck_region(callee, callee.params[g]), seen) && return true
                 elseif callee.mi !== nothing
@@ -820,7 +860,8 @@ end
 # May the callee give the array in its parameter `g` another buffer?
 function bck_may_grow(fn::BckFn, g::Int, seen::Vector{Tuple{BckFn,Int}}=Tuple{BckFn,Int}[])
     fn.mode[g] === M_MUT || return false
-    fn.status === :trusted && return fn.mi !== nothing || contains_is(BCK_GROWS, bck_table_name(fn))
+    # Functions of others may have given the old buffer to their result: `ret=:fresh` only says that the caller has no other name for it
+    fn.status === :trusted && return fn.mi === nothing && contains_is(BCK_GROWS, bck_table_name(fn))
     for (f, q) in seen
         f === fn && q == g && return false
     end
@@ -1919,7 +1960,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                     end
                     isempty(S) && continue
                     fn.mode[g] === M_MOVE && bck_join!(R, Int[ext], S)
-                    fn.mode[g] === M_BORROW || !any(v -> bck_can_refer(typeof_(v)), S) || bck_join!(R, S, S)
+                    fn.mode[g] === M_BORROW || bck_never_links(fn) && !any(v -> bck_can_refer(typeof_(v)), S) || bck_join!(R, S, S)
                     fn.ret == g && (result = S)
                 end
                 if fn.keeps

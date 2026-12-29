@@ -111,6 +111,8 @@ function bck_elements_tracked(@nospecialize t)
     return isempty(t.parameters) && bck_kind(t) === BCK_TRACKED
 end
 
+include("ssair/borrowck_disjoint.jl")
+
 bck_is_base(m::Module) = (r = moduleroot(m); r === Base || r === Core)
 
 # The world at the end of `Base`, before any other module was loaded into the system image. It is set in base/sysimg.jl, and
@@ -919,7 +921,7 @@ function _bck_not_closed(prog::BckProgram, @nospecialize(tt), called::Bool, conv
         why = bck_streams_not_closed(prog, tt)
         why === nothing || return why
     end
-    r = findall(tt, method_table(prog.interp); limit=16)
+    r = bck_findall(prog, tt, 16)
     r === nothing && return bck_str(BCK_WHY_UNKNOWN, ": too many methods match ", tt)
     given = called ? bck_given_functions(ps) : Any[]
     # In `g(x, y) for x in xs for y in ys` the functions are results of a function. The model iterates over the same object.
@@ -994,7 +996,9 @@ function bck_follow_all!(prog::BckProgram, @nospecialize(tt), todo::Vector{BckRe
                 why === nothing || return why
                 continue
             end
-            for match in bck_lookup!(prog, sig)
+            ms = bck_lookup!(prog, sig)
+            bck_all_found(prog, sig, ms, true) || return bck_str(BCK_WHY_UNRESOLVED, ": `", m.name, "` calls ", sig, ", which may be a method of others")
+            for match in ms
                 bck_is_base(match.method) || return bck_str(BCK_WHY_OTHERS, ": ", match.method.sig, " in ", match.method.module,
                                                             ", for the unresolved call ", sig, " in `", m.name, "`")
                 push!(todo, BckReached(specialize_method(match), true, false))
@@ -1068,7 +1072,7 @@ function bck_push_edges!(todo::Vector{BckReached}, prog::BckProgram, edges::Simp
             end
             i += n + 1
             if methods
-                ms = findall(sig, method_table(prog.interp); limit=n)
+                ms = bck_findall(prog, sig, n, true)
                 ms === nothing && return false
                 for match in ms
                     push!(todo, BckReached(specialize_method(match), looked, true))
@@ -1103,6 +1107,87 @@ function bck_follow!(prog::BckProgram, mi::MethodInstance, edges::SimpleVector)
     return
 end
 
+# A lookup for types that are not those of one object takes intersections of types, and these can be wrong: then a method is missing in the result, or it is there
+# for too few types. Nobody notices this when the program is compiled, but the call goes to the method when it runs. So these are the only ways to be sure that `found`
+# is everything that a call with the signature `sig` can get to: each method of the function is in it, for all values that are in both signatures, or cannot be for
+# any of these values, or one that is for all of them is chosen before it.
+# If the caller is a method of a program, then a method that is defined later has to be found out about as well. The runtime uses the same intersections to
+# decide what is invalid, so there is an edge to all methods of the function. In Base, only the methods of others that are there now are looked at.
+function bck_all_found(prog::BckProgram, @nospecialize(sig), found::MethodLookupResult, inbase::Bool=false)
+    isdispatchtuple(sig) && return true
+    known = prog.shared.refused
+    key = Tuple{Val{inbase ? :found_in_base : :found},sig}
+    if !haskey(known, key)
+        caller, record = prog.record[], BckRecord()
+        prog.record[] = record
+        r = _bck_all_found(prog, sig, found, inbase)
+        prog.record[] = caller
+        known[key] = Core.svec(r, record)
+    end
+    r, record = known[key]::SimpleVector
+    bck_use!(prog, record::BckRecord)
+    return r::Bool
+end
+const BCK_MAX_METHODS = 200
+function _bck_all_found(prog::BckProgram, @nospecialize(sig), found::MethodLookupResult, inbase::Bool)
+    F = (unwrap_unionall(sig)::DataType).parameters[1]
+    isa(F, Type) && !has_free_typevars(F) || return false
+    if isType(F)
+        # a constructor: all methods for types with this name, whatever their parameters
+        W = unwrap_unionall(type_parameter(F))
+        isa(W, DataType) || return false
+        every = Tuple{Type{<:W.name.wrapper},Vararg{Any}}
+    else
+        is_no_type(F) || return false
+        every = Tuple{F,Vararg{Any}}
+    end
+    all_ = findall(every, method_table(prog.interp); limit=inbase ? -1 : BCK_MAX_METHODS)
+    all_ === nothing && return false
+    for x in all_
+        inbase && bck_is_base(x.method) && continue
+        some = false
+        for y in found
+            some |= x.method === y.method || sig <: y.method.sig && morespecific(y.method, x.method)
+        end
+        some || disjoint(x.method.sig, sig) || return false
+    end
+    for x in found
+        inbase && bck_is_base(x.method) && continue
+        x.spec_types == sig || meets(sig, x.method.sig, x.spec_types) || return false
+    end
+    if !inbase
+        edges = prog.record[].edges
+        push!(edges, every, Core.methodtable)
+        push!(edges, Base.any(m -> m.fully_covers, all_) ? length(all_) : -length(all_), every)
+        for x in all_
+            push!(edges, x.method)
+        end
+    end
+    return true
+end
+# The same for what inference found out about a call
+function bck_all_found(prog::BckProgram, @nospecialize(info::CallInfo), inbase::Bool=false)
+    if isa(info, UnionSplitInfo)
+        for x in info.split
+            bck_all_found(prog, x.atype, x.results, inbase) || return false
+        end
+        return true
+    elseif isa(info, MethodMatchInfo)
+        return bck_all_found(prog, info.atype, info.results, inbase)
+    elseif isa(info, Union{ModifyOpInfo,TaskCallInfo,MethodResultPure,VirtualMethodMatchInfo})
+        return bck_all_found(prog, info.info, inbase)
+    end
+    return isa(info, InvokeCallInfo) # one method, that somebody named
+end
+bck_unsure_msg(@nospecialize(f)) =
+    bck_str("dynamic dispatch: it is not certain which methods of `", f, "` this call can get to, as the types of the arguments are not known exactly")
+
+# `findall`, or `nothing` if it is not certain that these are all
+function bck_findall(prog::BckProgram, @nospecialize(sig), limit::Int, inbase::Bool=false)
+    r = findall(sig, method_table(prog.interp); limit)
+    return r !== nothing && bck_all_found(prog, sig, r, inbase) ? r : nothing
+end
+
 # All methods for this signature, with an edge as if inference had resolved a call of it
 function bck_lookup!(prog::BckProgram, @nospecialize sig)
     ms = findall(sig, method_table(prog.interp); limit=-1)::MethodLookupResult
@@ -1120,7 +1205,7 @@ end
 
 # The only method for this signature, with an edge as above, or `nothing`
 function bck_one_method(prog::BckProgram, @nospecialize sig)
-    r = findall(sig, method_table(prog.interp); limit=1)
+    r = bck_findall(prog, sig, 1)
     r !== nothing && length(r) == 1 && r[1].fully_covers || return nothing
     bck_lookup!(prog, sig)
     return r[1]
@@ -1136,7 +1221,7 @@ function bck_is_own_call(prog::BckProgram, argtypes::Vector{Any}, @nospecialize(
     n = isa(info, NoCallInfo) ? nothing : nsplit(info)
     if n === nothing
         sig = Tuple{argtypes...}
-        r = findall(sig, method_table(prog.interp); limit=16)
+        r = bck_findall(prog, sig, 16)
         (r === nothing || length(r) == 0) && return false
         for match in r
             bck_is_base(match.method) || return false
@@ -1149,7 +1234,7 @@ function bck_is_own_call(prog::BckProgram, argtypes::Vector{Any}, @nospecialize(
         bck_is_base(match.method) || return false
         found = true
     end
-    return found
+    return found && bck_all_found(prog, info)
 end
 function bck_result_type(prog::BckProgram, @nospecialize x)
     ci = isa(x, CodeInstance) ? x : get(code_cache(prog.interp), x::MethodInstance, nothing)
@@ -1290,6 +1375,7 @@ function bck_resolved!(todo::Vector{BckReached}, prog::BckProgram, @nospecialize
         return true
     end
     isa(info, Union{MethodMatchInfo,UnionSplitInfo,InvokeCallInfo}) || return isa(info, GlobalAccessInfo)
+    bck_all_found(prog, info, true) || return false
     k = 0
     for i = 1:nsplit(info)::Int, match in getsplit(info, i)
         k += 1
@@ -1447,7 +1533,7 @@ function bck_table_entry(prog::BckProgram, @nospecialize(f), argtypes::Vector{An
         (isa(f, Type) ? Tuple{argtypes...} : sig) <: e.sig || continue
         # Nobody else may have defined a method for these types
         full = Tuple{argtypes...}
-        r = findall(full, method_table(prog.interp); limit=16)
+        r = bck_findall(prog, full, 16)
         r === nothing && return nothing
         for m in r
             bck_is_base(m.method) || return nothing
@@ -1471,7 +1557,7 @@ function bck_converts(prog::BckProgram, @nospecialize(f), argtypes::Vector{Any})
         X = argtypes[i]
         isvarargtype(X) && return Pair{Int,MethodMatch}[]
         sig = Tuple{typeof(convert),bck_type_of_type(T),X}
-        r = X <: T ? findall(sig, method_table(prog.interp); limit=1) : nothing
+        r = X <: T ? bck_findall(prog, sig, 1) : nothing
         r !== nothing && length(r) == 1 && r[1].fully_covers || return Pair{Int,MethodMatch}[] # not known, so it is refused
         bck_is_base(r[1].method) && continue
         bck_lookup!(prog, sig)
@@ -1745,6 +1831,7 @@ end
 # each call has a new type.
 function bck_is_endless(prog::BckProgram, fn::BckFn)
     length(prog.fns) > 5000 && return true
+    is_large_type((fn.mi::MethodInstance).specTypes) && return true
     m = (fn.mi::MethodInstance).def
     n = 0
     c = fn.caller
@@ -2521,14 +2608,14 @@ function bck_builtin!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{A
             bck_any_bits_fine(t) || bck_is_named(st, args[2]) || return bck_bad!(st, :unsupported, bck_bits_msg(t), args)
         end
         return bck_fresh!(st, dst)
-    elseif f === Core.getfield
+    elseif f === Core.getfield && length(args) >= 3
         return bck_getfield!(st, args, dst)
     elseif f === Core.setfield! && length(args) >= 4
         return bck_setfield!(st, args, dst)
     elseif f === Core.tuple
         bck_split!(st, widenconst(st.ir.stmts[idx][:type]), args, dst) && return
         return bck_copy!(st, dst, bck_uses!(st, args, 2))
-    elseif f === typeassert || f === compilerbarrier
+    elseif (f === typeassert || f === compilerbarrier) && length(args) == 3
         x = args[f === typeassert ? 2 : 3]
         if bck_lookup(st, x) == V_EXCEPTION
             return bck_bad!(st, :unsupported, "the caught exception is used; it may refer to anything")
@@ -2822,6 +2909,7 @@ function bck_generic!(st::BckExtract, idx::Int, @nospecialize(f), args::Vector{A
         return bck_bad!(st, :unsupported, bck_str("dynamic dispatch: the method of `", f === nothing ? argtypes[1] : f,
             "` for (", Base.join(argtypes[2:end], ", "), ") is only known at run time"), args)
     end
+    bck_all_found(prog, info) || return bck_bad!(st, :unsupported, bck_unsure_msg(f === nothing ? argtypes[1] : f), args)
     matches = Tuple{MethodMatch,Union{Nothing,CodeInstance}}[]
     k = 0
     for i = 1:n
@@ -3619,6 +3707,7 @@ function bck_apply!(st::BckExtract, idx::Int, args::Vector{Any}, @nospecialize(i
         bck_inbounds(st, idx) && bck_violation!(st.fn, :bounds, idx, bck_str("`@inbounds` turns off the bounds check of `", f, "`"))
         return bck_trusted_call!(st, idx, e, vals, types, dst)
     end
+    bck_all_found(st.prog, call) || return bck_bad!(st, :unsupported, bck_unsure_msg(f === nothing ? types[1] : f), args)
     ns = nsplit(call)
     (ns === 1 && length(getsplit(call, 1)) == 1) || return bck_bad!(st, :unsupported, "a call with `...` has several possible methods", args)
     return bck_match_call!(st, idx, vals[1:1] => vals[2:end], getsplit(call, 1)[1], getedge(call, 1), dst)
@@ -4948,6 +5037,20 @@ What is checked is the code from `bck_infer`, the same as in `check_program`. Hi
 evaluated or removed already. So this is analyzed as well.
 """
 function borrowck_pass!(ir::IRCode, sv::OptimizationState)
+    r = try
+        _borrowck_pass!(ir, sv)
+    catch e
+        e isa InterruptException && Base.rethrow()
+        BCK_REASONS[] === nothing || push!(BCK_REASONS[]::Vector{Any}, Pair{Any,Any}(sv.linfo.specTypes, bck_str("the checker has failed: ", typeof(e))))
+        # An error of the checker is no reason to run other code than without annotation. There are no hints, and nothing of what was found out is kept
+        bck_remove_guard!(ir)
+        return nothing
+    end
+    isa(r, BorrowckState) && !isempty(r.fn.hints) && !r.rejected || return r
+    # This changes `ir`, so it is not done above
+    return BorrowckState(r.prog, r.fn, bck_remove_guard!(bck_insert_hints!(r.prog, r.fn, ir, sv)), false)
+end
+function _borrowck_pass!(ir::IRCode, sv::OptimizationState)
     mi = sv.linfo
     isa(mi.def, Method) || return nothing
     # Another interpreter can have other methods (`OverlayMethodTable`) or rules than those that are looked at here
@@ -4975,7 +5078,7 @@ function borrowck_pass!(ir::IRCode, sv::OptimizationState)
         # Such a method is not inlined, so that all hints are in code that was checked
         sv.src.inlining = SRC_FLAG_NEVER_INLINE
         BCK_STATS[3] += 1
-        ir = bck_insert_hints!(prog, fn, ir, sv)
+        return BorrowckState(prog, fn, ir, false)
     end
     return BorrowckState(prog, fn, bck_remove_guard!(ir), false)
 end

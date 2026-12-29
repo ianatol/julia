@@ -449,13 +449,18 @@ end
     @test !BC.only_type(TE{Vector{TV}})
     for (a, b) in Any[(Union{}, Any), (Union{}, Tuple), (Union{}, Int), (TE{Int}, Int), (TE{Int}, TE{String}), (TE{Int}, UnionAll), (TE{Vector}, DataType), (Int, Type), (String, DataType), (Vector, Type{Int}),
                       (Int, Integer.name === nothing ? 0 : String), (Int, AbstractString), (Vector{Int}, Vector{Any}), (Vector, Dict), (Array{Int}, Dict{Int}), (AbstractString, Number), (Tuple{Union{Int,Int8}}, Tuple{Union{String,Char}}),
-                      (Tuple{Int,Vararg{Any}}, Tuple{}), (Vector{Int}, Matrix{Int}), (AbstractVector{Int}, AbstractVector{Char}), (Vector{Int}, Vector{<:AbstractString})]
+                      (Tuple{Int,Vararg{Any}}, Tuple{}), (Vector{Int}, Matrix{Int}), (AbstractVector{Int}, AbstractVector{Char}), (Vector{Int}, Vector{<:AbstractString}),
+                      # types that are not equal
+                      (Type{Vector{Int}}, Type{Vector{Char}}), (Type{Vector{Int}}, Type{Dict{K}} where K), (Type{Int}, Type{<:AbstractString}), (Type{Union{Int,Char}}, Type{Int}), (Type{Vector}, Type{Vector{Int}})]
         @test (a, b, BC.disjoint(a, b), BC.disjoint(b, a)) == (a, b, true, true)
     end
     for (a, b) in Any[(Any, Any), (Tuple{Any}, Any), (Tuple{Any}, Tuple), (Tuple{Int}, Tuple{Any}), (Int, Integer), (Int, Any), (TE{Int}, Any), (TE{Int}, Type), (TE{Int}, Type{Int}), (TE{Int}, TE{Int}), (Type, Any), (Type{<:Integer}, Type{Int}),
                       (Type{Int}, Type{<:Integer}), (DataType, Type{Int}), (Tuple{Union{Int,Int8}}, Tuple{Union{String,Int}}), (AbstractArray, DenseArray), (DenseArray, Vector), (Vector{T} where T<:Integer, Vector{Int}), (Vector, Array{Int}),
                       (Type{Union{Int,Int8}}, Type{Union{Int8,Int}}), (Type{Tuple{Any}}, Type{Tuple{T}} where T), (Union, Type{Union{Int,Int8}}), (Vector{Int}, Vector{Int}), (Core.TypeofBottom, Type), (Union{Int,DataType}, Type), (Tuple{DataType}, Union{Tuple{Type{Int}},Int}), (AbstractVector{<:Integer}, AbstractVector{Int}), (Core.TypeofBottom, Type{Union{}}),
-                      (Function, Union{Int,typeof(sin)}), (Vector{Tuple{T}} where T, Vector{Tuple{Int}})]
+                      (Function, Union{Int,typeof(sin)}), (Vector{Tuple{T}} where T, Vector{Tuple{Int}}),
+                      # `Tuple{Union{Int,Char}}` is a `DataType`, and equal to the `Union`
+                      (Type{Union{Tuple{Int},Tuple{Char}}}, DataType), (Type{Union{Tuple{Int},Tuple{Char}}}, Type{Tuple{Union{Int,Char}}}), (Type{Tuple{Union{Int,Char}}}, Union), (Type{Vector}, DataType),
+                      (Type{Vector{Int}}, Type{Vector{T}} where T), (Type{Vector{Int}}, Type{<:AbstractVector})]
         @test (a, b, BC.disjoint(a, b), BC.disjoint(b, a)) == (a, b, false, false)
     end
 end

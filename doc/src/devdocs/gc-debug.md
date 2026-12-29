@@ -38,8 +38,8 @@ variables are recognized at startup.
 `jl_gc_release_memory` lets the GC free the data of a `Memory` before the next
 collection. The experimental [borrow checker](borrowck.md) inserts calls of it. If this variable is
 set to a value other than `0`, then the data is filled with the byte `0xdb` and leaked
-instead, so that wrong uses become visible. If the same `Memory` is released again, a
-message and a backtrace are printed.
+instead, so that wrong uses become visible. For data that is in the same cell as the header of the `Memory`
+(`jl_gc_free_inline_memory`), a message and a backtrace are printed if it is released again.
 
 ### `JULIA_GC_WAIT_FOR_DEBUGGER`
 

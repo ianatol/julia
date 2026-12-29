@@ -100,8 +100,14 @@ function add_body!(K::Kernel, key::FnKey)
         end
         n < MAX_BODIES_OF_METHOD || return refusal(0, :too_large, TOO_LARGE_METHOD)
     end
+    is_large_type(key.mi.specTypes) && return refusal(0, :too_large, TOO_LARGE_TYPE)
     ir = kernel_ir(K, key)
     ir isa Refusal && return ir
+    if key.consts !== ()
+        # there is only one native code, for all values of the constants, and it can have a shape that is not here
+        r = kernel_ir(K, FnKey(key.mi))
+        r isa Refusal && r.phrase === :native && return r
+    end
     why = widened(K, key.mi)
     why === nothing || return refusal(0, :native, why)
     L === nothing || (add_fn!(L, key, ir).maker = maker_id(K, key.mi))

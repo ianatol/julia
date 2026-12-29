@@ -153,7 +153,19 @@ const ERRORS = [
         "@borrowck f(n::Int) = (local y; n > 1 && (y = n); n + 1; y)",
         "@borrowck f(n::Int) = n > 1 ? n : n > 0",
         "@borrowck f(n::Int) = (v = 1; for i in 1:n; v = v === 1; end; v === 1 ? 1 : 2)",
+        "@borrowck f(n::Int) = (v = ([1],); for i in 1:n; v = (v[1] isa Vector{Int},); end; v[1] isa Bool)",
+        "@borrowck f(n::Int) = n > 1 ? (n > 2,) : (1,)",
+        "struct P; x::Union{Nothing,Bool}; end\n@borrowck f(n::Int) = P(n > 1).x === nothing",
+        "mutable struct P; x::Union{Nothing,Bool}; end\n@borrowck f(n::Int) = (p = P(nothing); p.x = n > 1; p.x === nothing)",
+        "@borrowck f(n::Int) = Core.ifelse(n > 3, n > 1, nothing) === nothing",
+        "@noinline @borrowck g(x::Int) = x > 1\n@noinline @borrowck g(x::Float64) = 1\n@borrowck f(n::Int) = g(n > 1 ? n : 1.0) === 1",
         "@borrowck f(n::Int) = (x = Core.Intrinsics.sitofp(Float16, n); 1)"))...,
+    # stores that can happen twice
+    (("A16", "stores.jl", "    is_in_loop(w, number, idx) || number in w.looped || return nothing\n", "    return nothing\n", "f, (Int,)", "mutable struct H; a::Vector{Int}; end\n" * source, identity) for source in (
+        "@borrowck f(n::Int) = (h = H([1]); c = [2]; for i in 1:n; h.a = c; end; h.a[1])",
+        "@borrowck f(n::Int) = (v = Vector{Vector{Int}}(undef, 1); c = [2]; for i in 1:n; v[1] = c; end; length(v[1]))",
+        "@own h=:mut c=into(h) g(h::H, c::Vector{Int}) = (h.a = c; nothing)\n@borrowck f(n::Int) = (h = H([1]); c = [2]; for i in 1:n; g(h, c); end; h.a[1])",
+        "@own h=:mut c=into(h) g(h::H, c::Vector{Int}, n::Int) = (h.a = c; n < 1 ? 0 : g(h, c, n - 1))\n@borrowck f(n::Int) = (h = H([1]); g(h, [2], n))"))...,
     ("A13", "interface.jl", "    isempty(native.known.lost) || return nothing\n", "",
         "f, (Int,)", "@borrowck f(n::Int) = (h = k -> (r = Ref(k); r[] * 1000); h(5) + n)", identity),
     # an error in what the gate and the audit share
@@ -201,7 +213,7 @@ end
         println(rpad(rule, 4), " ", rpad(file, 10), " verify: ", rpad(isempty(verify) ? "nothing" : join(verify, ' '), 10), " audit: ", join(audit, ' '))
         @test (rule, status, rule in audit) == (rule, :solved, true)
     end
-    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:15
+    @test sort!(unique!([parse(Int, e[1][2:end]) for e in ERRORS])) == 1:16
     load_core()
 end
 

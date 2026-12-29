@@ -373,11 +373,34 @@ end
 """)
 _borrowck_explain!(:mixed_bool, "a `Bool` or something else", """
 A variable or a result is sometimes a computed `Bool`, and sometimes something else. Julia's compiler can mix up such values. Return the same type everywhere, for example `false` instead of `nothing`.
-(The literals `true` and `false` are not a problem.)
+(The literals `true` and `false` are not a problem.) The same holds for a part of a tuple or of another object, and for a field that is not declared as `Bool` and gets one.
 """, """
 @borrowck f(n::Int) = n > 1 ? n > 2 : 0
 """, """
 @borrowck f(n::Int) = n > 1 ? n > 2 : false
+""")
+_borrowck_explain!(:loop_store, "stored here", """
+A reference to an object is stored in a field or an array in a loop, or in a function that a loop calls. When this happens, the garbage collector has to be told. Julia's compiler can move this
+out of the loop, and then the object may be freed while it is still used. This is only certain not to happen if the stored object, or the one that it is stored in, was created in the same round of
+the loop. So store a new object each time, for example a copy, or store it once, before the loop or after it.
+""", """
+@borrowck function f(n::Int)
+    v = Vector{Vector{Int}}(undef, n)
+    x = [1, 2]
+    for i in 1:n
+        v[i] = x
+    end
+    return length(v)
+end
+""", """
+@borrowck function f(n::Int)
+    v = Vector{Vector{Int}}(undef, n)
+    x = [1, 2]
+    for i in 1:n
+        v[i] = copy(x)
+    end
+    return length(v)
+end
 """)
 _borrowck_explain!(:unknown_kind, "called here", """
 A function with a type parameter is called with a type as its argument, such as `Int`, but the compiler only knows that it is some `DataType`. It can then run the code for another type.
@@ -482,7 +505,7 @@ julia> Base.borrowck_explain(:mixed_bool)
 error[mixed_bool]
 
 A variable or a result is sometimes a computed `Bool`, and sometimes something else. Julia's compiler can mix up such values. Return the same type everywhere, for example `false` instead of `nothing`.
-(The literals `true` and `false` are not a problem.)
+(The literals `true` and `false` are not a problem.) The same holds for a part of a tuple or of another object, and for a field that is not declared as `Bool` and gets one.
 
 This is refused:
 
@@ -582,6 +605,7 @@ function _borrowck_headline(g::_BorrowckGroup)
         return isempty(name) ? string(f, " has a variable that may have no value") : string("`", name, "` may have no value")
     end
     g.code === :mixed_bool && return string(f, " has a variable or result that is a `Bool` or something else")
+    g.code === :loop_store && return string(f, " stores the same object in a loop")
     g.code === :unknown_kind && return string(f, " passes on a type without knowing which one it is")
     g.code === :half_precision && return string(f, " computes with numbers of 16 bits")
     g.code === :too_large && return "the program is too large"
@@ -638,6 +662,7 @@ _borrowck_short_help(code::Symbol) =
     code === :try_block ? String["test the condition that would throw before, for example `length(v) >= i ? v[i] : 0`"] :
     code === :maybe_undefined ? String["give the variable a value before the first branch or loop"] :
     code === :mixed_bool ? String["return the same type everywhere"] :
+    code === :loop_store ? String["store a new object in each round, such as `copy(x)`, or store it before or after the loop"] :
     code === :unknown_kind ? String["write the type as a literal, or declare the argument as `::Type{T}`"] :
     code === :unconfirmed_types ? String["for a comparison with a number, write one of the same type, such as `x > 3.0` instead of `x > 3`"] :
     code === :half_precision ? String["use `Float32` or `Float64`"] :

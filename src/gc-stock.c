@@ -960,19 +960,14 @@ static void gc_account_freed_malloced_memory(size_t freed, size_t nfreed) JL_NOT
 }
 
 // Set by `JULIA_GC_POISON_RELEASED`: `jl_gc_release_memory` fills the block with 0xdb and leaks
-// it instead of freeing it, and reports when the same `Memory` is released again.
+// it instead of freeing it, and `jl_gc_free_inline_memory` reports when it gets the same cell again.
 static int gc_poison_released = 0;
 #define GC_RELEASE_BATCH (1024 * 1024)
 
 JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
 {
-    if (jl_genericmemory_how(m) != JL_GENERICMEMORY_GCMANAGED) {
-        if (__unlikely(gc_poison_released) && m->ptr == NULL && m->length != 0) {
-            jl_safe_printf("ERROR: data of Memory %p released twice\n", (void*)m);
-            jl_fprint_backtracet(ios_safe_stderr, jl_current_task);
-        }
-        return 0;
-    }
+    if (jl_genericmemory_how(m) != JL_GENERICMEMORY_GCMANAGED)
+        return 0; // also if it was released before: two arrays that share it may both have a hint
     // Marking a buffer of references reads it, even if only a stale root has the `Memory`.
     const jl_datatype_layout_t *layout = ((jl_datatype_t*)jl_typetagof(m))->layout;
     if (layout->flags.arrayelem_isboxed || layout->first_ptr >= 0)
@@ -1056,6 +1051,7 @@ JL_DLLEXPORT int jl_gc_free_inline_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
         jl_fprint_backtracet(ios_safe_stderr, jl_current_task);
         return 0;
     }
+    // This also refuses a cell that is on a free list already, see below
     if (jl_genericmemory_how(m) != JL_GENERICMEMORY_INLINED || m->length == 0)
         return 0;
     const jl_datatype_layout_t *layout = ((jl_datatype_t*)jl_typetagof(m))->layout;
@@ -1081,6 +1077,8 @@ JL_DLLEXPORT int jl_gc_free_inline_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
         o->header = GC_FREED_CELL_HEADER;
         return 1;
     }
+    // Releasing it a second time would put it on the list twice. (Nothing notices if the cell has been used again by then.)
+    m->ptr = NULL;
     o->next = p->freelist;
     p->freelist = o;
     ptls->gc_early.has_cells = 1;

@@ -8,7 +8,7 @@ export load_core, run_check, without_shapes, Report, small_fn, parse_solution, s
 const C = Base.Compiler
 const TREE = normpath(joinpath(@__DIR__, "..", "..", ".."))
 const COREDIR = joinpath(TREE, "Compiler", "src", "ssair", "borrowck")
-const COREFILES = ["interface.jl", "tables.jl", "kinds.jl", "gate.jl", "lower.jl", "solve.jl", "verify.jl", "policy.jl",
+const COREFILES = ["../borrowck_disjoint.jl", "interface.jl", "tables.jl", "kinds.jl", "gate.jl", "lower.jl", "solve.jl", "verify.jl", "policy.jl", "stores.jl",
     "typecheck.jl", "account.jl", "records.jl", "verdict.jl"]
 const CORE = Ref{Module}()
 
@@ -28,7 +28,7 @@ function load_core(with::Pair{String,String}...)
         for (f, _) in with
             f in COREFILES || throw(ArgumentError("load_core: `$f` is not a file of the core"))
         end
-        dir = mktempdir()
+        dir = mkdir(joinpath(mktempdir(), "borrowck"))
         d = Dict{String,String}(with...)
         for f in vcat("BorrowCore.jl", COREFILES)
             cp(get(d, f, joinpath(COREDIR, f)), joinpath(dir, f))
@@ -43,7 +43,7 @@ end
 """
     without_shapes(f)
 
-Run `f` while neither the kernel nor the audit refuses code only for its shape, such as each `try` (`wrong_shape` and `account_shape`). For tests of the parts behind these rules, which
+Run `f` while neither the kernel nor the audit refuses code only for its shape, such as each `try` (`wrong_shape` and `account_shape`), or for a reference that is stored in a loop. For tests of the parts behind these rules, which
 have to be right without them.
 """
 function without_shapes(f)
@@ -51,7 +51,9 @@ function without_shapes(f)
     off = Core.eval(BC, quote
         wrong_shape(interp::KernelInterpreter, tries::Bool, ir::IRCode) = nothing
         account_shape(w::AccountWalk, src::CodeInfo, ir::IRCode) = ""
-        (which(wrong_shape, (KernelInterpreter, Bool, IRCode)), which(account_shape, (AccountWalk, CodeInfo, IRCode)))
+        loop_stores!(L::Ledger) = nothing
+        account_stores!(w::AccountWalk) = nothing
+        (which(loop_stores!, (Ledger,)), which(account_stores!, (AccountWalk,)), which(wrong_shape, (KernelInterpreter, Bool, IRCode)), which(account_shape, (AccountWalk, CodeInfo, IRCode)))
     end)
     try
         return invokelatest(f)
@@ -147,6 +149,11 @@ function _run_check(BC::Module, mi::Core.MethodInstance, table, upto::Symbol)
         end
         isempty(violations) == !BC.violated(ledger) || error("`violated` does not agree with the violations")
         isempty(violations) || return report(:violations)
+        BC.loop_stores!(ledger)
+        for fn in ledger.order, r in fn.refusals
+            push!(refusals, (fn.key.mi.def, Int(r.idx), r))
+        end
+        isempty(refusals) || return report(:refused)
         upto === :solve && return report(:solved)
         for r in BC.verify(ledger)
             push!(refusals, (nothing, Int(r.idx), r))

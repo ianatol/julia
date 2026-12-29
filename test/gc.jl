@@ -430,7 +430,7 @@ end
     @test ignored(Base.StringMemory(5000))
     @test ignored(unsafe_wrap(Memory{Int}, Ptr{Int}(Libc.malloc(8000)), 1000; own=true))
 
-    # with the debugging switch, data stays and is overwritten, and a second release is reported
+    # with the debugging switch, data stays and is overwritten, and a second release of a cell is reported
     if Base.USING_STOCK_GC
         code = """
             release(m) = @ccall jl_gc_release_memory(m::Any)::Cint
@@ -442,6 +442,10 @@ end
         cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $code`, "JULIA_GC_POISON_RELEASED" => "1")
         err = IOBuffer()
         @test readchomp(pipeline(cmd; stderr=err)) == "(1, 0xdb, 0xdb, 0)"
+        @test isempty(take!(err))
+        code = "free(m) = @ccall jl_gc_free_inline_memory(m::Any)::Cint; twice(m) = (free(m), free(m)); print(twice(Memory{UInt8}(undef, 1000)))"
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $code`, "JULIA_GC_POISON_RELEASED" => "1")
+        @test readchomp(pipeline(cmd; stderr=err)) == "(1, 0)"
         @test occursin("released twice", String(take!(err)))
     end
 end
@@ -466,6 +470,14 @@ end
         end
         reused(100)
         @test reused(100) >= 990
+        # not a second time, and the two objects after it get different cells
+        function twice(n)
+            m = Memory{Int}(undef, n)
+            r = free(m), free(m)
+            a, b = Memory{Int}(undef, n), Memory{Int}(undef, n)
+            return r..., pointer(a) != pointer(b)
+        end
+        @test twice(100) === (Cint(1), Cint(0), true)
         # among others that stay, with collections
         function mixed(k)
             keep = Any[]

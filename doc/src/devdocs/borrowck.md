@@ -219,7 +219,8 @@ in which it was checked, and not with `--check-bounds=no`.
 described in this document. It has many special rules for functions of Base, and reviews have found programs that it wrongly accepts.
 
 If it finds no error, then the second one has to accept the program as well (`Compiler/src/ssair/borrowck/`, with a description in `interface.md`). It accepts only a small part of the
-language, refuses each call that it cannot read and that nobody has audited, and refuses all code with a shape that the compiler is known to get wrong, such as each `try`. Before it says yes,
+language, refuses each call that it cannot read and that nobody has audited, and refuses code of some shapes for which the compiler is known to make mistakes: each `try`, a variable that may have no value, a `Bool` that is something else in another
+case, and a reference that is stored in a loop, unless a new object is stored each time. This is a list, made by hand from the mistakes that were found, and it looks at the code before the optimiser has changed it. It is no promise that the compiler gets everything else right. Before it says yes,
 it looks at the whole program a second time in another way, and compares. So many safe programs are refused, and also most functions of Base, for example `sum`, `sort!` and `println`. Audited are, among others, `push!`, `pop!`, `append!`, `resize!`, `empty!`,
 `copy` and `copyto!` for vectors, `get`, `haskey` and `d[k]` for a `Dict` with `Int` keys, and `s[i]` and `ncodeunits` for a `String`, some of them only for certain element types. `contrib/borrowck/audit.jl list` shows all of them.
 
@@ -304,6 +305,18 @@ The checker treats some functions of Base in its own way: those in the table of 
 program can define methods of all of them for its own types. So each of these cases applies only if all methods that the call can reach belong to
 Julia itself (`bck_is_own_call`). Otherwise it is a call like any other, and the method of the program needs a signature. A method
 that is defined later invalidates the code that was checked.
+
+### Which methods a call can get to
+
+If the types of the arguments are not known exactly, then inference finds the methods with intersections of types. `typeintersect` is wrong for some signatures, mostly
+those with a `Union` that has type variables: it finds no value where there are some. Then inference does not know that a method exists which
+the call gets to when it runs. The checker does not repair this. It refuses each such call, unless a second test shows that nothing is missing
+(`bck_all_found`): for all methods of the function, one after the other, either the lookup found it, or a method that is more specific for all of these values,
+or both signatures have no value in common for a simple reason, such as two arguments of different concrete types. This test is in `borrowck_disjoint.jl`. It does not call `typeintersect`,
+and says "maybe" if in doubt. The signature that the lookup gives for each method is tested as well.
+A method that is defined later may not invalidate the code for the same reason, so the checked method gets an edge to all methods of the function.
+
+In code of Base, only the methods of others are looked at that way, because what Base does with its own methods was audited or tested as a whole.
 
 ### Trusted functions
 
@@ -617,6 +630,8 @@ and it was wrong each time: a store that allocates a box, or a variable that is 
   example, and `print` has a handler. A `Ptr` and an abstract type can hold anything. This only holds if no other way leads to the
   object. So if one of the functions with such an argument uses the current task, a scoped value, or a global that may refer to such an
   object (`bck_uses_context`), then all functions are searched without regard to types.
+  A call that is not resolved does not matter if the function always throws an error after it, as when it makes the message, and if there is no handler at all in
+  the search. Then this error leaves the function that was called, and counts as any other error of that call.
 * If the search leads to more than 2000 methods, the function counts as one with a handler.
 
 ### Objects that die before their region
@@ -633,12 +648,14 @@ that other code can reach.
   related to nothing if a call returns something *new*, and to `EXT` after `recv` or `join`, and for the result of a callee
   that did not create it.
 * `store` relates all that reaches the object to all that reaches the value. A call does the same with the arguments
-  of each `:mut` region, but only if one of them has a type that can hold a new reference. `send`, `spawn` and `:move`
+  of each `:mut` region. For functions of the table in `base/borrowck.jl` it does so only if one of them has a type that can hold a new
+  reference. Trusted functions of others can also give an array the buffer of another one, so their arguments are always related. `send`, `spawn` and `:move`
   relate them to `EXT`, and something unknown relates all of its operands to `EXT`.
 * Where paths meet, the pairs are united. A handler gets the pairs from before and after each operation that can go to it.
 
-This over-approximates sharing. Each rule adds all pairs that the operation can create, given a correct relation before it,
-and the signature of a callee says which regions it can link. The only pairs that are removed are those of a variable that is
+This is meant to over-approximate sharing: each rule should add all pairs that the operation can create, given a correct relation before it.
+That is an argument about each rule, and not a proof. It rests on the signatures of the callees, which say which regions they can link, on the list of functions of
+the table that give no array the buffer of another one, and on every method that a call can get to being known (`bck_all_found`). The only pairs that are removed are those of a variable that is
 overwritten. An array `v` is released at a point where no live variable is related to it, nor `EXT`. Then no
 execution can reach its buffer from there on: it would need a variable, or outside code, that reaches it.
 
@@ -654,8 +671,8 @@ What is released there:
 * **Growth.** After a call that may grow the vector `v`, the `Memory` that `v` had before the call, if `v` has another one
   now. `m === v.ref.mem` is tested at run time, so nothing is needed about when a vector grows. The question is whether
   another *array* shares the `Memory`; other references to `v` do not matter, since they see its new buffer. The region of `v`
-  is searched for everything that can make one: `reshape`, `vec`, any other function that is not on a list, a `load`
-  of a `MemoryRef`, or a container or callee from which an unknown array comes. If there is any, there is no hint. It
+  is searched for what can make one: `reshape`, `vec`, any other function that is not on a list, any trusted function of others that may change
+  one of the arrays, a `load` of a `MemoryRef`, or a container or callee from which an unknown array comes. If there is any, there is no hint. It
   must be in a region that was created here, so a method that grows its argument cannot free the old buffer, but its caller
   can, after the call.
 
@@ -735,7 +752,8 @@ allocation of that size gets it. So this hint is stricter, and it is checked on 
 
 * after it nothing may read the header, not even the length, or compare the address. Numbers computed from the header before count as
   well, because LLVM may load them later;
-* no path has two of them for one object, or one after a `release`. The second one would free another object;
+* no path has two of them for one object, or one after a `release`. The second one would free another object, if the cell is in use again. If it is not, the
+  runtime notices it, because the first one clears the pointer to the data;
 * it is not used for fields and growth.
 
 A stale root, or a dead object, may still refer to the cell. When a collection starts, `gc_retire_freed_cells` makes
@@ -748,7 +766,7 @@ are about regions, and know no objects that share an address with an older one, 
 Below 500 bytes a free costs about as much as it saves.
 
 For debugging, `JULIA_GC_POISON_RELEASED=1` fills the block or cell with `0xdb` and leaks it instead of freeing it, and reports a
-second release of the same `Memory`.
+second release of the same cell. (The second release of a block does nothing: two arrays that share it may both have a hint.)
 
 ### When early frees pay off
 
@@ -858,7 +876,8 @@ hint is removed if a cleared value is used on some path after it. What makes thi
   the handler starts. Every statement may throw unless its kind never does or it is known to be `nothrow`. For
   example, `if x` throws an error that refers to `x`, unless `x` is known to be a `Bool`.
 * **Globals and literals** can be reached by everyone, and so can the scope of a `try` block (`Core.current_scope`). They count as `EXT`.
-* **Callees** that were checked, or that are in the table, have their signatures. For others, all operands and the result are
+* **Callees** that were checked, or that are in the table, have their signatures. What the first analysis found out about them is used here and not computed again, so
+  a wrong summary makes both wrong. For others, all operands and the result are
   linked, and with `EXT` too if they are not functions of Base, can call a method of others (`bck_not_closed`) or have a handler. There are
   three exceptions that are facts about Base:
   - Functions of Base do not make two arrays of plain data share a buffer if both exist already. Only `_take!` does
