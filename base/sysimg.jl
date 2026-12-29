@@ -72,6 +72,9 @@ isfile("userimg.jl") && error("""
 
 Base.__init_build()
 
+# The second half of the borrow checker, which needs all of Base. It remembers which methods there are now
+Base.include(Base.Compiler, string(Base.DATAROOT, "julia/Compiler/src/ssair/borrowck/BorrowCore.jl"))
+
 # What is defined up to here is Julia itself, for the borrow checker. This number is stored in the system image, and does not change in
 # an image that is made on top of it.
 Base.Compiler.BCK_OWN_WORLD[] = Base.get_world_counter()
@@ -142,6 +145,15 @@ let
     print("Total ─────── "); Base.time_print(stdout, tot_time         * 10^9); println();
 end
 
+# The methods of Base that somebody has read, for the borrow checker. This is done after the stdlibs, since they add methods to functions of Base.
+# A record that does not fit any more is not used, so that more programs are refused. This is not a reason to stop the build, but should not stay so
+@eval Base.Compiler.BorrowCore let file = joinpath($(@__DIR__), "borrowck_audit.jl"), why = Any[]
+    set_row_table!(row_table(read_records(file), Base.get_world_counter(), why))
+    for (id, text) in why
+        Base.println(Base.stderr, "WARNING: borrow checker: the audit record ", id, " is not used: ", text, ". See contrib/borrowck/audit.jl")
+    end
+end
+
 @eval Base BUILDROOT = ""
 Base.Compiler.set_typeinf_world!()
 
@@ -149,7 +161,15 @@ Base.Compiler.set_typeinf_world!()
 let m = Module(:BorrowckWorkload), file = joinpath(@__DIR__, "borrowck_precompile.jl")
     # not with `include`, which would add the file to the sources of Base
     Base.include_string(m, read(file, String), file)
-    Base.Compiler.precompile_borrowck!(Base.invokelatest(getglobal, m, :WORKLOAD))
+    entries = Base.invokelatest(getglobal, m, :WORKLOAD)
+    Base.Compiler.precompile_borrowck!(entries)
+    # the second half, and the text of the errors
+    for (f, types) in entries
+        report = Base.check_program(f, types)
+        any(d -> d.kind === :internal, report.diagnostics) && error("the borrow checker has failed for its workload: ", sprint(show, MIME("text/plain"), report))
+        sprint(show, MIME("text/plain"), report)
+        sprint(show, MIME("text/plain"), report; context = :color => true)
+    end
     # Its methods are of no use to anyone. Look for them in the method table, since some belong to functions without a name.
     workload = Method[]
     Base.visit(method -> (method.module === m && push!(workload, method); nothing), Core.methodtable)

@@ -201,7 +201,7 @@ end
     @test new(Expr(:new, typeof(x -> x + row), row)) == []      # a closure
     @test new(Expr(:new, Tuple{Int}, 1)) == [] && new(Expr(:new, BP.S)) == [] && new(Expr(:new, Base.IndexLinear)) == [] && new(Expr(:new, Complex{Int}, 1, 1)) == ["A6"]
     @test new(Expr(:new, A(1), 1); argtypes=Any[Core.TypeEgal{BP.Obj}], mi=ctor) == []
-    for T in (Any[Vector], Any[Integer], Any[Union{}], Any[Core.TypeofVararg]) 
+    for T in (Any[Vector], Any[Integer], Any[Union{}], Any[Core.TypeofVararg])
         @test "A6" in new(Expr(:new, T[1], 1))
     end
     @test all(isnothing, (BC.account_new_type(ir, Expr(:new, x)) for x in (Vector, Integer, Union{}, Union{Int,Char}, 1, Q(:a))))

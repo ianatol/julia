@@ -1,7 +1,8 @@
 # The parts of the borrow checker's core
 
 This file says what each file of this directory gets and has to leave behind, so that they can be written separately. `interface.jl` has the types, with a comment
-for each field. What is accepted, and why, is not repeated here. The core is experimental, is not a part of the build yet, and proves nothing about a program so far.
+for each field. What is accepted, and why, is not repeated here. The core is experimental, and proves nothing about a program so far.
+`base/sysimg.jl` loads it at the end of the build of Base, and `check_program` accepts no program without it.
 
 One policy holds everywhere: **what is not listed is refused**. A part that does not know what to do makes a refusal or a violation. It never guesses, and it
 never leaves something out silently.
@@ -15,6 +16,7 @@ solve!(L)                                  solve.jl                             
 policy!(L)                                 policy.jl                                more violations, and lints
 verify(L) -> Vector{Refusal}               verify.jl                                a second look at the solution
 account(world, mi, L) -> Vector{Refusal}   account.jl                               a second look at the program
+verdict(world, mi, table) -> Verdict       verdict.jl                               all of this, with the errors in a form for `check_program`
 ```
 
 After `check`, stop if `refused(L)`. After `policy!`, stop if `violated(L)`. The answer is yes only if both second looks return nothing. `run_check` in
@@ -392,7 +394,7 @@ Section 9 of the plan has the rules A1 to A9. It is only asked if there are no r
   the value for this edge, for a `return` the value. Each tracked operand has to be there, and the result of a statement with a call has to come from this call. A variable with an unknown origin is an error. Limits: variables that are parts of one value, or elements of one splatted tuple, are not told apart, as they have the same
   origin.
 
-`account_freeze!()` and `freeze_methods!()` have to be called once, at the end of the build of Base. Without the first one, each row fails with A3, and without the second one, all methods count as those of a user.
+`account_freeze!()` and `freeze_methods!()` have to be called once, at the end of the build of Base (these files do it when they are loaded). Without the first one, each row fails with A3, and without the second one, all methods count as those of a user.
 
 ### What `typecheck` tests
 
@@ -467,7 +469,9 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
 
 Each of these is run by itself: `joined.jl` (all parts together, and an error for each rule of the audit), `kernel.jl`, `signatures.jl`, `lowering.jl`, `verify.jl`, `account.jl` (with `account_parts.jl`), `typecheck.jl` (wrong types and wrong statements planted into all bodies of the small programs, with `--every` also into their native code, and old attacks without the other tests), `records.jl`, `stale.jl` (a changed program gets a new answer, and its old code is not used any more), `types.jl` (types as values, native code, what is compared at each check, and what was found late), `attacks.jl` (programs of attackers, each with one that is right), `evidence.jl`, and
 
-`julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
+`julia test/borrowck/core/runcore.jl [T1] [T7] [T8] [solutions] [ledgers] [--upto=gate|solve] [--verbose]` needs no new build: `core.jl` evaluates the core as the module `Base.Compiler.BorrowCore` in the running Julia. `load_core("gate.jl" => "/my/gate.jl")` takes one file from somewhere else.
+
+`julia test/borrowck/core/whole.jl [k/n]` is about `check_program`, with the core of the system image. After a change of the core it needs a new build.
 
 Do the tests notice a mistake in the core? `mutants.sh` tries each change that `mutants.jl` lists for the files that are given (hours), and `row_mutants.jl` errors in the fields of the rows (a minute). `mutants_known.txt` has the changes that no test can notice, each with the
 reason. After a change of the core, run it for the changed file. A survivor needs a test, or an entry there.

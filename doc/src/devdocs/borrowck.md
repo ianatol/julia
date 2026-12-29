@@ -90,7 +90,7 @@ not for memory safety.
 
 ### Violations
 
-`check_program` reports a rule and a line for each.
+`check_program` reports a rule and a line for each. What is not known to be safe is also an error, with a [code of its own](@ref borrowck-errors).
 
 | rule | violated by |
 |:--|:--|
@@ -103,6 +103,7 @@ not for memory safety.
 | `shared_state` | use of a global or literal that is not shared, or not constant |
 | `finalizer` | a finalizer that loads a tracked value, uses its object otherwise, or communicates |
 | `bounds` | an access that is neither checked nor within a statically known size |
+| `no_signature` | a method without `@borrowck` or `@own` that checked code calls. In the field `violations`, it can also be `unsupported` |
 | `unsupported` | everything the checker does not understand, with a reason |
 
 ## Signatures
@@ -205,12 +206,44 @@ annotated if every reachable method is one of:
 | status | text | meaning |
 |:--|:--|:--|
 | `:no_violations` | no violations found | the checker found no violations |
-| `:rejected` | violations found | there are violations, which the report lists |
-| `:rejected` | cannot be checked | likewise, but all of them are `unsupported` |
+| `:rejected` | breaks the rules of the borrow checker | at least one rule is violated |
+| `:refused` | is refused, as it is not known to be memory safe | no violation was found, but not everything could be checked |
 
 None of these is a guarantee: that no violations are found does not prove that the program is memory safe, and the checker itself is not
 proven to be right. The caller of the entry point has the obligations of its signature. The result holds for the world age
 in which it was checked, and not with `--check-bounds=no`.
+
+### [Two checkers](@id borrowck-two-checkers)
+
+`check_program` asks two checkers. The first one (`Compiler/src/ssair/borrowck.jl`) is the one that the compiler also runs for each annotated method, and that finds the hints. It is
+described in this document. It has many special rules for functions of Base, and reviews have found programs that it wrongly accepts.
+
+If it finds no error, then the second one has to accept the program as well (`Compiler/src/ssair/borrowck/`, with a description in `interface.md`). It accepts only a small part of the
+language, refuses each call that it cannot read and that nobody has audited, and refuses all code with a shape that the compiler is known to get wrong, such as each `try`. Before it says yes,
+it looks at the whole program a second time in another way, and compares. So many safe programs are refused, and also most functions of Base, for example `push!`, `sum` and `println`.
+
+A method that the compiler has checked alone was only seen by the first checker. That such a method runs without a `BorrowCheckError` does not mean that `check_program` accepts it.
+
+### [Errors](@id borrowck-errors)
+
+A report shows all errors of the checker that has found some, each with a code, the line in the program, the reason, and if possible what can be done:
+
+```
+error[try_block]: `first_or_zero` has a `try`, which cannot be checked
+ --> example.jl:2 in `first_or_zero`
+  |
+2 |     try
+  |     ^^^ a `try` starts here
+  |
+  = help: test the condition that would throw before, for example `length(v) >= i ? v[i] : 0`
+```
+
+`Base.borrowck_explain(:try_block)` prints more about a code, and `Base.borrowck_explain()` lists all. If something is wrong in a function of Julia, then the error is shown where the program
+calls it, and a note says what it is. These are the same errors as a vector of `Base.BorrowCheckDiagnostic` in the field `diagnostics`. `@check_program` throws a `Base.ProgramCheckError` with the
+report instead of running the program.
+
+A refusal is never lost. Each exception in a checker, also `StackOverflowError`, and each disagreement between its parts is an error with the code `internal_error`. It says that the checker has failed
+and not the program, which counts as refused. `ProgramReport` has the status `:no_violations` only if there is no error, and cannot be created otherwise.
 
 ### [Internal functions of Base](@id borrowck-promises)
 
@@ -910,7 +943,7 @@ These were not confirmed with a program, but are not excluded either:
   to `stderr`. This is the only method whose calls are not looked at. It gets nothing of the program.
 * **C functions that Base calls.** For functions of Base, the search for handlers does not refuse a C function that is not known. One that calls Julia code in
   a handler would not be found.
-* **The compiler and `check_program` can still differ.** Both infer the program, and where a recursion is cut off, or how a constant is used in code that is
+* **The compiler and `check_program` can still differ.** Both checkers infer the program, and where a recursion is cut off, or how a constant is used in code that is
   inlined, depends on the order. Then a method could throw a `BorrowCheckError` although `check_program` found nothing. That is an error, not
   an unsafe access.
 
@@ -935,10 +968,10 @@ containers that own their elements; hints for buffers of references.
 | line | meaning |
 |:--|:--|
 | `# entry: main()` | the entry point |
-| `# verdict: no_violations` or `rejected` | expected result; `rejected` is with at least the violation given by the next two lines |
+| `# verdict: no_violations` or `rejected` | expected result of the first checker; `rejected` is with at least the violation given by the next two lines |
 | `# rule: NAME`, `# at: TEXT` | the rule, and a part of the line that is reported |
 | `# hint: FUNCTION VARIABLE` | there is a hint for the region of this variable in this function. The region of `# no-hint:` has none |
 | `# why:` | the reason |
 
-`test/borrowck/programs/*.jl` are larger programs in which no violations are found, each with mutants that must be rejected. `demo.jl` there runs
+`test/borrowck/programs/*.jl` are larger programs in which the first checker finds no violations, each with mutants that must be rejected. `demo.jl` there runs
 the mutants without checks to show what goes wrong, and `bench.jl` measures the hints. See `common.jl` for the format.

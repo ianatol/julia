@@ -2,13 +2,13 @@
 
 # The user-facing side of the borrow checker: signatures, markers, library types, the table of trusted functions, and
 # `check_program`. All of this is experimental. The analysis is in Compiler/src/ssair/borrowck.jl, and the rules in
-# doc/src/devdocs/borrowck.md.
+# doc/src/devdocs/borrowck.md. What the checker reports, and `check_program`, are in borrowck_report.jl.
 
 """
     BorrowCheckError(rule::Symbol, msg::String, func::String, file::String, line::Int)
 
 A violation of the rules of the borrow checker. It is thrown by a method that was defined with [`@borrowck`](@ref) or
-[`@own`](@ref) and violates them, instead of running its body, and by [`@check_program`](@ref).
+[`@own`](@ref) and violates them, instead of running its body.
 
 !!! warning
     This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
@@ -19,22 +19,6 @@ struct BorrowCheckError <: Exception
     func::String
     file::String
     line::Int
-end
-
-function showerror(io::IO, e::BorrowCheckError)
-    print(io, "BorrowCheckError: ", e.msg, " [", e.rule, "]")
-    print(io, "\n  in `", e.func, "` at ", e.file, ":", e.line)
-    src = _borrowck_source_line(e.file, e.line)
-    src === nothing || print(io, "\n    ", lpad(string(e.line), 4), " | ", src)
-    nothing
-end
-
-function _borrowck_source_line(file::String, line::Int)
-    (line > 0 && isfile(file)) || return nothing
-    for (i, l) in enumerate(eachline(file))
-        i == line && return String(strip(l))
-    end
-    return nothing
 end
 
 function _borrowck_error(rule::Symbol, msg::String, mi, line::Int)
@@ -919,213 +903,6 @@ function _borrowck_table!()
     append!(Compiler.BCK_SHRINK, Any[pop!, popfirst!, resize!, empty!, deleteat!])
     append!(Compiler.BCK_WAITING, Any[Task, WaitEntry1, WaitEntry2, WaitEntryN])
     nothing
-end
-
-#################
-# check_program #
-#################
-
-"""
-    ProgramReport
-
-The result of [`check_program`](@ref).
-
-!!! warning
-    This is a part of the borrow checker, which is experimental and may change. See the warning in [`@borrowck`](@ref).
-
-- `status`: `:no_violations` if no violations were found, or `:rejected` if there are violations, or code that cannot
-  be checked. Neither is a guarantee: nothing about the checker is proven.
-- `violations`: a vector of [`BorrowCheckError`](@ref).
-- `lints`: likewise, for what has nothing to do with memory safety.
-- `trusted`: the functions whose signatures were taken for granted, as tuples of name, argument types and reason.
-- `hints`: where objects are cleared before the next collection, as named tuples `(; func, variable, line, finalizer)`.
-"""
-struct ProgramReport
-    entry::String
-    status::Symbol
-    violations::Vector{BorrowCheckError}
-    lints::Vector{BorrowCheckError}
-    trusted::Vector{Tuple{String,Any,String}}
-    hints::Vector{@NamedTuple{func::String, variable::String, line::Int, finalizer::Bool}}
-    methods::Int
-end
-
-function show(io::IO, r::ProgramReport)
-    print(io, "ProgramReport(", r.entry, ", ", repr(r.status), ")")
-end
-
-function show(io::IO, ::MIME"text/plain", r::ProgramReport)
-    print(io, r.entry, ": ")
-    if r.status === :no_violations
-        printstyled(io, "no violations found"; color=:green, bold=true)
-    elseif all(v -> v.rule === :unsupported, r.violations)
-        printstyled(io, "cannot be checked"; color=:red, bold=true)
-        print(io, ", ", length(r.violations), length(r.violations) == 1 ? " reason" : " reasons")
-    else
-        printstyled(io, "violations found"; color=:red, bold=true)
-        print(io, ": ", length(r.violations))
-    end
-    if r.status !== :rejected
-        print(io, "\n  The borrow checker is experimental. This is not a guarantee that the program is memory safe.")
-    end
-    for v in r.violations
-        print(io, "\n\n  ")
-        print(io, "error[", v.rule, "]: ", v.msg, "\n    --> ", v.file, ":", v.line, " in `", v.func, "`")
-        src = _borrowck_source_line(v.file, v.line)
-        src === nothing || print(io, "\n    ", lpad(string(v.line), 4), " | ", src)
-    end
-    for v in r.lints
-        print(io, "\n\n  warning[", v.rule, "]: ", v.msg, "\n    --> ", v.file, ":", v.line, " in `", v.func, "`")
-    end
-    print(io, "\n\n  ", r.methods, " methods were checked.")
-    if !isempty(r.hints)
-        print(io, "\n  cleared early:")
-        for h in r.hints
-            print(io, "\n    ", h.variable, " in `", h.func, "`, line ", h.line, h.finalizer ? " (finalizer)" : " (buffer)")
-        end
-    end
-    if r.status !== :rejected
-        print(io, "\n  This relies on the checker, the compiler, the collector and the runtime, on the caller of the entry point,",
-                  "\n  and on these signatures:")
-        for (name, sig, reason) in r.trusted
-            print(io, "\n    ", name, _borrowck_sig(sig), ": ", reason)
-        end
-    end
-    nothing
-end
-_borrowck_sig(@nospecialize sig) = (p = (unwrap_unionall(sig)::DataType).parameters; string("(", join(p[2:end], ", "), ")"))
-
-"""
-    check_program(f, types=(); world) -> ProgramReport
-
-Look for violations of the rules of the borrow checker in the program that starts with a call of `f` with arguments of the
-given `types`. That none are found is not a guarantee that the program is memory safe.
-Nothing is executed. All code that can be reached from there is checked: methods that were defined with [`@borrowck`](@ref) or
-[`@own`](@ref), and closures and methods of Base that they use.
-
-!!! warning
-    The borrow checker is experimental and may change. Code that it accepts may still release memory too early or be unsafe,
-    because of bugs in the checker. Do not use it where correctness matters.
-
-# Examples
-```jldoctest
-julia> @borrowck function total(n::Int)
-           v = Int[]
-           for i in 1:n
-               push!(v, i)
-           end
-           return sum(v)
-       end;
-
-julia> check_program(total, (Int,)).status
-:no_violations
-
-julia> @borrowck function twice()
-           v = [1, 2]
-           t = Threads.@spawn sum(v)
-           return sum(v) + fetch(t)
-       end;
-
-julia> check_program(twice).violations[1].rule
-:use_after_move
-```
-"""
-function check_program(@nospecialize(f), @nospecialize(types = Tuple{}); world::UInt = get_world_counter())
-    tt = signature_type(f, types)
-    match, _ = Compiler._findsup(tt, nothing, world)
-    match === nothing && throw(ArgumentError("check_program: no unique method matches $tt"))
-    mi = specialize_method(match)
-    prog, _ = invoke_in_world(Compiler.bck_world(), Compiler.borrowck_program, mi, world)::Tuple{Compiler.BckProgram,Compiler.BckFn}
-    violations = BorrowCheckError[]
-    lints = BorrowCheckError[]
-    hints = @NamedTuple{func::String, variable::String, line::Int, finalizer::Bool}[]
-    n = 0
-    for fn in prog.fns
-        fn.status === :trusted || (n += 1)
-        for v in fn.violations
-            e = _borrowck_locate(fn, v)
-            # One message is enough for a call of a function from Base that cannot be checked
-            if fn.status === :library || fn.status === :model
-                any(o -> o.rule === e.rule && o.line == e.line && o.func == e.func && o.file == e.file, violations) && continue
-            end
-            e in violations || push!(violations, e)
-        end
-        for v in fn.lints
-            push!(lints, _borrowck_locate(fn, v))
-        end
-        for h in fn.hints
-            name = strip(Compiler.bck_varname(prog, fn, h.var), '`')
-            push!(hints, (; func = string(fn.mi.def.name), variable = String(name), line = Compiler.bck_line(fn, h.after), finalizer = h.fin))
-        end
-    end
-    trusted = unique(Tuple{String,Any,String}[(string(f), sig, reason isa String ? reason : string("does what `Base.", reason, "` does"))
-                                              for (f, sig, reason) in prog.trusted])
-    keys_ = [(t[1], string(t[2])::String) for t in trusted]
-    trusted = trusted[sortperm(keys_)]
-    name = string(match.method.name, _borrowck_sig(tt))
-    return ProgramReport(name, isempty(violations) ? :no_violations : :rejected, violations, lints, trusted, hints, n)
-end
-
-# Report a violation where the user can do something about it: the call of code from Base, not that code
-function _borrowck_locate(fn, v)
-    msg = Compiler.bck_message(fn, v)
-    idx = v.idx
-    inner = fn
-    while (fn.status === :library || fn.status === :model) && fn.caller !== nothing
-        idx = fn.calleridx
-        fn = fn.caller
-    end
-    if inner !== fn
-        m = inner.mi.def
-        name = m.name
-        if inner.status === :model
-            # the name of what was called instead
-            stmt = fn.ir.stmts[idx][:stmt]
-            if isexpr(stmt, :call)
-                f = stmt.args[1]
-                f isa GlobalRef && f.name === :kwcall && length(stmt.args) >= 3 && (f = stmt.args[3])
-                f isa GlobalRef && (name = f.name)
-            end
-        end
-        msg = string("`", name, "` cannot be used like this, or is not supported: ", msg,
-                     inner.status === :model ? "" : string(" (at ", m.file, ":", Compiler.bck_line(inner, v.idx), ")"))
-    end
-    return _borrowck_error(v.rule, msg, fn.mi, Compiler.bck_line(fn, idx))
-end
-
-"""
-    @check_program f(args...)
-
-Check the program that starts with this call with [`check_program`](@ref), and run it only if no violations are found.
-Otherwise throw the first [`BorrowCheckError`](@ref).
-
-!!! warning
-    The borrow checker is experimental and may change. Code that it accepts may still release memory too early or be unsafe,
-    because of bugs in the checker. Do not use it where correctness matters.
-
-# Examples
-```jldoctest
-julia> @borrowck greet(name::String) = println("Hello, ", name);
-
-julia> @check_program greet("Julia")
-Hello, Julia
-```
-"""
-macro check_program(ex)
-    isexpr(ex, :call) || throw(ArgumentError("@check_program: expected a call"))
-    any(a -> isexpr(a, (:parameters, :kw, :...)), ex.args) && throw(ArgumentError("@check_program: keyword arguments and `...` are not supported"))
-    return quote
-        local f = $(esc(ex.args[1]))
-        local args = ($(map(esc, ex.args[2:end])...),)
-        _check_entry(f, args)
-        f(args...)
-    end
-end
-
-function _check_entry(@nospecialize(f), @nospecialize(args::Tuple))
-    r = check_program(f, Tuple{Any[Core.Typeof(a) for a in args]...})
-    isempty(r.violations) || throw(r.violations[1])
-    return r
 end
 
 _borrowck_table!()

@@ -521,7 +521,7 @@ gate.jl known_to_compiler: [exact === nothing] -> true
     Implied: Julia has no other method for `!==` and `>:` than the one that is listed.
 interface.jl infer_ir_or_throw: other === nothing -> false
     Without it the comparison ends with an error, which is no yes. If there is nothing to compare, the code is that of `frame`.
-interface.jl has_try: [stmt isa Const] -> false
+interface.jl first_try: [stmt isa Const] -> false
     A `try` that is never reached needs no comparison.
 account.jl account_pointer: x isa Type -> true
     A parameter of a type can be a number or a name, which is then only kept in `seen`.

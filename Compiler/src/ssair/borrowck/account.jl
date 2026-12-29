@@ -257,7 +257,7 @@ function account_types!(w::AccountWalk)
     typecheck_solve!(w.types)
     typecheck_native!(w.types)
     for mi in w.types.compiled.known.lost
-        account_fail!(w, 0, "A13", str("the compiler can run code while it compiles, and then knows more than the check: a call of ", mi))
+        account_fail!(w, 0, "A13", str("the compiler can run code while it compiles, and then knows more than the check: a call of ", mi), mi.specTypes)
     end
     for nd in w.types.order
         key = nd.key
@@ -267,10 +267,10 @@ function account_types!(w::AccountWalk)
         # Code of a program, of a row and of what a row or a trusted method calls: all that runs is of one of these instances
         (key.native || exact) && !haskey(w.types.given, key) || continue
         for (_, what) in typecheck_faults(nd, true)
-            account_fail!(w, 0, "A13", str(key.native ? "native code of " : "", key.mi, ": ", what))
+            account_fail!(w, 0, "A13", str(key.native ? "native code of " : "", key.mi, ": ", what), key.mi.specTypes)
         end
         what = key.native && key.known === () && isempty(nd.fault) ? typecheck_stored(w.types, nd) : ""
-        isempty(what) || account_fail!(w, 0, "A13", str("native code of ", key.mi, ": ", what))
+        isempty(what) || account_fail!(w, 0, "A13", str("native code of ", key.mi, ": ", what), key.mi.specTypes)
     end
     # What a trusted method calls is known to its author. A12 says what has to be known there
     roots, trusted = MethodInstance[], IdSet{MethodInstance}()
@@ -283,7 +283,7 @@ function account_types!(w::AccountWalk)
     for nd in typecheck_reached(w.types, roots, trusted)
         nd.key.native || !isdispatchtuple(nd.key.mi.specTypes) || nd.key.known !== () || !isempty(nd.fault) || continue
         for i in nd.open
-            account_fail!(w, 0, "A13", str("it is not known what `", (nd.ir::IRCode).stmts.stmt[i], "` calls in ", nd.key.mi))
+            account_fail!(w, 0, "A13", str("it is not known what `", (nd.ir::IRCode).stmts.stmt[i], "` calls in ", nd.key.mi), nd.key.mi.specTypes)
         end
     end
     return nothing

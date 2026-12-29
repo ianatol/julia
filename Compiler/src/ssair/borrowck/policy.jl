@@ -1,6 +1,7 @@
 # Rules that are not needed for memory safety, and the text of messages. This file can only add violations and lints.
 
-using ..Compiler: edge_debuginfo, has_prev_debuginfo, prev_debuginfo, source_location
+using Core: DebugInfo
+using ..Compiler: DebugInfoStream, edge_debuginfo, has_prev_debuginfo, prev_debuginfo, source_location
 
 function policy!(L::Ledger)
     for fn in L.order
@@ -120,17 +121,20 @@ function statement_line(L::Ledger, c::CFn, idx::Int)
     m = c.key.mi.def::Method
     ir = c.number <= length(L.order) ? L.order[c.number].ir : nothing
     ir === nothing || !(1 <= idx <= length(ir.stmts)) && return Int(m.line)
-    # If the statement comes from a macro of another file: is there something close that was given to this macro?
+    return line_near(m, ir.debuginfo, idx)
+end
+
+# If the statement comes from a macro of another file: is there something close that was given to this macro?
+function line_near(m::Method, di::Union{DebugInfo,DebugInfoStream}, idx::Int)
     for k = idx:-1:1
-        l = line_in_file(m, ir, k)
+        l = line_in_file(m, di, k)
         l > 0 && return l
     end
     return Int(m.line)
 end
 
 # The innermost location, if it is in the file of the method, or 0
-function line_in_file(m::Method, ir::IRCode, idx::Int)
-    di, pc = ir.debuginfo, idx
+function line_in_file(m::Method, di::Union{DebugInfo,DebugInfoStream}, pc::Int)
     line = 0
     while di !== nothing && pc > 0
         while pc > 0 && has_prev_debuginfo(di, pc)

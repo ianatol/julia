@@ -142,7 +142,9 @@ struct Refusal
     phrase::Symbol      # one of `PHRASES`
     text::String
     sig::Any            # the signature that would need a row, or `nothing`
+    line::Int32         # if the reason is in the body of the method: its line there, or 0 if it is not known. Only for reports
 end
+Refusal(idx::Int32, phrase::Symbol, text::String, @nospecialize(sig)) = Refusal(idx, phrase, text, sig, Int32(0))
 
 function phrase_text(phrase::Symbol)
     for i = 1:length(PHRASES)
@@ -153,10 +155,10 @@ function phrase_text(phrase::Symbol)
 end
 
 # The only way to make a refusal. A phrase that is not listed becomes `:internal`, which is still a refusal
-function refusal(idx::Int, phrase::Symbol, detail::String="", @nospecialize(sig)=nothing)
+function refusal(idx::Int, phrase::Symbol, detail::String="", @nospecialize(sig)=nothing, line::Int=0)
     text = phrase_text(phrase)
     text === nothing && return Refusal(Int32(idx), :internal, str(phrase_text(:internal), ": unknown phrase ", phrase, ": ", detail), sig)
-    return Refusal(Int32(idx), phrase, isempty(detail) ? text : str(text, ": ", detail), sig)
+    return Refusal(Int32(idx), phrase, isempty(detail) ? text : str(text, ": ", detail), sig, Int32(line))
 end
 
 # The rule under which a refusal is reported
@@ -623,13 +625,15 @@ struct KernelInterpreter <: AbstractInterpreter
     opt_params::OptimizationParams
     native::Union{Nothing,KernelInterpreter}    # the same, but it stands for the compiler, which may run a call or look at its optimised code: see `known`. This one has `nothing` here
     why::RefValue{String}                       # if `infer_ir` gave nothing: why inference can be wrong about the code, or "" if it had no result
+    line::RefValue{Int}                         # the line in the source to which `why` refers, or 0. Only for reports
+    name::RefValue{String}                      # the variable to which `why` refers, or "". Only for reports
     sources::IdDict{Method,Tuple{Bool,Bool}}    # what `look_at_source` found
     narrowed::Vector{Tuple{Any,Any}}            # what `infer_ir` saw of tests whose result inference takes from an intersection, see `Compiler.abstract_call_builtin` below
     known::Evaluated                            # for the native interpreter: the calls of which the compiler can know more, in the body or in what was inferred for it
 end
 function KernelInterpreter(world::UInt, native::Bool=false)
     return KernelInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), IdDict{MethodInstance,CodeInstance}(), InferenceParams(),
-        OptimizationParams(), native ? nothing : KernelInterpreter(world, true), RefValue(""), IdDict{Method,Tuple{Bool,Bool}}(), Tuple{Any,Any}[], Evaluated())
+        OptimizationParams(), native ? nothing : KernelInterpreter(world, true), RefValue(""), RefValue(0), RefValue(""), IdDict{Method,Tuple{Bool,Bool}}(), Tuple{Any,Any}[], Evaluated())
 end
 Compiler.InferenceParams(interp::KernelInterpreter) = interp.inf_params
 Compiler.OptimizationParams(interp::KernelInterpreter) = interp.opt_params
@@ -947,7 +951,7 @@ end
 # refused, wherever it stands, also in code of Julia that a program only reaches. `nothing` or a text. The audit has its own version, `account_shape`.
 #
 # 1. A `try`. Inference, the optimiser and the code generator all have wrong ideas of what can be thrown, of what a variable is then, and of the code that follows. (`tries` is the answer of
-#    `has_try` for the source, as a `try` that inference takes for dead is gone in `ir`.)
+#    `first_try` for the source, as a `try` that inference takes for dead is gone in `ir`.)
 # 2. A variable without a value on some way: the code generator gives it any value, or none, where one is read or copied.
 # 3. A variable that is a `Bool` or something else. The optimiser replaces a test like `v isa T` by a variable of its own, and loses a value of it if the result of the test gets into `v` again.
 #    (`true` and `false` as they are written in the source are no result of a test.)
@@ -960,34 +964,35 @@ const SHAPE_BOOL  = "a variable or result that is a `Bool` or something else, an
 const SHAPE_KIND  = "a call with a type of which it is not known which one it is"
 const SHAPE_HALF  = "arithmetic with a number of 16 bits, whose result depends on how it is compiled"
 
+# `nothing`, or the shape and the statement that has it. The statement is only for reports, and 0 for a `try`
 function wrong_shape(interp::KernelInterpreter, tries::Bool, ir::IRCode)
-    tries && return SHAPE_TRY
+    tries && return SHAPE_TRY, 0
     tested = others = false         # is there a `return` with a `Bool` that is not a constant, and one with something else?
     for i = 1:length(ir.stmts)
         stmt = ir.stmts[i][:stmt]
         if stmt isa PhiNode
-            length(stmt.values) == length(stmt.edges) == number_of_ways(ir, i) || return SHAPE_UNSET
+            length(stmt.values) == length(stmt.edges) == number_of_ways(ir, i) || return SHAPE_UNSET, i
             for k = 1:length(stmt.values)
-                isassigned(stmt.values, k) || return SHAPE_UNSET
-                is_computed(stmt.values[k]) && widenconst(argextype(stmt.values[k], ir)) === Bool && widenconst(ir.stmts[i][:type]) !== Bool && return SHAPE_BOOL
+                isassigned(stmt.values, k) || return SHAPE_UNSET, i
+                is_computed(stmt.values[k]) && widenconst(argextype(stmt.values[k], ir)) === Bool && widenconst(ir.stmts[i][:type]) !== Bool && return SHAPE_BOOL, i
             end
         elseif stmt isa ReturnNode && Core.isdefined(stmt, :val)
             t = widenconst(argextype(stmt.val, ir))
             t === Union{} && continue
             tested |= t === Bool && is_computed(stmt.val)
             others |= t !== Bool
-            tested && others && return SHAPE_BOOL
+            tested && others && return SHAPE_BOOL, i
         elseif isexpr(stmt, :throw_undef_if_not) || isexpr(stmt, :isdefined) && !isexpr(stmt.args[1], :static_parameter)
-            return SHAPE_UNSET
+            return SHAPE_UNSET, i
         elseif isexpr(stmt, :call)
             f = singleton_type(argextype(stmt.args[1], ir))
             if f isa IntrinsicFunction
-                is_half(ir.stmts[i][:type]) && return SHAPE_HALF
+                is_half(ir.stmts[i][:type]) && return SHAPE_HALF, i
                 for x in stmt.args
-                    is_half(argextype(x, ir)) && return SHAPE_HALF
+                    is_half(argextype(x, ir)) && return SHAPE_HALF, i
                 end
             elseif !(f isa Builtin) || f === Core._apply_iterate
-                passes_kind(ir, stmt) && !no_parameters(interp, ir, stmt) && return SHAPE_KIND
+                passes_kind(ir, stmt) && !no_parameters(interp, ir, stmt) && return SHAPE_KIND, i
             end
         end
     end
@@ -995,11 +1000,12 @@ function wrong_shape(interp::KernelInterpreter, tries::Bool, ir::IRCode)
 end
 
 # (Inference puts what it takes for dead into a `Const`)
-function has_try(src::CodeInfo)
-    for stmt in src.code
-        (stmt isa Const ? stmt.val : stmt) isa EnterNode && return true
+function first_try(src::CodeInfo)
+    for i = 1:length(src.code)
+        stmt = src.code[i]
+        (stmt isa Const ? stmt.val : stmt) isa EnterNode && return i
     end
-    return false
+    return 0
 end
 # Can an argument be a type of which only the kind is known? The elements of `x...` are arguments too. They are known for a tuple, an array and a `Memory`
 function passes_kind(ir::IRCode, call::Expr)
@@ -1026,6 +1032,23 @@ function no_parameters(interp::KernelInterpreter, ir::IRCode, call::Expr)
         (m::MethodMatch).method.sig isa DataType || return false
     end
     return true
+end
+# For reports: where a variable without a value is used. That is where the test of it is, if the statement `i` only joins several ways. If the code has such tests for
+# more than one variable, then it is not sure which one this is
+function where_unset(ir::IRCode, i::Int)
+    at = 0
+    for k = 1:length(ir.stmts)
+        stmt = ir.stmts[k][:stmt]
+        isexpr(stmt, :throw_undef_if_not) || continue
+        at == 0 || (ir.stmts[at][:stmt]::Expr).args[1] === stmt.args[1] || return i
+        at == 0 && (at = k)
+    end
+    return at == 0 ? i : at
+end
+function unset_name(ir::IRCode, i::Int)
+    stmt = ir.stmts[where_unset(ir, i)][:stmt]
+    name = isexpr(stmt, :throw_undef_if_not) ? stmt.args[1] : nothing
+    return name isa Symbol ? str(name) : ""
 end
 is_computed(@nospecialize(x)) = x isa SSAValue || x isa Argument
 is_half(@nospecialize(t)) = (t = widenconst(t); t === Float16 || t === Core.BFloat16)
@@ -1057,6 +1080,8 @@ end
 # does for some code that lowering never makes, or if it can be wrong about this code. `interp.why[]` has the reason of the last one.
 function infer_ir(interp::KernelInterpreter, key::FnKey)
     interp.why[] = ""
+    interp.line[] = 0
+    interp.name[] = ""
     try
         fine, named = look_at_source(interp, key.mi.def::Method)
         fine || (interp.why[] = NOT_READABLE_SOURCE; return nothing)
@@ -1088,7 +1113,8 @@ function infer_ir_or_throw(interp::KernelInterpreter, key::FnKey)
     interp.why[] = "the compiler can run a function while it compiles, and then knows more than the check"
     isempty(native.known.lost) || return nothing
     interp.why[] = ""
-    tries = has_try(frame.src)          # the passes change this source
+    try_at = first_try(frame.src)       # the passes change this source
+    try_line = try_at == 0 ? 0 : line_near(key.mi.def::Method, frame.src.debuginfo, try_at)
     opt = OptimizationState(frame, interp)
     ir = run_passes_ipo_safe(opt.src, opt, "CC: SLOT2REG")
     # `compact!` would drop calls that inference calls removable
@@ -1097,8 +1123,13 @@ function infer_ir_or_throw(interp::KernelInterpreter, key::FnKey)
         flags[i] &= ~IR_FLAGS_REMOVABLE
     end
     ir = compact!(ir)
-    why = wrong_shape(interp, tries, ir)
-    why === nothing || (interp.why[] = why; return nothing)
+    why = wrong_shape(interp, try_at != 0, ir)
+    if why !== nothing
+        interp.why[] = why[1]
+        interp.line[] = why[2] == 0 ? try_line : line_near(key.mi.def::Method, ir.debuginfo, why[1] === SHAPE_UNSET ? where_unset(ir, why[2]) : why[2])
+        why[1] === SHAPE_UNSET && (interp.name[] = unset_name(ir, why[2]))
+        return nothing
+    end
     return ir
 end
 

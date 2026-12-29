@@ -198,7 +198,58 @@ end
     return length(v) + length(w)
 end
 
+# The programs above are refused by the second half of the checker before all of it has run. These are accepted
+@borrowck function mean_(v::Vector{Float16}, w::Vector{Int16})
+    s = 0
+    for i in 1:length(w)
+        s += w[i] > 3 ? 1 : 2
+    end
+    return length(v) == 0 ? 0 : div(s, length(v))
+end
+@noinline @borrowck smaller(a::Int16, b::Int16) = a < b ? a : b
+@borrowck function least(v::Vector{Int16})
+    m = v[1]
+    i = 2
+    while i <= length(v)
+        m = smaller(m, v[i])
+        i += 1
+    end
+    return m
+end
+@own t=:mut function set_!(t::Tree, n::Int)
+    n > 0 || throw(ArgumentError("not positive"))
+    t.v = n
+    l = t.l
+    l === nothing || set_!(l, n - 1)
+    return nothing
+end
+@borrowck function trees(n::Int)
+    t = Tree(Tree(nothing, nothing, 1), nothing, 2)
+    set_!(t, n)
+    u = move(t)
+    return u.v
+end
+@borrowck function moved(n::Int)
+    t = Tree(nothing, nothing, n)
+    move(t)
+    return t.v
+end
+# and these have errors of the second half
+@noinline @borrowck unknown(x) = 1
+@borrowck function refusals(v::Vector{Any}, n::Int)
+    if n > 1
+        x = n
+    end
+    println(n)
+    return unknown(v[1]) + (n > 2 ? x : 0)
+end
+
 const WORKLOAD = Any[
+    (mean_, Tuple{Vector{Float16},Vector{Int16}}),
+    (least, Tuple{Vector{Int16}}),
+    (trees, Tuple{Int}),
+    (moved, Tuple{Int}),
+    (refusals, Tuple{Vector{Any},Int}),
     (loops, Tuple{Int}),
     (broadcasts, Tuple{Vector{Float16},Int}),
     (matrices, Tuple{Matrix{Float16},Int}),

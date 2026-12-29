@@ -1,5 +1,5 @@
-# Loads the new core of the borrow checker into the running compiler, and runs it on programs. For the tests and for development,
-# as long as the core is not part of the build.
+# Loads the core of the borrow checker from the source into the running compiler, and runs it on programs. For the tests and for development, since this needs no new build.
+# `Base.check_program` goes on using the core that Julia was built with.
 
 module BorrowCoreTest
 
@@ -9,7 +9,7 @@ const C = Base.Compiler
 const TREE = normpath(joinpath(@__DIR__, "..", "..", ".."))
 const COREDIR = joinpath(TREE, "Compiler", "src", "ssair", "borrowck")
 const COREFILES = ["interface.jl", "tables.jl", "kinds.jl", "gate.jl", "lower.jl", "solve.jl", "verify.jl", "policy.jl",
-    "typecheck.jl", "account.jl", "records.jl"]
+    "typecheck.jl", "account.jl", "records.jl", "verdict.jl"]
 const CORE = Ref{Module}()
 
 """

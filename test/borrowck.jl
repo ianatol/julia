@@ -8,14 +8,18 @@ using Base: Locked, Owned, checked_pointer, with_lock, ProgramReport
 
 const BC = Base.Compiler
 
-rules(@nospecialize(f), @nospecialize(tt=())) = unique(v.rule for v in check_program(f, tt).violations)
+# Most of these tests are about the first of the two checkers behind `check_program`, which also runs in the compiler and finds the hints: `Base._check_ownership`. For the second one
+# see `borrowck/core`, and for both together `borrowck/report.jl`.
+rejected(r::ProgramReport) = r.status === :rejected || r.status === :refused && !isempty(r.violations)
+
+rules(@nospecialize(f), @nospecialize(tt=())) = unique(v.rule for v in Base._check_ownership(f, tt).violations)
 function accepted(@nospecialize(f), @nospecialize(tt=()))
-    r = check_program(f, tt)
+    r = Base._check_ownership(f, tt)
     ok = isempty(r.violations) && r.status === :no_violations
     ok || show(stderr, MIME("text/plain"), r)
     return ok
 end
-hints(@nospecialize(f), @nospecialize(tt=())) = Set((h.func, h.variable) for h in check_program(f, tt).hints)
+hints(@nospecialize(f), @nospecialize(tt=())) = Set((h.func, h.variable) for h in Base._check_ownership(f, tt).hints)
 getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.rule : rethrow() end
 
 @testset "example $file" for file in filter(contains(r"^\d\d_.*\.jl$"), readdir(joinpath(@__DIR__, "borrowck")))
@@ -29,14 +33,14 @@ getrule(f, args...) = try f(args...); :none catch e; e isa BorrowCheckError ? e.
     Core.eval(mod, :(using Base: Locked, Owned, checked_pointer, with_lock, @own, @borrowck, move, drop!, borrow, borrow_mut))
     Base.include(mod, path)
     entry = Base.invokelatest(getglobal, mod, :main)
-    r = Base.invokelatest(check_program, entry, ())
+    r = Base.invokelatest(Base._check_ownership, entry, ())
     if only(header["verdict"]) == "no_violations"
         @test isempty(r.violations)
         @test r.status === :no_violations
         Base.invokelatest(entry)
     else
         rule, at = Symbol(only(header["rule"])), only(header["at"])
-        @test r.status === :rejected
+        @test rejected(r)
         @test any(v -> v.rule === rule && occursin(at, something(Base._borrowck_source_line(v.file, v.line), "")), r.violations)
     end
     found = Set(string(h.func, " ", h.variable) for h in r.hints)
@@ -740,7 +744,7 @@ end
     plain(n) = (a = zeros(n); drop!(a); move(a); borrow_mut(borrow(a))[1])
     @test plain(1) == 0.0
     @borrowck f1() = (v = [1]; m = borrow_mut(v); push!(v, 1); push!(m, 2); length(v))
-    r = check_program(f1)
+    r = Base._check_ownership(f1)
     @test isempty(r.violations) && length(r.lints) == 1
 end
 
@@ -748,7 +752,7 @@ end
     @own trusted=:getpid_has_no_arguments mypid() = ccall(:getpid, Cint, ())
     @borrowck f1() = mypid() > 0
     @test accepted(f1)
-    @test any(t -> t[1] == "mypid" && t[3] == "getpid_has_no_arguments", check_program(f1).trusted)
+    @test any(t -> t[1] == "mypid" && t[3] == "getpid_has_no_arguments", Base._check_ownership(f1).trusted)
     @test f1()
     # callers rely on the signature
     @own trusted=:for_a_test v=:move sink(v::Vector{Int}) = nothing
@@ -756,34 +760,8 @@ end
     @test rules(f2) == [:use_after_move]
 end
 
-@testset "reports" begin
-    @borrowck f1(n::Int) = (v = zeros(n); v[1] + v[2])
-    r = check_program(f1, (Int,))
-    s = sprint(show, MIME("text/plain"), r)
-    @test occursin("no violations found", s) && !occursin("proven", s) && occursin("experimental", s) && occursin("not a guarantee", s)
-    @test occursin("getindex", s)
-    @test r.status === :no_violations && r.methods > 0
-    @borrowck function f2()
-        v = [1, 2]
-        w = move(v)
-        return length(w) +
-            length(v)
-    end
-    line = (@__LINE__) - 3 # where the statement starts
-    r = check_program(f2)
-    err = only(r.violations)
-    @test (err.rule, err.func, err.line) == (:use_after_move, "f2", line)
-    s = sprint(show, MIME("text/plain"), r)
-    @test occursin("`v` is used after", s) && occursin("length(w)", s) && occursin("violations found: 1", s) && !occursin("no violations", s)
-    @test occursin("use_after_move", sprint(showerror, err))
-    @borrowck f3(v::Vector{Any}) = length(string(v[1]))
-    s = sprint(show, MIME("text/plain"), check_program(f3, (Vector{Any},)))
-    @test occursin("cannot be checked", s) && !occursin("violations found", s)
-    @test (@check_program f1(3)) == 0.0
-    ran = Ref(false)
-    @test_throws BorrowCheckError @check_program f2()
-    @test_throws ArgumentError check_program(f1, (String,))
-end
+# `check_program` as a whole, with the second checker and the text of its errors
+include("borrowck/report.jl")
 
 @testset "violations are errors when compiled" begin
     @borrowck f1(n::Int) = (a = zeros(n); drop!(a); a[1])
@@ -836,7 +814,7 @@ const SUMS = Int[]
 @own ret=:fresh vecfin(n::Int) = (@noinline; x = VecFin(fill(1, n), 1); finalizer(sumfin, x); x)
 @own v=:mut ret=:v vecfin(v::Vector{Int}) = (@noinline; x = VecFin(v, 1); finalizer(sumfin, x); x)
 
-accepted_quietly(@nospecialize(f), @nospecialize(tt)) = isempty(check_program(f, tt).violations)
+accepted_quietly(@nospecialize(f), @nospecialize(tt)) = isempty(Base._check_ownership(f, tt).violations)
 struct Leafy; l::Union{Nothing,Leafy}; r::Union{Nothing,Leafy}; end
 @noinline @borrowck step_(v::Vector{Float64}) = (w = similar(v); for i in eachindex(v); w[i] = v[i] + 1; end; w)
 @borrowck leafy(d::Int) = d == 0 ? Leafy(nothing, nothing) : Leafy(leafy(d - 1), leafy(d - 1))
@@ -1797,10 +1775,10 @@ include("borrowck/programs/common.jl")
     @testset "mutant $(m.name)" for m in p.mutants
         mod = load_program(m.source, joinpath("mutant", p.name * ".jl"))
         f = Base.invokelatest(entry_function, mod, p.entry)
-        r = Base.invokelatest(check_program, f, entry_types(p.entry))
+        r = Base.invokelatest(Base._check_ownership, f, entry_types(p.entry))
         lines = split(m.source, '\n')
         found = [(v.rule, get(lines, v.line, "")) for v in r.violations]
-        ok = r.status === :rejected && any(((rule, line),) -> rule === m.rule && occursin(m.at, line), found)
+        ok = rejected(r) && any(((rule, line),) -> rule === m.rule && occursin(m.at, line), found)
         ok || println(stderr, p.name, " ", m.name, ": ", found, "\n", r)
         @test ok
     end
@@ -1932,7 +1910,7 @@ struct Scale; w::Vector{Float64}; end
 @borrowck (c::Scale)(i::Int) = c.w[i] * 2
 
 @testset "calls in Base that are not known" begin
-    messages(@nospecialize(f)) = [v.msg for v in check_program(f, (Int,)).violations]
+    messages(@nospecialize(f)) = [v.msg for v in Base._check_ownership(f, (Int,)).violations]
     refused(@nospecialize(f), why) = any(startswith(why), messages(f)) && isempty(hints(f, (Int,)))
     total(a) = sum(x -> x isa Float64 ? x : x.x, a)
     # `f` is refused for this reason, and the array that a method of others keeps is not freed
@@ -2016,7 +1994,7 @@ struct Other; v::Vector{Float64}; end
 @own x=:borrow Base.convert(::Type{Other}, x::Other) = length(x.v)
 
 @testset "conversions by functions of Base" begin
-    messages(@nospecialize(f)) = [v.msg for v in check_program(f, (Int,)).violations]
+    messages(@nospecialize(f)) = [v.msg for v in Base._check_ownership(f, (Int,)).violations]
     # `put!`, and `push!` or `pushfirst!` with several values, call `convert` even if the type is right: it is checked as a call
     @borrowck p1(n::Int) = (c = Channel{Boxed}(2); put!(c, Boxed(fill(2.0, n))); b = take!(c); sum(b.v))
     @borrowck p2(n::Int) = (a = Boxed[]; push!(a, Boxed(fill(2.0, n)), Boxed(fill(3.0, n))); sum(a[1].v) + sum(a[2].v))
@@ -2070,7 +2048,7 @@ end
 # In a process without `Test`, so that no package has a stream of its own
 @testset "output to `stdout`" begin
     code = raw"""
-        messages(f) = [v.msg for v in invokelatest(check_program, f, (Int,)).violations]
+        messages(f) = [v.msg for v in invokelatest(Base._check_ownership, f, (Int,)).violations]
         check(what, ok) = ok || println(stderr, "FAILED: ", what)
         @borrowck f1(n::Int) = (a = fill(2.0, n); s = 0.0; try s = a[n+1]; catch; println("no such index"); end; s + a[1])
         @borrowck f2(n::Int) = (a = fill(2.0, n); print(n, " ", a[1], '\n'); println(); println("x", n); a[n])
@@ -2390,8 +2368,8 @@ end
     @noinline @borrowck k3(o::Holder, k::Int) = (k > 0 && setv_(o, 7, k); 0)
     @borrowck f3(n::Int) = (o = Holder(fill(4, n)); k3(o, 0); o.v[1])
     for (f, k) in ((f1, k1), (f2, k2), (f3, k3))
-        r = check_program(f, (Int,))
-        @test r.status === :rejected && any(v -> v.rule === :read_only, r.violations)
+        r = Base._check_ownership(f, (Int,))
+        @test rejected(r) && any(v -> v.rule === :read_only, r.violations)
         @test getrule(k, Holder([1, 2]), 5) === :read_only
     end
     # Compiled code for a function argument that is not called has the type `Function`
@@ -2400,7 +2378,7 @@ end
         return f === nothing ? 0 : f isa Function ? 1 : 2
     end
     @borrowck f4(n::Int) = k4(sin, Any[0, 0], n)
-    @test check_program(f4, (Int,)).status === (getrule(f4, 1) === :none ? :no_violations : :rejected)
+    @test Base._check_ownership(f4, (Int,)).status === (getrule(f4, 1) === :none ? :no_violations : :rejected)
 end
 
 @testset "violations in closures" begin
@@ -2464,8 +2442,8 @@ end
 
 # Is this rejected, for this reason? `reason` is how the message starts. Methods with a violation have no hints either.
 function refused(reason::String, @nospecialize(f), @nospecialize(tt=()))
-    r = check_program(f, tt)
-    ok = r.status === :rejected && isempty(r.hints) &&
+    r = Base._check_ownership(f, tt)
+    ok = rejected(r) && isempty(r.hints) &&
         any(v -> v.rule === :unsupported && (startswith(v.msg, reason) || occursin(": " * reason, v.msg)), r.violations)
     ok || show(stderr, MIME("text/plain"), r)
     return ok
@@ -2569,7 +2547,7 @@ end
     @test all(f -> refused(why, f, (Locked{Vector{Int}},)), (h1, h2, h3, h4))
     @borrowck h5(l::ReentrantLock) = (@atomic l.havelock = 0x00; 0)
     @borrowck h6(l::ReentrantLock) = (setfield!(l, :havelock, 0x00, :sequentially_consistent); 0)
-    @test check_program(h5, (ReentrantLock,)).status === :rejected && refused(why, h6, (ReentrantLock,))
+    @test rejected(Base._check_ownership(h5, (ReentrantLock,))) && refused(why, h6, (ReentrantLock,))
     @borrowck h7(c::Channel{Vector{Int}}) = (unlock(c.cond_take.lock); 0)
     @borrowck h8(c::Channel{Vector{Int}}) = (c.sz_max = 1; 0)
     @test refused(why, h7, (Channel{Vector{Int}},)) && refused(why, h8, (Channel{Vector{Int}},))
@@ -2675,8 +2653,8 @@ const LOCKED_BUFFER = Locked(IOBuffer(UInt8[0x61]; read=true, write=true))
     @borrowck f5(v::Vector{UInt8}) = (io = PipeBuffer(v); length(take!(io)))
     @borrowck f6(v::Vector{UInt8}) = (io = Base.GenericIOBuffer{Memory{UInt8}}(v.ref.mem, true, true, true, true, 5, false); 0)
     for f in (f1, f2, f3, f4, f5, f6)
-        @test check_program(f, (Vector{UInt8},)).status === :rejected
-        @test isempty(check_program(f, (Vector{UInt8},)).hints)
+        @test rejected(Base._check_ownership(f, (Vector{UInt8},)))
+        @test isempty(Base._check_ownership(f, (Vector{UInt8},)).hints)
     end
     # or that may be
     why = "a buffer from outside of the program"
@@ -2984,7 +2962,7 @@ end
     @borrowck f7() = sum(getglobal(ModuleGlobals, :big))
     @borrowck f8(c::Bool) = getfield(c ? ModuleGlobals : (big = 1,), :big) isa Int
     for f in (f1, f2, f3, f4, f5, f7)
-        r = check_program(f, ())
+        r = Base._check_ownership(f, ())
         @test unique(v.rule for v in r.violations) == [:shared_state] && all(h -> f === f2 && h.variable == "w", r.hints)
     end
     @test rules(f6, (Int,)) == [:shared_state] && rules(f8, (Bool,)) == [:unsupported]
@@ -3088,8 +3066,8 @@ mutable struct OwnBox; v::Vector{Float64}; end
     @borrowck f14(n::Int) = (b = Ref(n); GC.@preserve b begin; p = convert(Ptr{OwnBits}, pointer_from_objref(b)); x = unsafe_load(p, 1); end; 0.0)
     @borrowck f15(n::Int) = (b = OwnBox(fill(1.0, n)); Base._borrowck_guard(b))
     for (i, f) in enumerate((f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15))
-        r = check_program(f, (Int,))
-        ok = r.status === :rejected && any(v -> any(s -> occursin(s, v.msg), ("has no signature", "method of others", "`OWN_POOL`", "dynamic dispatch")), r.violations)
+        r = Base._check_ownership(f, (Int,))
+        ok = rejected(r) && any(v -> any(s -> occursin(s, v.msg), ("has no signature", "method of others", "`OWN_POOL`", "dynamic dispatch")), r.violations)
         ok || (println(stderr, "f", i); show(stderr, MIME("text/plain"), r))
         @test ok
     end
@@ -3227,8 +3205,8 @@ end
     @borrowck f10(n::Int) = sum(Base.__safe_getindex.(Ref((1, 2, 3)), [n]))
     @borrowck f11(n::Int) = Base.__safe_getindex(((1, 2, 3), n)...)
     for (i, f) in enumerate((f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11))
-        r = check_program(f, (Int,))
-        ok = r.status === :rejected && isempty(r.hints)
+        r = Base._check_ownership(f, (Int,))
+        ok = rejected(r) && isempty(r.hints)
         ok || (println(stderr, "f", i); show(stderr, MIME("text/plain"), r))
         @test ok
     end
@@ -3264,7 +3242,7 @@ end
         @own a=:borrow p(a::Vector{Int}) = (x = [1, 2, 3]; r(x) + length(a))
         @borrowck h(n::Int) = (y = [1, 2, n]; p(y))
         k(n::Int) = h(n)
-        println(g(false), " ", [check_program(f, t).status for (f, t) in ((g, (Bool,)), (p, (Vector{Int},)), (h, (Int,)), (k, (Int,)))])
+        println(g(false), " ", [Base._check_ownership(f, t).status for (f, t) in ((g, (Bool,)), (p, (Vector{Int},)), (h, (Int,)), (k, (Int,)))])
         # an accepted one with a hint
         @borrowck big(n::Int) = (v = fill(1.0, n); s = sum(v); w = fill(2.0, n); s + sum(w))
         b1(n) = @inline(big(n)) + 1
@@ -3346,7 +3324,7 @@ end
 end
 
 @testset "division without a check" begin
-    unchecked(f, tt) = any(v -> v.rule === :unsupported && occursin("does not check the divisor", v.msg), check_program(f, tt).violations)
+    unchecked(f, tt) = any(v -> v.rule === :unsupported && occursin("does not check the divisor", v.msg), Base._check_ownership(f, tt).violations)
     for (i, op) in enumerate((:sdiv_int, :udiv_int, :srem_int, :urem_int))
         name(k) = Symbol(:unchecked_division, k, i)
         op = GlobalRef(Core.Intrinsics, op)
@@ -3375,7 +3353,7 @@ mutable struct AtomicName; @atomic s::String; @atomic n::Int; end
         load = @eval @borrowck $(Symbol(:load_atomic, i))(a::AtomicName) = length(getfield(a, :s, $q))
         store = @eval @borrowck $(Symbol(:store_atomic, i))(a::AtomicName, n::Int) = (setfield!(a, :s, repeat("x", n), $q); nothing)
         @test order in (:acquire, :sequentially_consistent) ? accepted(load, (AtomicName,)) : refused(why, load, (AtomicName,))
-        @test (order in (:release, :sequentially_consistent)) != any(v -> startswith(v.msg, why), check_program(store, (AtomicName, Int)).violations)
+        @test (order in (:release, :sequentially_consistent)) != any(v -> startswith(v.msg, why), Base._check_ownership(store, (AtomicName, Int)).violations)
     end
     @borrowck f1(a::AtomicName, o::Symbol) = length(getfield(a, :s, o))
     @test refused(why, f1, (AtomicName, Symbol))
@@ -3410,7 +3388,7 @@ end
 
 @testset "`get!` with a function as the first argument" begin
     @borrowck f1(id::IdDict{Any,Any}, n::Int) = (d = Dict{Int,Int}(1 => n); get!(id, d, 1); nothing)
-    @test check_program(f1, (IdDict{Any,Any}, Int)).status === :rejected
+    @test rejected(Base._check_ownership(f1, (IdDict{Any,Any}, Int)))
     @borrowck g1(n::Int) = (d = Dict{Int,Vector{Int}}(); push!(get!(Vector{Int}, d, 2), n); get!(() -> [n], d, 3)[1] + length(d))
     @test accepted(g1, (Int,)) && g1(5) == 7
 end
@@ -3540,7 +3518,7 @@ mutable struct LooseNumber; x::Int; end
 @noinline @borrowck Base.convert(x::S, y::LooseKey) where {S} = S === DataType ? unsafe_load(Ptr{Int}(8)) : 7
 
 @testset "values that are types" begin
-    msgs(f, tt=()) = [v.msg for v in check_program(f, tt).violations]
+    msgs(f, tt=()) = [v.msg for v in Base._check_ownership(f, tt).violations]
     refused(f, tt=()) = any(startswith(BC.BCK_WHY_LOOSE), msgs(f, tt))
     H = LooseField
     # a type that is a constant: the method instance that is looked at is the one that runs
@@ -3632,7 +3610,7 @@ end
 @testset "methods of others below `Owned`" begin
     code = """
         using Base: @borrowck, check_program, Owned, drop!
-        show_(f, T) = (r = check_program(f, (T,)); println(r.status, " ", !isempty(r.violations) && all(v -> occursin("method of others", v.msg), r.violations)))
+        show_(f, T) = (r = Base._check_ownership(f, (T,)); println(r.status, " ", !isempty(r.violations) && all(v -> occursin("method of others", v.msg), r.violations)))
         for i in 1:4
             U = Symbol(:U, i)
             @eval struct \$U; x::Int; end
@@ -3650,7 +3628,7 @@ end
         show_(g, Owned{U1})
         """
     out = readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`)
-    @test split(out, '\n') == [fill("no_violations false", 5); fill("rejected true", 5)]
+    @test split(out, '\n') == [fill("no_violations false", 5); fill("refused true", 5)]
 end
 
 @testset "a constant of Base that is bound again" begin
@@ -3658,11 +3636,11 @@ end
         using Base: @borrowck, check_program
         @borrowck f(m::Int, n::Int) = (a = Matrix{Int}(undef, m, n); a[1, 1])
         @borrowck g(v::Vector{Int}) = sum(v)
-        show_(f, tt) = (r = check_program(f, tt); println(r.status, " ", any(v -> startswith(v.msg, Base.Compiler.BCK_WHY_REBOUND), r.violations)))
+        show_(f, tt) = (r = Base._check_ownership(f, tt); println(r.status, " ", any(v -> startswith(v.msg, Base.Compiler.BCK_WHY_REBOUND), r.violations)))
         show_(f, (Int, Int)); show_(g, (Vector{Int},))
         Core.eval(Core, :(const typemax_Int = -1))
         show_(f, (Int, Int)); show_(g, (Vector{Int},))
         """
     out = readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`)
-    @test split(out, '\n') == ["no_violations false", "no_violations false", "rejected true", "no_violations false"]
+    @test split(out, '\n') == ["no_violations false", "no_violations false", "refused true", "no_violations false"]
 end

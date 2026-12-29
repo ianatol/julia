@@ -185,7 +185,7 @@ end
     function shape(ir)
         k, a = invokelatest(BC.wrong_shape, K, false, ir), invokelatest(BC.account_shape, walk, empty, ir)
         @test (k === nothing) == isempty(a)
-        return k
+        return k === nothing ? nothing : first(k)
     end
     # one block
     one(stmts, types; argtypes=Any[Any, Int, Bool, DataType, Tuple{DataType}]) = BorrowCoreTest.small_fn(Any[stmts...], Any[types...]; argtypes).ir

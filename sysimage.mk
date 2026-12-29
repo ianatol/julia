@@ -144,7 +144,7 @@ COMPILER_SRCS := $(addprefix $(JULIAHOME)/, \
 		base/strings/lazy.jl \
 		base/traits.jl \
 		base/tuple.jl)
-COMPILER_SRCS += $(shell find $(JULIAHOME)/Compiler/src -name \*.jl -and -not -name verifytrim.jl -and -not -name show.jl)
+COMPILER_SRCS += $(shell find $(JULIAHOME)/Compiler/src -name \*.jl -and -not -name verifytrim.jl -and -not -name show.jl -and -not -path '*/ssair/borrowck/*')
 # Julia-based compiler frontend is bootstrapped into Base for now
 COMPILER_FRONTEND_SRCS = $(shell find $(JULIAHOME)/JuliaSyntax/src $(JULIAHOME)/JuliaLowering/src -name \*.jl)
 # sort these to remove duplicates
@@ -153,7 +153,8 @@ BASE_SRCS := $(sort $(shell find $(JULIAHOME)/base -name \*.jl -and -not -name s
 			 $(COMPILER_FRONTEND_SRCS) \
              $(JULIAHOME)/Compiler/src/ssair/show.jl \
              $(JULIAHOME)/Compiler/src/verifytrim.jl
-STDLIB_SRCS := $(JULIAHOME)/base/sysimg.jl $(SYSIMG_STDLIBS_SRCS)
+# The second half of the borrow checker is loaded after Base
+STDLIB_SRCS := $(JULIAHOME)/base/sysimg.jl $(SYSIMG_STDLIBS_SRCS) $(wildcard $(JULIAHOME)/Compiler/src/ssair/borrowck/*.jl)
 RELBUILDROOT := $(call rel_path,$(JULIAHOME)/base,$(BUILDROOT)/base)/ # <-- make sure this always has a trailing slash
 RELDATADIR := $(call rel_path,$(JULIAHOME)/base,$(build_datarootdir))/ # <-- make sure this always has a trailing slash
 

@@ -326,6 +326,7 @@ include("asyncmap.jl")
 
 # ownership signatures, and the borrow checker
 include("borrowck.jl")
+include("borrowck_report.jl")
 
 # deprecated functions
 include("deprecated.jl")

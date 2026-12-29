@@ -148,7 +148,7 @@ const ERRORS = [
     ("A6", "gate.jl", "        u === Core.Box || u isa TypeVar && u.name === Base.Symbol(fieldname(t, i), \"_type\") || return false\n", "",
         "f, (Int,)", NEW * "struct var\"#F\" <: Function; a::Int; var\"#F\"(a) = a == 1 ? new(a) : throw(1); end\n@borrowck f(n::Int) = @new(var\"#F\", n).a", identity),
     # each shape of code that the compiler gets wrong
-    (("A15", "interface.jl", "    why === nothing || (interp.why[] = why; return nothing)\n    return ir\n", "    return ir\n", "f, (Int,)", source, identity) for source in (
+    (("A15", "interface.jl", "    if why !== nothing\n", "    if false\n", "f, (Int,)", source, identity) for source in (
         "@borrowck f(n::Int) = try; [1][n]; catch; 2; end",
         "@borrowck f(n::Int) = (local y; n > 1 && (y = n); n + 1; y)",
         "@borrowck f(n::Int) = n > 1 ? n : n > 0",

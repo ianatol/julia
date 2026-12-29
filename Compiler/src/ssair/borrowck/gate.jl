@@ -85,7 +85,7 @@ end
 function kernel_ir(K::Kernel, key::FnKey)
     ir = infer_ir(K.interp, key)
     ir isa IRCode && return ir
-    return isempty(K.interp.why[]) ? refusal(0, :inference) : refusal(0, :native, K.interp.why[])
+    return isempty(K.interp.why[]) ? refusal(0, :inference) : refusal(0, :native, isempty(K.interp.name[]) ? K.interp.why[] : str(K.interp.why[], ": `", K.interp.name[], "`"), nothing, K.interp.line[])
 end
 
 # Add a body to the program, if it is not there. Returns `nothing` or a refusal
@@ -214,7 +214,7 @@ function authorize!(K::Kernel, fn::KFn, idx::Int)
     isexpr(stmt, :call) && return authorize_call!(K, fn, idx, stmt)
     (isexpr(stmt, :new) || isexpr(stmt, :splatnew)) && return authorize_new(K, fn, idx, stmt)
     phrase = form(K, ir, idx, stmt)
-    phrase === nothing || return refusal(idx, phrase, stmt isa Expr ? str(stmt.head) : str(typeof(stmt)))
+    phrase === nothing || return refusal(idx, phrase, stmt isa Expr ? str(stmt.head) : stmt isa GlobalRef ? str("`", stmt.mod, ".", stmt.name, "`") : str(typeof(stmt)))
     return Ticket[Ticket(idx, T_FORM)]
 end
 
@@ -580,11 +580,11 @@ function authorize_case!(K::Kernel, fn::KFn, idx::Int, n::Int, types::Vector{Any
         for need in K.table.needs
             need.method === m && return refusal(idx, :needs, need.text, mi.specTypes)
         end
-        return Refusal(Int32(idx), how.phrase, how.text, mi.specTypes)
+        return Refusal(Int32(idx), how.phrase, how.text, mi.specTypes, how.line)
     end
     key = FnKey(mi, constants(ops, m))
     r = add_body!(K, key)
-    r isa Refusal && return Refusal(Int32(idx), r.phrase, r.text, mi.specTypes)
+    r isa Refusal && return Refusal(Int32(idx), r.phrase, r.text, mi.specTypes, r.line)
     return Ticket(idx, n, T_BODY, 0, key)
 end
 

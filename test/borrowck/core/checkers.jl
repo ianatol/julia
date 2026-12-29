@@ -1,6 +1,6 @@
 # One interface to the two checkers, so that the fuzzers can be tried on the old one, whose holes are known.
 #
-#     CHECKER[] = :old     `Base.check_program` of the Julia that runs
+#     CHECKER[] = :old     `Base._check_ownership` of the Julia that runs, which is the first half of `check_program`
 #     CHECKER[] = :new     the core that `load_core` loaded, with `TABLE[]` as the table
 #
 # Needs core.jl, corpus/rows1.jl and corpus/corpus.jl.
@@ -35,7 +35,7 @@ const FIXED_WORLD = Ref{UInt}(0)
 
 function answer_old(@nospecialize(f), types::Tuple)
     r = try
-        Base.check_program(f, Tuple{types...})
+        Base._check_ownership(f, Tuple{types...})
     catch e
         e isa InterruptException && rethrow()
         return Answer(false, Symbol[], Method[], Method[], "", first(sprint(showerror, e, catch_backtrace()), 1000))
