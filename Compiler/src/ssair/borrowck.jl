@@ -541,6 +541,15 @@ function bck_method_meta(prog::BckProgram, m::Method)
     return r
 end
 
+# The calls of a method. The edges of one with a signature are not only calls, but also all that the checker has looked up (`bck_add_lookups!`).
+function bck_call_edges(prog::BckProgram, m::Method, mi::MethodInstance, ci::CodeInstance)
+    if bck_method_meta(prog, m) !== nothing && get(prog.interp.codes, mi, nothing) !== ci
+        frame = bck_frame(prog, mi)
+        frame === nothing || return materialize_inference_edges(frame.edges)
+    end
+    return ci.edges
+end
+
 # Apply `@own` to the parameters: sets `group`, `mode` and `ret`
 function bck_apply_meta!(fn::BckFn, meta::BckMeta, @nospecialize(rt))
     parts = meta.parts
@@ -970,11 +979,12 @@ function bck_follow_all!(prog::BckProgram, @nospecialize(tt), todo::Vector{BckRe
         if isa(ci, CodeInstance) && isdefined(ci, :edges)
             if bck_all_resolved(decode_effects(ci.ipo_purity_bits))
                 push!(seen, mi)
-                looked && !(mi in followed) && bck_follow!(prog, mi, ci.edges)
+                edges = bck_call_edges(prog, m, mi, ci)
+                looked && !(mi in followed) && bck_follow!(prog, mi, edges)
                 # The range of worlds covers everything that it calls. If it starts before anything else was loaded, then there are only
                 # methods of Julia itself.
                 ci.min_world <= BCK_OWN_WORLD[] && !streams && continue
-                bck_push_edges!(todo, prog, ci.edges, looked) || return bck_str(BCK_WHY_UNKNOWN, ": in the edges of `", m.name, "`")
+                bck_push_edges!(todo, prog, edges, looked) || return bck_str(BCK_WHY_UNKNOWN, ": in the edges of `", m.name, "`")
                 continue
             elseif refined
                 continue
@@ -3060,7 +3070,7 @@ function _bck_promise(prog::BckProgram, @nospecialize(start), first_::MethodInst
                            "`, which may be wrong for arguments that Base does not give to it")
         ci = isa(code, CodeInstance) ? code : get(code_cache(prog.interp), mi, nothing)
         if isa(ci, CodeInstance) && isdefined(ci, :edges)
-            edges = ci.edges
+            edges = bck_call_edges(prog, m, mi, ci)
         else
             frame = bck_frame(prog, mi)
             frame === nothing && return bck_str(BCK_WHY_INTERNAL, ": ", mi.specTypes, " cannot be inferred")
@@ -3138,7 +3148,7 @@ function bck_calls_override(prog::BckProgram, start::MethodInstance)
         ci = isa(code, CodeInstance) ? code : get(code_cache(prog.interp), mi, nothing)
         if isa(ci, CodeInstance) && isdefined(ci, :edges)
             ci.min_world <= BCK_OWN_WORLD[] && continue
-            edges = ci.edges
+            edges = bck_call_edges(prog, m, mi, ci)
         else
             frame = bck_frame(prog, mi)
             frame === nothing && continue
@@ -5062,7 +5072,13 @@ function _borrowck_pass!(ir::IRCode, sv::OptimizationState)
     fn.annotated && fn.status === :checked || return bck_give_shared!(prog.shared)
     bck_extract!(prog, fn)
     v = bck_first_error!(prog, fn)
-    if v !== nothing
+    if v !== nothing && bck_is_base((mi.def::Method).module)
+        # Who calls a method of Base did not ask for the borrow checker. So it never throws, whatever others have defined for the functions that it
+        # calls. Without hints, it is the same as without annotation.
+        BCK_REASONS[] === nothing || push!(BCK_REASONS[]::Vector{Any}, Pair{Any,Any}(mi.specTypes, bck_str("a method of Base is rejected: ", v[2].msg)))
+        bck_remove_guard!(ir)
+        return nothing
+    elseif v !== nothing
         sv.src.inlining = SRC_FLAG_NEVER_INLINE # its callers were compiled as if it returned
         return BorrowckState(prog, fn, bck_reject(ir, prog, fn, v[1], v[2]), true)
     end

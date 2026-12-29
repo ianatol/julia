@@ -256,7 +256,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
             edges = materialize_inference_edges(frame.edges)
             rt = widenconst(ignorelimited(frame.result.result))
         else
-            edges = ci.edges
+            edges = bck_call_edges(prog, m, mi, ci)
             rt = ci.rettype
         end
         root && (bck_held_types!(held, rt) || push!(held, Any))
@@ -370,7 +370,7 @@ function bck_uses_context(prog::BckProgram, m::Method, mi::MethodInstance, @nosp
         # `Module.name` for a module that is not known
         if isexpr(x, :call, 3) && isa(x.args[1], GlobalRef) && (x.args[1]::GlobalRef).name === :getproperty
             t = bck_lowered_type(x.args[2], src.code, world)
-            isa(t, Const) || (unknown = true)
+            isa(t, Const) || bck_is_no_module(x.args[2], mi, src) || (unknown = true)
         end
     end
     unknown || return false
@@ -379,6 +379,15 @@ function bck_uses_context(prog::BckProgram, m::Method, mi::MethodInstance, @nosp
         isa(e, MethodInstance) && e.specTypes === Tuple{typeof(Base.getproperty),Module,Symbol} && return true
     end
     return false
+end
+# Is this an argument of another type? It keeps this type if the method assigns nothing to it
+function bck_is_no_module(@nospecialize(x), mi::MethodInstance, src::CodeInfo)
+    ps = (unwrap_unionall(mi.specTypes)::DataType).parameters
+    m = mi.def::Method
+    isa(x, SlotNumber) && x.id <= Int(m.nargs) - (m.isva ? 1 : 0) && x.id <= length(ps) || return false
+    T = ps[x.id]
+    isa(T, DataType) && isconcretetype(T) && T !== Module || return false
+    return !Base.any(s -> isexpr(s, :(=)) && s.args[1] === x, src.code)
 end
 function bck_uses_context(@nospecialize(x), code::Vector{Any}, world::UInt, held::Vector{Any})
     if isa(x, Expr)
@@ -392,7 +401,7 @@ function bck_uses_context(@nospecialize(x), code::Vector{Any}, world::UInt, held
     t === nothing && return false
     isa(t, Const) || return bck_may_hold(t, held)
     v = t.val
-    isa(v, Union{Module,String,SimpleVector}) && return false # nothing can be stored there
+    isa(v, Union{Module,String,SimpleVector,typeof(Vararg)}) && return false # nothing can be stored there
     v === Core.current_scope || v === getglobal || bck_writes_global(v) ||
         isa(v, Function) && !isa(v, Builtin) && contains_is(BCK_CONTEXT, Base.nameof(v)) || bck_may_hold(Core.Typeof(v), held)
 end
@@ -446,6 +455,7 @@ function bck_may_hold(@nospecialize(t), held::Vector{Any}, seen::Vector{Any}=Any
     isa(t, Union) && return bck_may_hold(t.a, held, seen, depth) || bck_may_hold(t.b, held, seen, depth)
     (t <: Type || t <: Builtin || t <: Union{Symbol,Module}) && return false
     t <: Ptr && return true # it may point to anything
+    isa(t, DataType) && !ismutabletype(t) && issingletontype(t) && return false # there is only one such value, and nothing is in it
     # A `String` can have its data in the block of a `Memory{UInt8}`
     t === String && return contains_is(held, Memory{UInt8})
     (isa(t, DataType) && isconcretetype(t) && depth < 12) || return true

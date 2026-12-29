@@ -1739,9 +1739,13 @@ function sort!(v::AbstractVector{T};
                rev::Union{Bool,Nothing}=nothing,
                order::Ordering=Forward,
                scratch::Union{Vector{T}, Nothing}=nothing) where T
-    _sort!(v, maybe_apply_initial_optimizations(alg), ord(lt,by,rev,order), (;scratch))
+    sort_vector!(v, maybe_apply_initial_optimizations(alg), ord(lt,by,rev,order), scratch)
     v
 end
+
+# base/borrowck.jl has another method, for vectors of plain numbers and the default algorithm
+function sort_scratch! end
+sort_vector!(v::AbstractVector, a::Algorithm, o::Ordering, scratch) = (_sort!(v, a, o, (;scratch)); nothing)
 
 """
     sort(v; alg::Base.Sort.Algorithm=Base.Sort.defalg(v), lt=isless, by=identity, rev::Bool=false, order::Base.Order.Ordering=Base.Order.Forward)

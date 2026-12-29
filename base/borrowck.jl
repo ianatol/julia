@@ -550,6 +550,10 @@ _BWrap(I) = Union{I,Generator{<:I},Iterators.Filter{<:Any,<:I},Iterators.Enumera
 const _BIter = _BWrap(_BWrap(_BIter0))
 const _BIndex = Union{Int,CartesianIndex}
 
+# Annotated methods of Base itself, see the end of this file
+const _BSortPlain = Union{BitInteger,IEEEFloat,Char}
+const _BSortOrder = Union{Order.ForwardOrdering,Order.ReverseOrdering{Order.ForwardOrdering}}
+
 function _borrowck_table!()
     Compiler.eval(:(empty!(BCK_TRUSTED); empty!(BCK_SPECIAL); empty!(BCK_SYNC); empty!(BCK_FINALIZED); empty!(BCK_GUARDED); empty!(BCK_SHRINK);
                     empty!(BCK_WAITING); empty!(BCK_FIELDS); empty!(BCK_PLAIN_TYPES);
@@ -874,6 +878,8 @@ function _borrowck_table!()
         push!(Compiler.BCK_FREE_TYPES, unwrap_unionall(T).name)
     end
 
+    t(Sort.sort_scratch!, Tuple{Vector{<:_BSortPlain},_BSortOrder}, (m, b), :fresh, "permutes elements, and returns the scratch space, which nobody else has")
+
     append!(Compiler.BCK_TASK_SETUP, Any[Threads._spawn_set_thrpool, istaskstarted, istaskdone, istaskfailed])
     Compiler.BCK_GUARD[] = _borrowck_guard
     S = Compiler.BCK_SPECIAL
@@ -906,3 +912,18 @@ function _borrowck_table!()
 end
 
 _borrowck_table!()
+
+#############################
+# Annotated methods of Base #
+#############################
+
+# For larger vectors, `sort!` needs scratch space, often as much as the vector has. It is no longer used when `sort!` returns, so it is released there. Only for elements and
+# orders for which all code that runs is that of Base. If somebody else has defined methods for them, then the table above does not hold, and nothing is released.
+const _bsort_scratch! = Sort.sort_scratch!
+const _BSortDefault = Union{Sort.DefaultStable,Sort.DefaultUnstable}
+@noinline Sort.sort_scratch!(v::Vector{<:_BSortPlain}, o::_BSortOrder) = Sort._sort!(v, Sort.DEFAULT_UNSTABLE, o, (; scratch=nothing))
+@noinline @own v=:mut function Sort.sort_vector!(v::Vector{<:_BSortPlain}, ::_BSortDefault, o::_BSortOrder, ::Nothing)
+    scratch = _bsort_scratch!(v, o)
+    scratch isa Vector && donotdelete(scratch)  # it is released after its last use
+    return nothing
+end

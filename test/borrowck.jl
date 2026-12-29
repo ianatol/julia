@@ -3805,8 +3805,63 @@ end
     @test out == ["$n true"]
 end
 
+# Who calls a method of Base did not ask for the checker, so it never throws, even if it is rejected
+@testset "a rejected method of Base" begin
+    code = """
+        Core.eval(Base, :(@noinline @own v=:borrow _bck_test_push!(v::Vector{Int}) = (push!(v, 1); length(v))))
+        println(Base._bck_test_push!([1, 2]), " ", isempty(Base._check_ownership(Base._bck_test_push!, (Vector{Int},)).violations))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == "3 false"
+end
+
 # The programs that measure what hints are good for have hints, so that a change which loses them is noticed. (In a process of its own, as the methods for
 # functions of Base in this file are a reason to refuse some of them.)
+@testset "the scratch space of `sort!`" begin
+    # (in a process of its own, as the methods for functions of Base in this file are a reason to refuse it)
+    code = """
+        for T in (Int8, UInt16, Int32, Int, UInt128, Float16, Float32, Float64, Char), o in (Base.Order.Forward, Base.Order.Reverse)
+            r = Base._check_ownership(Base.Sort.sort_vector!, (Vector{T}, Base.Sort.DefaultUnstable, typeof(o), Nothing))
+            isempty(r.violations) && length(r.hints) == 1 || println(T, " ", o)
+        end
+        freed(f) = (f(); b = Base.gc_num(); f(); Base.GC_Diff(Base.gc_num(), b).freecall)
+        for T in (Int32, Int, Float64), rev in (false, true)
+            v = rand(T, 100_000)
+            !Base.USING_STOCK_GC || freed(() -> sort(v; rev)) > freed(() -> copy(v)) || println(T, " ", rev)
+        end
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == ""
+    for T in (Int32, Int, Float64), n in (0, 1, 9, 50, 1000, 100_000), rev in (false, true)
+        v = rand(T, n)
+        w = sort(v; rev)
+        @test issorted(w; rev) && isperm(sortperm(w)) && isequal(sort(w; alg=InsertionSort, rev), n > 1000 ? w : sort(v; alg=InsertionSort, rev))
+    end
+    # The signature of `sort_vector!` makes no difference for programs that call `sort!`
+    code = """
+        using Base: @borrowck
+        @borrowck f1(v::Vector{Int}) = (w = copy(v); sort!(w); w[1])
+        @borrowck f2(v::Vector{Int}) = (w = sort(v; rev=true); w[1])
+        @borrowck f3(v::Vector{Float64}) = (w = sort(v); w[1])
+        for (f, T) in ((f1, Int), (f2, Int), (f3, Float64))
+            print(length(Base._check_ownership(f, (Vector{T},)).hints))
+        end
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == "111"
+    # what somebody else made is not released
+    s = Int[]
+    @test issorted(sort!(rand(Int, 5000); scratch=s)) && length(s) >= 5000 && all(isa(x, Int) for x in s)
+    @test issorted(sort!(rand(Int, 5000); by=abs); by=abs) && issorted(sort!(rand(5000); alg=QuickSort)) && issorted(sort!(view(rand(5000), 1:2:4999)))
+    # Another method for something that `sort!` calls, which keeps the scratch space. Then nothing is released, and `sort!` works
+    code = """
+        const KEPT = Any[]
+        Base.Sort.make_scratch(::Nothing, T::Type{UInt32}, len::Integer) = (s = Vector{T}(undef, len); fill!(s, 7); push!(KEPT, s); (s, s))
+        v = rand(UInt32, 100_000)
+        for i in 1:3; shuffled = v[[end:-1:1;]]; sort!(shuffled); issorted(shuffled) || println("wrong"); end
+        r = Base._check_ownership(Base.Sort.sort_vector!, (Vector{UInt32}, Base.Sort.DefaultUnstable, typeof(Base.Order.Forward), Nothing))
+        println(length(KEPT) >= 3, " ", length(r.hints), " ", allunique(map(pointer, KEPT)))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == "true 0 true"
+end
+
 @testset "hints in the programs for measurements" begin
     code = """
         include($(repr(joinpath(@__DIR__, "borrowck", "perf", "common.jl"))))

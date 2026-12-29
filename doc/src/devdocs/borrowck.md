@@ -791,6 +791,20 @@ Little of the time saved is that of the collector, which takes 3 % of the time i
 reason is that the next array gets the same block, which is still in the cache. This was not measured with hardware counters, and the
 gain may differ on machines with other caches.
 
+**In Base.** `sort!` for a `Vector` of plain numbers or `Char`, with the default algorithm and order, is annotated: `Base.Sort.sort_vector!` releases the scratch
+space, which is often as large as the vector. Nobody has to use annotations for that. If somebody else has added methods that `sort!` then calls, nothing is released, and a
+method of Base never throws a `BorrowCheckError`. Measured in one process that alternates between this and the method without annotation, with 1 and with 4 threads:
+
+| elements | `sort!` | `sort` |
+|:--|:--|:--|
+| 10 | 1.0 to 1.1 | 1.0 to 1.1 |
+| 100 | 0.83 to 1.0 | 0.82 to 1.0 |
+| 1000 to 1000000 | 0.6 to 0.9 | 0.85 to 1.0 |
+| `UInt8`, which needs no scratch space | 1.0 | 1.0 |
+
+`sort` gains less, as its result is a new array that is not released. A few cases with 1000000 elements were up to 1.16. Releases that were put into other functions by hand for a
+trial, such as `unique`, `union`, `sortperm` and a growing `Dict` or `Set`, gave nothing. The compiler itself gains nothing even if the collector is off, so it is not annotated.
+
 **Compared to collecting more often.** With one thread, a small `--heap-target-increment` (such as 12M) also keeps memory in the cache.
 Relative to the best of the increments that were tried, the hints give 0.6 to 0.85 for `ode` and `cg`, and about 0.95 for `matrices`
 and `batches`, so nearly all of the gain of the latter is available without annotations. With 4 threads, small increments are 1.2 to 3.5
