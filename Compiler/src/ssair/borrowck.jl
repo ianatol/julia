@@ -192,9 +192,8 @@ bck_type_of_type(@nospecialize T) = has_free_typevars(T) ? Type{T} : Core.TypeEg
 
 # What is known about a method of Base was read for the constants and functions that its names had when Julia was built. Is there a name in its code that
 # has another binding by now, as after `@eval Core const typemax_Int = 0`?
-const BCK_REBOUND = IdDict{Any,Any}() # a key of `prog.bykey`
 function bck_is_rebound(prog, m::Method)
-    known = get!(IdDict{Any,Any}, prog.bykey, BCK_REBOUND)::IdDict{Any,Any}
+    known = prog.shared.rebound
     r = get(known, m, nothing)
     r === nothing || return r::Bool
     isdefined(m, :source) || return known[m] = false
@@ -345,6 +344,7 @@ mutable struct BckFn
     lints::Vector{BckViolation}
     hints::Vector{BckHint}
     done::Bool
+    kept::Bool                  # see `BckShared`: everything is known, and nothing may be changed
     names::Vector{Symbol}
 end
 
@@ -355,22 +355,57 @@ function BckFn(@nospecialize(sig), number::Int, mi::Union{Nothing,MethodInstance
         Int[], Int[], Bool[], Bool[], Int[], Int[], Int[], zeros_int(n), fill!(Vector{Any}(undef, n), nothing),
         Int[i for i = 1:n], Symbol[], Any[], IdDict{Any,Int}(), Int[], BckBlock[],
         zeros_int(n), fill!(Vector{UInt8}(undef, n), M_BORROW), RET_NONE, true, false, false, false, false, false,
-        BckViolation[], BckViolation[], BckHint[], false, Symbol[])
+        BckViolation[], BckViolation[], BckHint[], false, false, Symbol[])
     return fn
 end
 zeros_int(n::Int) = fill!(Vector{Int}(undef, n), 0)
 
+# Edges for calls that inference did not resolve, but that were looked up in the method table: a new method for one of them has to invalidate
+# each method that was compiled with what was found out with them. Each result that is kept has a record of its own, which leads to those of the
+# results that it was made of.
+struct BckRecord
+    edges::Vector{Any}
+    followed::IdSet{Any}        # the methods whose own edges are in there already
+    uses::IdSet{BckRecord}
+end
+BckRecord() = BckRecord(Any[], IdSet{Any}(), IdSet{BckRecord}())
+
+# What was found out about methods, and only depends on the world: every method of a program would find out the same again. See `bck_take_shared!`.
+struct BckShared
+    world::UInt
+    codes::IdDict{MethodInstance,CodeInstance}  # what `BorrowInterpreter` has inferred: its own cache, since the one of the compiler is not for its results
+    refused::IdDict{Any,Any}    # see `bck_not_closed`: signature => (reason, record)
+    streams::IdDict{Any,Any}    # see `bck_streams_not_closed`
+    ofstreams::BckRecord        # the record of all of these
+    frames::IdDict{Any,Any}     # see `bck_frame`
+    rebound::IdDict{Any,Any}    # see `bck_is_rebound`
+    promises::IdDict{Any,Any}   # see `bck_promise`
+    callees::IdDict{Any,Any}    # method instance => (BckFn, BckCaught, record, `fns` and `bykey` of the program), for methods with a signature that
+                                # were checked for the compiler
+end
+BckShared(world::UInt) = BckShared(world, IdDict{MethodInstance,CodeInstance}(), IdDict{Any,Any}(), IdDict{Any,Any}(), BckRecord(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
+                                   IdDict{Any,Any}())
+
 struct BckProgram{I<:AbstractInterpreter}
     interp::I
     fns::Vector{BckFn}
-    bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries, or (`BCK_REFUSED` => see there), or (BckFn => BckCaught)
+    bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries, or (BckFn => BckCaught)
     metas::IdDict{Method,Any}
     trusted::Vector{Any}        # what is taken for granted: (function or its name, signature type, reason or model)
     views::Vector{Tuple{Any,BckFn,Int}}     # use of a view of a `Vector`, whose type is given
     shrinks::Vector{Tuple{Any,Any}}         # calls that may shrink a `Vector`: (its type, function)
+    shared::BckShared
+    record::RefValue{BckRecord} # of what is found out now
+    compiled::Bool              # is this for the compiler? Then callees that were checked already are taken from `shared`
 end
-BckProgram(interp::AbstractInterpreter) =
-    BckProgram{typeof(interp)}(interp, BckFn[], IdDict{Any,Any}(), IdDict{Method,Any}(), Any[], Tuple{Any,BckFn,Int}[], Tuple{Any,Any}[])
+BckProgram(interp::AbstractInterpreter, shared::BckShared=BckShared(get_inference_world(interp)), record::BckRecord=BckRecord(); compiled::Bool=false) =
+    BckProgram{typeof(interp)}(interp, BckFn[], IdDict{Any,Any}(), IdDict{Method,Any}(), Any[], Tuple{Any,BckFn,Int}[], Tuple{Any,Any}[],
+                               shared, RefValue{BckRecord}(record), compiled)
+
+function bck_use!(prog::BckProgram, record::BckRecord)
+    record === prog.record[] || push!(prog.record[].uses, record)
+    return nothing
+end
 
 bck_str(@nospecialize(xs...)) = Base.string(xs...)::String
 
@@ -761,6 +796,13 @@ function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller,
     end
     r = get(byrole::IdDict{Any,Any}, key, nothing)
     r === nothing || return r::BckFn
+    if prog.compiled && key === :call && caller !== nothing && haskey(prog.shared.callees, mi)
+        fn, caught, record, _, _ = prog.shared.callees[mi]::SimpleVector
+        bck_use!(prog, record::BckRecord)
+        prog.bykey[fn] = caught
+        push!(prog.fns, fn::BckFn)
+        return byrole[key] = fn::BckFn
+    end
     m = mi.def::Method
     meta = bck_method_meta(prog, m)
     status = model ? :model : meta !== nothing ? :checked : bck_is_base(m) ? :library : :checked
@@ -804,7 +846,7 @@ function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller,
 end
 
 function bck_return_type(prog::BckProgram, mi::MethodInstance)
-    frame = typeinf_frame(prog.interp, mi, false)
+    frame = bck_frame(prog, mi)
     frame === nothing && return Any
     return widenconst(ignorelimited(frame.result.result))
 end
@@ -831,11 +873,14 @@ end
 const BCK_WHY_UNKNOWN    = "code of Base that is not known"
 const BCK_WHY_UNRESOLVED = "unresolved call in Base"
 const BCK_WHY_OTHERS     = "method of others in Base"
-const BCK_REFUSED = IdDict{Any,Any}() # only a key: `prog.bykey[BCK_REFUSED]` has the reasons for all signatures
-# Another key, for the edges of calls that inference did not resolve, but that were looked up in the method table. A new method for one of
-# them has to invalidate the method that was checked. And a key for the methods whose own edges are in there already.
-const BCK_LOOKUPS = IdDict{Any,Any}()
-const BCK_FOLLOWED = IdDict{Any,Any}()
+
+# The result of inference for a method, or `nothing`. Many calls lead to the same methods of Base, so it is kept. It is only for reading:
+# who runs passes on the code has to infer it again.
+function bck_frame(prog::BckProgram, mi::MethodInstance)
+    known = prog.shared.frames
+    haskey(known, mi) && return known[mi]::Union{Nothing,InferenceState}
+    return known[mi] = typeinf_frame(prog.interp, mi, false)
+end
 
 # A `MethodInstance` or `CodeInstance` that a function can get to.
 # `looked`: it was looked up in the method table here, so the caller has no edge that leads to it.
@@ -854,13 +899,19 @@ Why a call with the signature `tt` of a function of Base might get to a method o
 With `called`, the functions in the arguments were checked, as a call of each of them. Calls with the signatures `converts` were as well.
 """
 function bck_not_closed(prog::BckProgram, @nospecialize(tt), called::Bool, converts::Vector{Any}=Any[])
-    known = get!(IdDict{Any,Any}, prog.bykey, BCK_REFUSED)::IdDict{Any,Any}
+    known = prog.shared.refused
     key = Tuple{Val{(called, !isempty(converts))},tt}
-    haskey(known, key) && return known[key]::Union{Nothing,String}
-    r = _bck_not_closed(prog, tt, called, converts)
-    known[key] = r
-    r === nothing || BCK_REASONS[] === nothing || push!(BCK_REASONS[]::Vector{Any}, Pair{Any,Any}(tt, r))
-    return r
+    if !haskey(known, key)
+        caller, record = prog.record[], BckRecord()
+        prog.record[] = record
+        r = _bck_not_closed(prog, tt, called, converts)
+        prog.record[] = caller
+        known[key] = Core.svec(r, record)
+        r === nothing || BCK_REASONS[] === nothing || push!(BCK_REASONS[]::Vector{Any}, Pair{Any,Any}(tt, r))
+    end
+    r, record = known[key]::SimpleVector
+    bck_use!(prog, record::BckRecord)
+    return r::Union{Nothing,String}
 end
 function _bck_not_closed(prog::BckProgram, @nospecialize(tt), called::Bool, converts::Vector{Any})
     ps = (unwrap_unionall(tt)::DataType).parameters
@@ -892,7 +943,7 @@ end
 # Follow everything that these methods can get to. `streams` is for output to `stdout`, which can reach more of them.
 function bck_follow_all!(prog::BckProgram, @nospecialize(tt), todo::Vector{BckReached}, seen::IdSet{Any}, later::Vector{Pair{Any,String}},
                          given::Vector{Any}, converts::Vector{Any}, flattens::Bool, streams::Bool)
-    followed = get!(IdSet{Any}, prog.bykey, BCK_FOLLOWED)::IdSet{Any}
+    followed = prog.record[].followed
     while !isempty(todo)
         (; code, looked, refined) = pop!(todo)
         mi = isa(code, CodeInstance) ? get_ci_mi(code) : code::MethodInstance
@@ -930,7 +981,7 @@ function bck_follow_all!(prog::BckProgram, @nospecialize(tt), todo::Vector{BckRe
         # The task of the scheduler. It has nothing of the program, except for the tasks that it switches to. Only if it fails, it prints its
         # own error to `stderr`.
         m.name === :wait_forever && m.module === Base && continue
-        frame = typeinf_frame(prog.interp, mi, false)
+        frame = bck_frame(prog, mi)
         frame === nothing && return bck_str(BCK_WHY_UNKNOWN, ": ", mi.specTypes, " cannot be inferred")
         refined && !bck_all_resolved(frame.result.ipo_effects) && continue
         push!(seen, mi)
@@ -957,7 +1008,6 @@ end
 # `stdout` and `stderr` are global variables of the type `IO`. The guarantee assumes that they are streams of Julia itself that have a
 # lock, and they cannot be changed in checked code. So a call with one of them is followed for each kind of such streams.
 const BCK_STREAMS = Any[]
-const BCK_STREAM_SIGS = IdDict{Any,Any}() # another key: what was looked at already
 
 function bck_streams()
     if isempty(BCK_STREAMS)
@@ -969,7 +1019,16 @@ function bck_streams()
 end
 
 function bck_streams_not_closed(prog::BckProgram, @nospecialize(tt))
-    known = get!(IdDict{Any,Any}, prog.bykey, BCK_STREAM_SIGS)::IdDict{Any,Any}
+    # One of these calls leads to many others, and none of them is looked at twice. So there is one record for all
+    caller, record = prog.record[], prog.shared.ofstreams
+    bck_use!(prog, record)
+    prog.record[] = record
+    why = _bck_streams_not_closed(prog, tt)
+    prog.record[] = caller
+    return why
+end
+function _bck_streams_not_closed(prog::BckProgram, @nospecialize(tt))
+    known = prog.shared.streams
     haskey(known, tt) && return known[tt]::Union{Nothing,String}
     seen = get!(IdSet{Any}, known, IO)::IdSet{Any}
     known[tt] = nothing # it may get here again
@@ -1024,9 +1083,9 @@ end
 
 # Take over the edges of a method that was looked up, and has no native code
 function bck_follow!(prog::BckProgram, mi::MethodInstance, edges::SimpleVector)
-    done = prog.bykey[BCK_FOLLOWED]::IdSet{Any}
+    done = prog.record[].followed
     push!(done, mi)
-    to = get!(Vector{Any}, prog.bykey, BCK_LOOKUPS)::Vector{Any}
+    to = prog.record[].edges
     i = 1
     while i <= length(edges)
         e = edges[i]
@@ -1047,7 +1106,7 @@ end
 # All methods for this signature, with an edge as if inference had resolved a call of it
 function bck_lookup!(prog::BckProgram, @nospecialize sig)
     ms = findall(sig, method_table(prog.interp); limit=-1)::MethodLookupResult
-    edges = get!(Vector{Any}, prog.bykey, BCK_LOOKUPS)::Vector{Any}
+    edges = prog.record[].edges
     if !contains_is(edges, sig)
         n = length(ms)
         push!(edges, sig, Core.methodtable)
@@ -2888,9 +2947,8 @@ end
 # arguments, since those that call them do. So what the effects of a method say is only good for anybody who calls it if no such promise is
 # behind them. This follows the edges, but not into functions that are for all: those check what they get.
 # Returns why the effects cannot be believed, or `nothing`.
-const BCK_PROMISES = IdDict{Any,Any}() # a key of `prog.bykey`
 function bck_promise(prog::BckProgram, @nospecialize(start))
-    known = get!(IdDict{Any,Any}, prog.bykey, BCK_PROMISES)::IdDict{Any,Any}
+    known = prog.shared.promises
     first_ = isa(start, CodeInstance) ? get_ci_mi(start) : start::MethodInstance
     haskey(known, first_) && return known[first_]::Union{Nothing,String}
     return known[first_] = _bck_promise(prog, start, first_, known)
@@ -2916,7 +2974,7 @@ function _bck_promise(prog::BckProgram, @nospecialize(start), first_::MethodInst
         if isa(ci, CodeInstance) && isdefined(ci, :edges)
             edges = ci.edges
         else
-            frame = typeinf_frame(prog.interp, mi, false)
+            frame = bck_frame(prog, mi)
             frame === nothing && return bck_str(BCK_WHY_INTERNAL, ": ", mi.specTypes, " cannot be inferred")
             edges = materialize_inference_edges(frame.edges)
         end
@@ -2994,7 +3052,7 @@ function bck_calls_override(prog::BckProgram, start::MethodInstance)
             ci.min_world <= BCK_OWN_WORLD[] && continue
             edges = ci.edges
         else
-            frame = typeinf_frame(prog.interp, mi, false)
+            frame = bck_frame(prog, mi)
             frame === nothing && continue
             edges = materialize_inference_edges(frame.edges)
         end
@@ -4151,7 +4209,7 @@ function bck_solve!(prog::BckProgram)
         changed = false
         for i = length(prog.fns):-1:1
             fn = prog.fns[i]
-            fn.status === :trusted && continue
+            (fn.status === :trusted || fn.kept) && continue
             while bck_unify!(fn); changed = true; end
             changed |= bck_signature!(fn)
         end
@@ -4162,7 +4220,7 @@ function bck_solve!(prog::BckProgram)
         changed = false
         for i = length(prog.fns):-1:1
             fn = prog.fns[i]
-            fn.status === :trusted || (changed |= bck_caught!(prog, fn))
+            fn.status === :trusted || fn.kept || (changed |= bck_caught!(prog, fn))
         end
     end
     return
@@ -4280,7 +4338,7 @@ function bck_names!(prog::BckProgram, fn::BckFn)
     n = length(ir.stmts)
     resize!(fn.names, n)
     fill!(fn.names, Symbol(""))
-    frame = typeinf_frame(prog.interp, fn.mi, false)
+    frame = bck_frame(prog, fn.mi)
     frame === nothing && return
     src = frame.src
     for idx = 1:n
@@ -4687,8 +4745,9 @@ struct BorrowInterpreter <: AbstractInterpreter
     inf_params::InferenceParams
     opt_params::OptimizationParams
 end
-BorrowInterpreter(world::UInt) = BorrowInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(),
-    IdDict{MethodInstance,CodeInstance}(), InferenceParams(), OptimizationParams())
+BorrowInterpreter(world::UInt, codes::IdDict{MethodInstance,CodeInstance}=IdDict{MethodInstance,CodeInstance}()) =
+    BorrowInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), codes, InferenceParams(), OptimizationParams())
+BorrowInterpreter(shared::BckShared) = BorrowInterpreter(shared.world, shared.codes)
 InferenceParams(interp::BorrowInterpreter) = interp.inf_params
 OptimizationParams(interp::BorrowInterpreter) = interp.opt_params
 get_inference_world(interp::BorrowInterpreter) = interp.world
@@ -4734,7 +4793,7 @@ function (c::BckEscapeCache)(ci::Union{CodeInstance,MethodInstance})
     end
     r = c.native(ci)
     r === false || r === true || return r
-    byrole = get(c.prog.bykey, mi, nothing)
+    byrole = bck_byrole(c.prog, mi)
     fn = byrole === nothing ? nothing : get(byrole::IdDict{Any,Any}, :call, nothing)
     (fn === nothing || (fn::BckFn).tainted || length(fn.params) != nargs) && return r
     fn = fn::BckFn
@@ -4893,24 +4952,25 @@ function borrowck_pass!(ir::IRCode, sv::OptimizationState)
     isa(mi.def, Method) || return nothing
     # Another interpreter can have other methods (`OverlayMethodTable`) or rules than those that are looked at here
     isa(sv.inlining.interp, NativeInterpreter) || return nothing
-    prog = BckProgram(BorrowInterpreter(get_inference_world(sv.inlining.interp)))
-    fn = bck_callee!(prog, mi, :call, nothing, 0)
-    fn.annotated && fn.status === :checked || return nothing
+    world = get_inference_world(sv.inlining.interp)
+    shared = bck_take_shared!(world)
+    all_ = prog = BckProgram(BorrowInterpreter(shared), shared; compiled=true)
+    checked = fn = bck_callee!(prog, mi, :call, nothing, 0)
+    fn.annotated && fn.status === :checked || return bck_give_shared!(prog.shared)
     bck_extract!(prog, fn)
     v = bck_first_error!(prog, fn)
     if v !== nothing
         sv.src.inlining = SRC_FLAG_NEVER_INLINE # its callers were compiled as if it returned
         return BorrowckState(prog, fn, bck_reject(ir, prog, fn, v[1], v[2]), true)
     end
-    bck_add_lookups!(prog, sv)
-    all_ = prog
-    prog = BckProgram(all_.interp)
+    prog = BckProgram(all_.interp, all_.shared, all_.record[]; compiled=true)
     fn = bck_callee!(prog, mi, :call, nothing, 0)
     if BCK_HINTS[]
         bck_extract!(prog, fn, bck_copy_ir(ir), compute_ir_rettype(ir))
         bck_first_error!(prog, fn) === nothing && bck_accounts_for(prog, all_) && bck_place_hints!(prog, fn)
-        bck_add_lookups!(prog, sv)
     end
+    bck_add_lookups!(prog, sv)
+    bck_keep!(all_, checked)
     if !isempty(fn.hints)
         # Such a method is not inlined, so that all hints are in code that was checked
         sv.src.inlining = SRC_FLAG_NEVER_INLINE
@@ -4928,21 +4988,101 @@ function bck_accounts_for(prog::BckProgram, all_::BckProgram)
     for f in prog.fns, v in f.violations
         push!(left, key(f, v))
     end
-    for f in all_.fns, v in f.violations
-        k = key(f, v)
-        i = findfirst(x -> x == k, left)
-        i === nothing && return false
-        deleteat!(left, i)
+    for f in all_.fns
+        # It may be what this calls that was refused. Then the call has to be there.
+        f.kept && f.tainted && !contains_is(prog.fns, f) && return false
+        for v in f.violations
+            k = key(f, v)
+            i = findfirst(x -> x == k, left)
+            i === nothing && return false
+            deleteat!(left, i)
+        end
     end
     return true
 end
 
-# Add the edges that `bck_lookup!` and `bck_not_closed` collected
+### keeping what was found out, for the next method
+#
+# The compiler gets one method after the other, callees mostly first, and what a caller relies on is found out by checking all that it may call.
+# So the last `BckShared` is kept. It is only good for the world that it was made for, since each definition makes a new one. Who takes it is the
+# only one that has it until it is given back: another thread finds nothing there, and starts with nothing.
+mutable struct BckKept
+    @atomic shared::Union{Nothing,BckShared}
+end
+const BCK_KEPT = BckKept(nothing)
+const BCK_KEPT_FRAMES = 500     # as many results of inference are kept: they are large
+const BCK_KEPT_CODES = 10000
+
+function bck_take_shared!(world::UInt)
+    shared = @atomicswap :acquire_release BCK_KEPT.shared = nothing
+    # (`BCK_REASONS` gets a reason when it is found, and would miss those that are known)
+    shared !== nothing && shared.world == world && BCK_REASONS[] === nothing && return shared
+    return BckShared(world)
+end
+function bck_give_shared!(shared::BckShared)
+    # The system image must not have it
+    ccall(:jl_generating_output, Cint, ()) != 0 && JLOptions().incremental == 0 && return nothing
+    length(shared.frames) > BCK_KEPT_FRAMES && empty!(shared.frames)
+    length(shared.callees) + length(shared.codes) > BCK_KEPT_CODES && return nothing
+    @atomic :release BCK_KEPT.shared = shared
+    return nothing
+end
+
+# The method of `fn` was accepted, in a program that starts with it. From here on, `fn` is what its callers have to know of it. (One that was
+# rejected is checked again for each caller.)
+function bck_keep!(prog::BckProgram, fn::BckFn)
+    fn.kept = true
+    prog.shared.callees[fn.mi] = Core.svec(fn, bck_caught(prog, fn), prog.record[], prog.fns, prog.bykey)
+    return nothing
+end
+
+# (role => BckFn) for a method that the program can call, or `nothing`. After inlining, the code of a method can call what a kept callee calls.
+const BCK_BELOW = IdDict{Any,Any}() # a key of `prog.bykey`: what is known about these
+function bck_byrole(prog::BckProgram, mi::MethodInstance)
+    byrole = get(prog.bykey, mi, nothing)
+    (byrole === nothing && prog.compiled) || return byrole
+    below = get(prog.bykey, BCK_BELOW, nothing)
+    if below === nothing
+        below = prog.bykey[BCK_BELOW] = IdDict{Any,Any}()
+        seen, todo = IdSet{Any}(), Any[prog.fns]
+        while !isempty(todo)
+            for f in pop!(todo)::Vector{BckFn}
+                (f.kept && !(f in seen)) || continue
+                push!(seen, f)
+                kept = prog.shared.callees[f.mi]::SimpleVector
+                push!(todo, kept[4])
+                for (key, x) in kept[5]::IdDict{Any,Any}
+                    isa(key, MethodInstance) && !haskey(below, key) && (below[key] = Core.svec(x, kept[5]))
+                end
+            end
+        end
+    end
+    r = get(below::IdDict{Any,Any}, mi, nothing)
+    r === nothing && return nothing
+    byrole, bykey = r::SimpleVector
+    for fn in values(byrole::IdDict{Any,Any})
+        haskey(bykey::IdDict{Any,Any}, fn) && (prog.bykey[fn] = bykey[fn]) # see `bck_caught`
+    end
+    return prog.bykey[mi] = byrole
+end
+
+# Add the edges that `bck_lookup!` and `bck_not_closed` collected, except for those that were added before
+const BCK_ADDED = IdDict{Any,Any}() # a key of `prog.bykey`
 function bck_add_lookups!(prog::BckProgram, sv::OptimizationState)
-    edges = get(prog.bykey, BCK_LOOKUPS, nothing)
-    edges === nothing && return
-    append!(sv.inlining.edges, edges::Vector{Any})
-    empty!(edges::Vector{Any})
+    added = get!(IdDict{Any,Any}, prog.bykey, BCK_ADDED)::IdDict{Any,Any}
+    seen, todo = IdSet{BckRecord}(), BckRecord[prog.record[]]
+    while !isempty(todo)
+        record = pop!(todo)
+        record in seen && continue
+        push!(seen, record)
+        for k = get(added, record, 0)::Int+1:length(record.edges)
+            push!(sv.inlining.edges, record.edges[k])
+        end
+        added[record] = length(record.edges)
+        for r in record.uses
+            push!(todo, r)
+        end
+    end
     return
 end
 
@@ -4964,7 +5104,11 @@ end
 # After the other passes: remove hints that are not justified in the optimized code. The passes do not know what a hint
 # does, and it may always be ignored, so the rest of the code is right without it.
 function borrowck_finish!(st::BorrowckState, ir::IRCode, sv::OptimizationState)
-    (st.rejected || isempty(st.fn.hints)) && return ir
+    st.rejected || isempty(st.fn.hints) || (ir = bck_finish_hints!(st, ir, sv))
+    bck_give_shared!(st.prog.shared)
+    return ir
+end
+function bck_finish_hints!(st::BorrowckState, ir::IRCode, sv::OptimizationState)
     ir = compact!(ir)
     cells = false
     while true
@@ -5019,33 +5163,57 @@ function bck_spread!(prog::BckProgram)
         changed = false
         for i = length(prog.fns):-1:1
             fn = prog.fns[i]
-            fn.status === :trusted || (changed |= bck_signature!(fn))
+            fn.status === :trusted || fn.kept || (changed |= bck_signature!(fn))
         end
     end
     return
 end
 
 # The violation for which the compiler would replace the code of `mi` by an error. This does the same as `borrowck_pass!`.
-function bck_compiled_error(mi::MethodInstance, world::UInt)
-    prog = BckProgram(BorrowInterpreter(world))
+function bck_compiled_error(mi::MethodInstance, shared::BckShared)
+    prog = BckProgram(BorrowInterpreter(shared), shared; compiled=true)
     fn = bck_callee!(prog, mi, :call, nothing, 0)
     bck_extract!(prog, fn)
-    return bck_first_error!(prog, fn)
+    r = bck_first_error!(prog, fn)
+    r === nothing && bck_keep!(prog, fn)
+    return r
+end
+
+# The methods with a signature that `prog` has, callees first as far as there is no recursion
+function bck_callees_first(prog::BckProgram)
+    out, seen = BckFn[], IdSet{Any}()
+    todo = Pair{BckFn,Bool}[]       # with `true` if its callees were looked at
+    for i = 1:length(prog.fns)
+        push!(todo, prog.fns[i] => false)
+        while !isempty(todo)
+            fn, done = pop!(todo)
+            if done
+                fn.annotated && fn.status === :checked && push!(out, fn)
+                continue
+            end
+            fn in seen && continue
+            push!(seen, fn)
+            push!(todo, fn => true)
+            for b in fn.blocks, op in b.ops
+                (op.kind === OP_CALL || op.kind === OP_SPAWN || op.kind === OP_FIN) && push!(todo, op.fn::BckFn => false)
+            end
+        end
+    end
+    return out
 end
 
 # Add those errors that `prog` does not have, for every method with a signature that the program may run
-function bck_add_compiled_errors!(prog::BckProgram, world::UInt)
+function bck_add_compiled_errors!(prog::BckProgram)
     seen = IdSet{Any}() # those that need no other look
     todo = MethodInstance[]
-    for f in prog.fns
-        f.annotated && f.status === :checked || continue
+    for f in bck_callees_first(prog)
         mi = f.mi::MethodInstance
         any(v -> v.rule !== :unsupported, f.violations) ? push!(seen, mi) : push!(todo, mi)
     end
     # For some calls, code is used that was compiled for more types than those of the call, as if the arguments had `@nospecialize`. This
     # only follows the calls in such code. What it does is what the code for the types of the call does, which was checked. A function of
     # Base that calls one with a signature has to know it, and then the types at run time decide.
-    wide = BckProgram(BorrowInterpreter(world))
+    wide = BckProgram(BorrowInterpreter(prog.shared), prog.shared)
     add!(fn::BckFn) = begin
         mi = fn.mi
         (fn.status === :trusted || mi === nothing || bck_is_base(mi.def::Method)) && return
@@ -5066,10 +5234,11 @@ function bck_add_compiled_errors!(prog::BckProgram, world::UInt)
         add!(f)
         i += 1
     end
+    # The callees come first, so that their callers do not have to look at them again
     for mi in todo
         mi in seen && continue
         push!(seen, mi)
-        r = bck_compiled_error(mi, world)
+        r = bck_compiled_error(mi, prog.shared)
         r === nothing && continue
         f, v = r
         empty!(f.violations); empty!(f.lints); empty!(f.hints)
@@ -5251,7 +5420,8 @@ end
 Check everything that can be reached from `mi`, for `check_program`. All violations are in `prog.fns[i].violations`.
 """
 function borrowck_program(mi::MethodInstance, world::UInt)
-    prog = BckProgram(BorrowInterpreter(world))
+    shared = BckShared(world)
+    prog = BckProgram(BorrowInterpreter(shared), shared)
     fn = bck_callee!(prog, mi, :call, nothing, 0)
     for i = 1:length(fn.params)
         if fn.params[i] != 0 && fn.ptrk[fn.params[i]] != -1
@@ -5279,6 +5449,6 @@ function borrowck_program(mi::MethodInstance, world::UInt)
         f.status === :trusted || f.ir === nothing || bck_lint!(prog, f, marker)
         bck_place_hints!(prog, f)
     end
-    bck_add_compiled_errors!(prog, world)
+    bck_add_compiled_errors!(prog)
     return prog, fn
 end

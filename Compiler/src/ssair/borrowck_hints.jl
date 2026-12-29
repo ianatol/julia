@@ -229,7 +229,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
         if !bck_is_base(m) && given !== GIVEN_FOLLOWED
             given === GIVEN_CHECKED && continue
             given === GIVEN_KNOWN || return why_all("a method of others", mi)
-            byrole = get(prog.bykey, mi, nothing)
+            byrole = bck_byrole(prog, mi)
             byrole === nothing && return why_all("a method of others", mi)
             for fn in values(byrole::IdDict{Any,Any})
                 fn = fn::BckFn
@@ -245,7 +245,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
         frame = nothing
         # A call that inference did not resolve has no edge. It taints the effect `nonoverlayed`, here and in all callers.
         if !(isa(ci, CodeInstance) && isdefined(ci, :edges) && isdefined(ci, :rettype) && decode_effects(ci.ipo_purity_bits).nonoverlayed === ALWAYS_TRUE)
-            frame = typeinf_frame(interp, mi, false)
+            frame = bck_frame(prog, mi)
             frame === nothing && return why_all("inference failed", mi)
             bck_unresolved_may_hold(frame, all_ ? nothing : held) && return why_all("a call is not resolved", mi)
             edges = materialize_inference_edges(frame.edges)
@@ -293,7 +293,10 @@ end
 
 # Functions of the C library and the runtime that have no handler of their own, call no Julia function, and keep none of their arguments.
 # (Some allocate. Then a finalizer may run, which finds the exceptions of handlers in Julia code only.)
-const BCK_FOREIGN_NO_HANDLER = Symbol[:memmove, :memcpy, :memset, :memcmp, :memchr, :strlen, :malloc, :calloc, :realloc, :free]
+# (`jl_datatype_compute_super`, which `supertype` calls, gets nothing but a type. Its handlers throw the exception on or drop it. Conversions of
+# numbers call `supertype`.)
+const BCK_FOREIGN_NO_HANDLER = Symbol[:memmove, :memcpy, :memset, :memcmp, :memchr, :strlen, :malloc, :calloc, :realloc, :free,
+                                      :jl_datatype_compute_super]
 
 # Why the code of one method, as it was lowered, may keep an exception, or `nothing`. With `strict`, any handler and each C function that
 # is not known are a reason, and otherwise only a handler after which the method can return.
@@ -1614,7 +1617,7 @@ function bck_known_callee(prog, @nospecialize(mi), @nospecialize(rt))
     prog = prog::BckProgram
     isa(mi, CodeInstance) && (mi = get_ci_mi(mi))
     isa(mi, MethodInstance) && isa(mi.def, Method) || return nothing
-    byrole = get(prog.bykey, mi, nothing)
+    byrole = bck_byrole(prog, mi)
     fn = byrole === nothing ? nothing : get(byrole::IdDict{Any,Any}, :call, nothing)
     if fn !== nothing
         fn = fn::BckFn

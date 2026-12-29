@@ -3644,3 +3644,98 @@ end
     out = readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`)
     @test split(out, '\n') == ["no_violations false", "no_violations false", "refused true", "no_violations false"]
 end
+
+# What was found out about a method is kept for the methods that call it
+@testset "results that are kept for the next method" begin
+    prelude = """
+        using Base: @borrowck, @own
+        const BC = Base.Compiler
+        hints(f, T=(Int,)) = count(BC.bck_is_release, only(Base.code_ircode(f, T))[1].stmts.stmt)
+        nkept() = (s = BC.BCK_KEPT.shared; s === nothing ? 0 : length(s.callees))
+        struct Item; x::Float64; end
+        const KEPT = Any[]
+        """
+    run_(code) = split(readchomp(`$(Base.julia_cmd()) --startup-file=no -e $(prelude * code)`), '\n')
+    # A method of others that is defined later matters to all callers, also to those for which only the result for the callee was used
+    chain = """
+        @borrowck f1(n::Int) = (a = fill(Item(2.0), n); a[n])
+        @borrowck f2(n::Int) = (x = f1(n); b = zeros(n); b[1] = x.x; b[1])
+        @borrowck f3(n::Int) = (x = f2(n); b = zeros(n); b[1] = x; b[1])
+        @borrowck f4(n::Int) = (x = f3(n); b = zeros(n); b[1] = x; b[1])
+        """
+    for order in ("(f1, f2, f3, f4)", "(f4, f3, f2, f1)")
+        out = run_("""
+            $chain
+            for f in $order; precompile(f, (Int,)); end
+            println(nkept() >= 4, " ", f4(1000))
+            @noinline Base.fill!(a::Vector{Item}, x::Item) = (push!(KEPT, a); for i in eachindex(a); a[i] = x; end; a)
+            println(f4(1000))
+            others = [fill(0.5, 1000) for _ = 1:10]
+            println(length(KEPT), " ", sum(x -> x.x, only(KEPT)))
+            """)
+        @test out == ["true 2.0", "2.0", "1 2000.0"]
+    end
+    # A callee that is defined again, such that it is refused or keeps its argument
+    out = run_("""
+        @own v=:mut set!(v::Vector{Float64}, x::Float64) = (v[1] = x; nothing)
+        @borrowck g(n::Int) = (a = zeros(n); set!(a, 1.0); s = a[1]; b = zeros(n); s + b[1])
+        println(hints(g) > 0, " ", g(1000), " ", nkept() > 0)
+        const GLOBAL = Any[]
+        @own v=:mut set!(v::Vector{Float64}, x::Float64) = (push!(GLOBAL, v); v[1] = x; nothing)
+        println(try; g(1000); catch e; nameof(typeof(e)); end)
+        @own v=:mut set!(v::Vector{Float64}, x::Float64) = (v[1] = 2x; nothing)
+        println(hints(g) > 0, " ", g(1000))
+        """)
+    @test out == ["true 1.0 true", "BorrowCheckError", "true 2.0"]
+    # The hints do not depend on what was compiled before, also when a callee is inlined that has callees itself
+    code = """
+        @own out=:mut function low!(out::Vector{Float64}, v::Vector{Float64})
+            for i in eachindex(out, v); out[i] = v[i] + 1; end
+            return nothing
+        end
+        @borrowck middle(v::Vector{Float64}) = (out = zeros(length(v)); low!(out, v); out)
+        @borrowck function high(v::Vector{Float64}, n::Int)
+            a = zeros(length(v))
+            for i in 1:n; a = middle(a); end
+            b = zeros(length(v))
+            return a[1] + b[1]
+        end
+        @borrowck even(n::Int) = (a = zeros(n + 1); n == 0 ? a[1] : odd(n - 1))
+        @borrowck odd(n::Int) = (a = zeros(n + 1); n == 0 ? 1 + a[1] : even(n - 1))
+        """
+    T = "(Vector{Float64}, Int)"
+    alone = run_("""$code; println(hints(high, $T)); println(hints(even)); println(hints(odd)); println(high(zeros(5), 3), " ", even(5))""")
+    @test all(>(0), parse.(Int, alone[1:3]))
+    @test alone[4] == "3.0 1.0"
+    before = "precompile(low!, (Vector{Float64}, Vector{Float64})); precompile(middle, (Vector{Float64},)); precompile(high, $T); precompile(odd, (Int,))"
+    @test run_("""$code; $before; println(hints(high, $T)); println(hints(even)); println(hints(odd)); println(high(zeros(5), 3), " ", even(5))""") == alone
+    # The time does not grow with the square of the number of methods: each callee is looked at once
+    n = 30
+    out = run_("""
+        for i in 1:$n
+            body = i == 1 ? :(0.0) : :(\$(Symbol(:h, i - 1))(n))
+            @eval @borrowck \$(Symbol(:h, i))(n::Int) = (a = zeros(n); a[1] = \$body; a[1])
+        end
+        precompile(h$n, (Int,))
+        s = BC.BCK_KEPT.shared
+        println(length(s.callees), " ", all(x -> length(x[4]) < 15, values(s.callees)))
+        """)
+    @test out == ["$n true"]
+end
+
+# The programs that measure what hints are good for have hints, so that a change which loses them is noticed. (In a process of its own, as the methods for
+# functions of Base in this file are a reason to refuse some of them.)
+@testset "hints in the programs for measurements" begin
+    code = """
+        include($(repr(joinpath(@__DIR__, "borrowck", "perf", "common.jl"))))
+        for (name, n) in (("batches", 7), ("bigheap", 3), ("cg", 13), ("csv", 6), ("growth", 8), ("handles", 1), ("life", 2), ("matrices", 7), ("nbody", 8),
+                          ("ode", 9), ("stft", 13), ("threads", 5))
+            m = load_workload(name)
+            invokelatest() do
+                r = Base._check_ownership(m.run, typeof.(m.SIZES[1].second[2]))
+                length(r.hints) >= n && (isempty(r.violations) || name == "stft") || println(name, " ", length(r.hints), " ", r.status)
+            end
+        end
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == ""
+end

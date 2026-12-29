@@ -26,7 +26,7 @@ const DT = 0.1
     return total
 end
 
-@borrowck run(steps::Int) = filter_track(model()..., steps)
+@rejected "as `filter_track` is" @borrowck run(steps::Int) = filter_track(model()..., steps)
 released(steps) = run(steps) # nothing is large enough
 
 function inplace(steps)

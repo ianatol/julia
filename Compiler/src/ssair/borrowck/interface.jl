@@ -459,7 +459,8 @@ function region(c::CFn, v::Int)
     return v
 end
 
-cfn_name(key::FnKey, number::Int) = str(Base.join(Base.split(str(key.mi.specTypes)), "_"), "#", number)
+# Only for reports. (The types would be more exact, but to print them takes longer than to check a small function)
+cfn_name(key::FnKey, number::Int) = str((key.mi.def::Method).name, "#", number)
 
 ##########################
 # The code that is read  #
@@ -629,11 +630,13 @@ struct KernelInterpreter <: AbstractInterpreter
     name::RefValue{String}                      # the variable to which `why` refers, or "". Only for reports
     sources::IdDict{Method,Tuple{Bool,Bool}}    # what `look_at_source` found
     narrowed::Vector{Tuple{Any,Any}}            # what `infer_ir` saw of tests whose result inference takes from an intersection, see `Compiler.abstract_call_builtin` below
+    irs::IdDict{FnKey,SimpleVector}             # what `infer_ir` has found: the code or `nothing`, `why`, `line` and `name`. Nobody changes the code
     known::Evaluated                            # for the native interpreter: the calls of which the compiler can know more, in the body or in what was inferred for it
 end
 function KernelInterpreter(world::UInt, native::Bool=false)
     return KernelInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), IdDict{MethodInstance,CodeInstance}(), InferenceParams(),
-        OptimizationParams(), native ? nothing : KernelInterpreter(world, true), RefValue(""), RefValue(0), RefValue(""), IdDict{Method,Tuple{Bool,Bool}}(), Tuple{Any,Any}[], Evaluated())
+        OptimizationParams(), native ? nothing : KernelInterpreter(world, true), RefValue(""), RefValue(0), RefValue(""), IdDict{Method,Tuple{Bool,Bool}}(), Tuple{Any,Any}[],
+        IdDict{FnKey,SimpleVector}(), Evaluated())
 end
 Compiler.InferenceParams(interp::KernelInterpreter) = interp.inf_params
 Compiler.OptimizationParams(interp::KernelInterpreter) = interp.opt_params
@@ -1079,6 +1082,16 @@ end
 # Two interpreters give the same statements with the same numbers. `nothing` if inference gave no result, if it threw an error, which it
 # does for some code that lowering never makes, or if it can be wrong about this code. `interp.why[]` has the reason of the last one.
 function infer_ir(interp::KernelInterpreter, key::FnKey)
+    known = get(interp.irs, key, nothing)
+    if known === nothing
+        ir = infer_new_ir(interp, key)
+        interp.irs[key] = Core.svec(ir, interp.why[], interp.line[], interp.name[])
+        return ir
+    end
+    interp.why[], interp.line[], interp.name[] = known[2]::String, known[3]::Int, known[4]::String
+    return known[1]::Union{Nothing,IRCode}
+end
+function infer_new_ir(interp::KernelInterpreter, key::FnKey)
     interp.why[] = ""
     interp.line[] = 0
     interp.name[] = ""

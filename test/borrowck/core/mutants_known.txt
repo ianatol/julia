@@ -357,7 +357,7 @@ interface.jl is_no_type: !Base.iskindtype(u) -> true
     Implied: each kind is a subtype of `Type`, which the condition before leaves out.
 interface.jl has_supertype: t isa DataType -> true
     Implied: the supertype of a `DataType` is always one.
-interface.jl infer_ir: ir === nothing -> false
+interface.jl infer_new_ir: ir === nothing -> false
     Implied: `nothing` is returned at the end too.
 interface.jl infer_ir_or_throw: key.consts !== () -> false
     Implied: inference has no result only if there is no source, which does not depend on the constants. Without them, it is called with the same source.
