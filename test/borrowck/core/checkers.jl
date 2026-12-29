@@ -180,8 +180,9 @@ function sample_(rng, @nospecialize(T), small::Bool, depth::Int)
         return d
     end
     T <: Set && return (d = T(); for _ in 1:len(); push!(d, s(eltype(T))); end; d)
-    T === Base.OneTo{Int} && return Base.OneTo(rand(rng, small ? (3:9) : (0, 1, 3, typemax(Int))))
-    T === UnitRange{Int} && return small ? (1:rand(rng, 3:9)) : rand(rng, (1:0, 1:3, 2:3, s(Int):s(Int)))
+    # (`hash` goes through all of a range, so a large one cannot be a part of a key)
+    T === Base.OneTo{Int} && return Base.OneTo(rand(rng, small || depth > 0 ? (3:9) : (0, 1, 3, typemax(Int))))
+    T === UnitRange{Int} && return small || depth > 0 ? (1:rand(rng, 3:9)) : rand(rng, (1:0, 1:3, 2:3, s(Int):s(Int)))
     T === StepRange{Int,Int} && return rand(rng, (1:2:3, 3:-1:1, 1:2:0, 0:3:9))
     T <: SubArray && T.parameters[3] <: Array && T.parameters[4] === Tuple{UnitRange{Int}} && return (v = s(T.parameters[3]); view(v, 1:length(v)))
     T === SubString{String} && return SubString(string("xx", s(String), "y"), 3)

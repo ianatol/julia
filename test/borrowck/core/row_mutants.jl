@@ -180,9 +180,10 @@ end
 # (rows and makers, or `:any`; what; why no test can notice it)
 const KNOWN = [
     (:any, r"^one more method below$", "The list is only asked if a call reaches the method. Then the method is one with a fingerprint and with reasons, as `row_table` asks for them, so it was read"),
-    ([7, 8, 16], r"^result as none$", "A result that may refer to something and is not tied to an argument gets a region of its own. This is what `:new` says too"),
-    ([1, 2, 9, 10, 13, 14, 20, 22], r"^result as none$", "`:none` says that nothing in the result has to be followed. The result of these is plain or shared, so this is what `:static` says too"),
-    ([1, 2, 9, 10, 14, 15, 20, 21, 22], r"^lowering 1 instead of 2$", "`:call` instead of `:read`: the same modes and the same result. `:read` is only shorter for arguments that are borrowed"),
+    ([7, 8, 16, 58, 64, 66], r"^result as none$", "A result that may refer to something and is not tied to an argument gets a region of its own. This is what `:new` says too"),
+    ([1, 2, 9, 10, 13, 14, 20, 22, 53, 55, 56, 57, 67, 68, 70], r"^result as none$", "`:none` says that nothing in the result has to be followed. The result of these is plain or shared, so this is what `:static` says too"),
+    ([1, 2, 9, 10, 14, 15, 20, 21, 22, 53, 55, 56, 57, 67, 68, 70], r"^lowering 1 instead of 2$", "`:call` instead of `:read`: the same modes and the same result. `:read` is only shorter for arguments that are borrowed"),
+    ([70], r"^argument 3: value as borrow$", "The default is a plain number, a Bool, a Char, a String or a Symbol, and none of these is tracked, so there is no region that could be borrowed"),
     ([13], r"^lowering 2 instead of 1$", "`:read` instead of `:call`: no argument and no result has a reference, so there is no operation at all"),
     ([15, 21], r"^lowering 3 instead of 2$", "`:release` gives up the arguments, and there are none"),
     ([16], r"^lowering 1 instead of 4$", "`:call` instead of `:move`: with the modes of this row, the argument is given up and the result is new, which is what `:move` does"),

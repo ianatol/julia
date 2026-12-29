@@ -345,6 +345,23 @@ end
     @test value(I.and_int, C(false), Bool) === false && value(I.or_int, Bool, C(true)) === true && !known(I.and_int, C(true), Bool) && !known(I.or_int, C(false), Bool) && !known(I.and_int, C(0), Int)
 end
 
+@testset "one method for an argument that can be many types" begin
+    # The constant `:layout` counts, although `T` is only known as a `DataType`
+    tc = new_check()
+    nd = BCT.typecheck_node!(tc, BCT.TypeKey(exact(Forms.fact, Int), (), false))
+    call(claim, xs...) = BCT.typecheck_method(tc, nd, Any[Core.Const(getproperty), xs...], claim)
+    @test call(Any, DataType, Core.Const(:layout)) === Any
+    for (name, T) in (:layout => Ptr{Cvoid}, :name => Core.TypeName, :hash => Int32)
+        call(T, DataType, Core.Const(name))
+        BCT.typecheck_solve!(tc)
+        @test call(T, DataType, Core.Const(name)) == T
+        @test !(call(String, DataType, Core.Const(name)) <: String)
+    end
+    # if the name is not known, or may be another method, nothing is
+    @test call(Ptr{Cvoid}, DataType, Symbol) === Any
+    @test call(Ptr{Cvoid}, Type, Core.Const(:layout)) in (Any, nothing)
+end
+
 @testset "fields of a mutable object" begin
     # only a `const` field keeps what is known about it
     t = BCT.typecheck_pack(Base.Compiler.PartialStruct(Base.Compiler.fallback_lattice, Forms.Mut, Any[Core.Const(1), Core.Const(1.5)]))

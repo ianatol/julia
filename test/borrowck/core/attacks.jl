@@ -563,6 +563,10 @@ end
         ("a value of a Dict", "f, (Dict{Int,Vector{Int}},)", "%@borrowck f(d::Dict{Int,Vector{Int}}) = (push!(d[1], 2); nothing)", ("", "@own d=:mut ")),
         # an element that is still used when the vector is changed
         ("pop!, twice given", "f, (Vector{Vector{Int}},)", "@own v=:mut w=:mut @borrowck g(v::Vector{Vector{Int}}, w::Vector{Int}) = nothing\n" * M * "f(v::Vector{Vector{Int}}) = (w = pop!(v); %)", ("g(v, w)", "push!(w, 1); nothing")),
+        # elements of a type of the program
+        ("push!, a struct with an array", "f, (Vector{P}, P)", "struct P; x::%; end\n@own v=:mut @borrowck f(v::Vector{P}, p::P) = (push!(v, p); nothing)", ("Vector{Int}", "Int")),
+        ("push!, a mutable object", "f, (Vector{P}, P)", "% P; x::Int; end\n@own v=:mut @borrowck f(v::Vector{P}, p::P) = (push!(v, p); nothing)", ("mutable struct", "struct")),
+        ("resize!, a struct with a Bool", "f, (Vector{P}, Int)", "struct P; x::%; y::Int; end\n@own v=:mut @borrowck f(v::Vector{P}, n::Int) = (resize!(v, n); nothing)", ("Bool", "Int8")),
         # a type that is only known as a `Type` has two forms, `Type` and `Core.AnyType`
         ("a Dict of types", "f, (Dict{Int,%},)", "@borrowck f(d::Dict{Int,%}) = (d[1] === Int)", ("Type", "Any")),
         ("a vector of types", "f, (Vector{%},)", "@borrowck f(v::Vector{%}) = (v[1] === Int)", ("Type", "Any")),

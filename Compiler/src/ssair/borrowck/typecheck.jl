@@ -951,7 +951,7 @@ function typecheck_method(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, @nospeci
     account_dispatched(types[1]) || return nothing
     r = findall(Tuple{types...}, method_table(tc.interp); limit=ACCOUNT_MAX_MATCHES)
     r isa MethodLookupResult || return nothing
-    exact || return typecheck_methods(tc, nd, types, r)
+    exact || return typecheck_wide(tc, nd, ts, types, r, claim)
     isempty(r.matches) && return Union{}        # a `MethodError`
     length(r.matches) == 1 && r.matches[1].fully_covers || return nothing
     m = r.matches[1].method
@@ -1015,18 +1015,24 @@ function typecheck_open_call(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, @nosp
     account_dispatched(types[1]) || return nothing
     r = findall(Tuple{types...}, method_table(tc.interp); limit=ACCOUNT_MAX_MATCHES)
     r isa MethodLookupResult || return nothing
+    return typecheck_wide(tc, nd, ts, types, r, claim)
+end
+
+# The call for types that are larger than those of one object, such as `DataType`. If there is only one method, then what is known of the arguments counts too
+function typecheck_wide(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, types::Vector{Any}, r::MethodLookupResult, @nospecialize(claim))
     t = typecheck_methods(tc, nd, types, r)
     (t === nothing || typecheck_le(t, claim)) && return t
     length(r.matches) == 1 && r.matches[1].fully_covers || return t
     known = Tuple{Int,Any}[]
-    for k = 2:(length(ts) - 1)
+    for k = 2:length(ts)
+        isvarargtype(ts[k]) && break
         x = typecheck_pack(ts[k])
         x === nothing || push!(known, (k, x))
     end
     return typecheck_special(tc, nd, specialize_method(r.matches[1]), known, t)
 end
 
-# The call for types that are larger than those of one object: what any of its methods returns. The method table takes intersections of types for this, and these can be wrong. So each
+# What any of the methods returns for such types. The method table takes intersections of types for this, and these can be wrong. So each
 # method of the function has to be found, or is not chosen, or cannot be for any of these values, and nothing may be left out by the types that it is found with
 function typecheck_methods(tc::TypeCheck, nd::TypeNode, types::Vector{Any}, found::MethodLookupResult)
     is_no_type(types[1]) || only_type(types[1]) || return nothing

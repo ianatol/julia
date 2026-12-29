@@ -248,6 +248,12 @@ function make_arguments(rng, c::Claim, @nospecialize(ts), small::Bool)
         same = findfirst(j -> ts.parameters[j] === P && ismutabletype(P) && mode(c, i - 1) === :borrow && mode(c, j - 1) === :borrow, 2:i-1)
         push!(args, same !== nothing && rand(rng) < 0.3 ? args[same] : sample(rng, P; small))
     end
+    # indices of a string, and keys of a `Dict`
+    for x in args, i in eachindex(args)
+        args[i] isa Int && rand(rng) < 0.7 || continue
+        x isa String && !isempty(x) && (args[i] = rand(rng, 1:ncodeunits(x)))
+        x isa Dict{Int} && !isempty(x) && (args[i] = rand(rng, collect(keys(x))))
+    end
     # indices near the ends of an array among the arguments
     k = findfirst(a -> a isa Array, args)
     if k !== nothing && ndims(args[k]) > 1 && rand(rng) < 0.6
@@ -258,7 +264,7 @@ function make_arguments(rng, c::Claim, @nospecialize(ts), small::Bool)
         end
     elseif k !== nothing && rand(rng) < 0.8
         for i in eachindex(args)
-            args[i] isa Int && (args[i] = rand(rng, (0, 1, length(args[k]), length(args[k]) + 1, rand(rng, 1:max(1, length(args[k]))))))
+            args[i] isa Int && (args[i] = rand(rng, (0, 1, length(args[k]), length(args[k]) + 1, 2 * length(args[k]) + 9, rand(rng, 1:max(1, length(args[k]))))))
         end
     end
     # `sizehint!(::Dict, n)` computes `3n`, and if that overflows, `rehash!` may look for a free slot forever. A bug of Base that is not about memory
@@ -493,7 +499,7 @@ function planted_claims(c::Claim)
     end
     c.ret isa Int && push!(r, ("result as new", with(; ret=:new)))
     isempty(c.any_bits) || push!(r, ("without ANY_BITS", with(; any_bits=Int[])))
-    if c.ret === :static && c.method !== nothing
+    if c.ret in (:static, :new) && c.method !== nothing
         spoiled(what, g) = for ts in Any[planted_types(c, g)]
             ts === nothing || push!(r, (what, Claim(c.name, g, nothing, ts, c.modes, c.groups, c.ret, c.any_bits)))
         end
@@ -502,7 +508,7 @@ function planted_claims(c::Claim)
             spoiled("a method that returns argument $i", ReturnsArgument{i}())
             spoiled("a method that changes argument $i", ChangesArgument{i}())
         end
-        any(==(:borrow), c.modes) || spoiled("a method that returns an array", ReturnsArray())
+        c.ret === :new || any(==(:borrow), c.modes) || spoiled("a method that returns an array", ReturnsArray())
         c.types <: Tuple{Type{StepRange{Int,Int}},Vararg{Any}} && spoiled("a method that makes an improper object", MakesImproper())
     end
     return r
@@ -512,7 +518,7 @@ end
 struct ReturnsArgument{i}; end
 @noinline (::ReturnsArgument{i})(args...) where i = getfield(args, i)
 struct ChangesArgument{i}; end
-@noinline (::ChangesArgument{i})(args...) where i = (a = getfield(args, i); a isa Array && setfield!(a, :size, map(zero, size(a))); nothing)
+@noinline (::ChangesArgument{i})(args...) where i = (a = getfield(args, i); a isa Array ? setfield!(a, :size, map(zero, size(a))) : a isa Dict && !isempty(a) && empty!(a); nothing)
 struct ReturnsArray; end
 @noinline (::ReturnsArray)(args...) = [length(args)]
 struct MakesImproper; end
@@ -537,5 +543,7 @@ end
 const UNTESTED_ROWS = Dict(
     "15 rethrow" => "it has no argument and does not return, so there is nothing to see",
     "17 drop!" => "it does nothing with its argument and returns `nothing`. That the argument is given up is only a rule for the caller",
+    "58 getindex" => "its argument is a type, so there is nothing that the result could be shared with",
+    "66 Dict" => "it has no argument, so there is nothing that the result could be shared with",
     "20 _borrowck_guard" => "only with `--table=rows1`: it has no argument, and there the result is `:none`",
     "21 _borrowck_unchecked" => "it has no argument and does not return, so there is nothing to see")
