@@ -574,7 +574,7 @@ function authorize_case!(K::Kernel, fn::KFn, idx::Int, n::Int, types::Vector{Any
     for row in K.table.rows
         row.method === m || continue
         has_row = true
-        mi.specTypes <: row.types && return authorize_row(K, fn, idx, n, types, row, mi)
+        mi.specTypes <: row.types && return authorize_row(K, fn, idx, n, types, ops, row, mi)
     end
     has_row && return refusal(idx, :types, "", mi.specTypes)
     how = how_to_read(K, m)
@@ -604,13 +604,13 @@ function constants(ops::Vector{Operand}, m::Method)
     return (consts...,)
 end
 
-function authorize_row(K::Kernel, fn::KFn, idx::Int, n::Int, types::Vector{Any}, row::Row, mi::MethodInstance)
+function authorize_row(K::Kernel, fn::KFn, idx::Int, n::Int, types::Vector{Any}, ops::Vector{Operand}, row::Row, mi::MethodInstance)
     for i = 1:length(types)
         row_mode(row, i) !== MODE_VALUE || kind(types[i]) !== K_TRACKED ||
             return refusal(idx, :types, str("argument ", i, " is not a plain value"), mi.specTypes)
     end
     for (premise, i) in row.premises
-        premise_ok(fn, idx, types, premise, i) || return refusal(idx, :premise, "", mi.specTypes)
+        (premise === P_COUNTABLE ? countable(ops[i].type) : premise_ok(fn, idx, types, premise, i)) || return refusal(idx, :premise, "", mi.specTypes)
     end
     why = closed(K, row, mi)
     why === nothing || return refusal(idx, :closure, why, mi.specTypes)
@@ -623,11 +623,23 @@ function premise_ok(fn::KFn, idx::Int, types::Vector{Any}, premise::UInt8, i::In
         c = constant_type(t)
         c === nothing || (t = c)
         return t isa DataType && t <: Array && any_bits(t.parameters[1])
+    elseif premise === P_NO_REFERENCE
+        return isbitstype(types[i])
     elseif premise === P_IN_HANDLER
         info = compute_trycatch(fn.ir::IRCode)
         return info !== nothing && info.handler_at[idx][2] != 0
     end
     return false
+end
+
+# Is this a range of which it is known that it has less than 2^64 elements? `typemin(Int):typemax(Int)` has 2^64, and its `length` is 0. Of all others the length is right, or a negative number
+function countable(@nospecialize(t))
+    widenconst(t) === Base.OneTo{Int} && return true
+    widenconst(t) === UnitRange{Int} || return false
+    t isa Const && return t.val.start !== typemin(Int)
+    t isa Compiler.PartialStruct && length(t.fields) == 2 || return false
+    start = t.fields[1]
+    return start isa Const && start.val isa Int && start.val !== typemin(Int)
 end
 
 ################
@@ -640,15 +652,17 @@ function closed(K::Kernel, row::Row, mi::MethodInstance)
 end
 
 function walk_closed(K::Kernel, row::Row, mi::MethodInstance)
-    todo = Tuple{Row,MethodInstance}[(row, mi)]
+    todo = Tuple{Row,FnKey}[(row, FnKey(mi))]
     done = 0
     while done < length(todo)
         done += 1
         done <= MAX_BODIES || return "too much code"
-        row, mi = todo[done]
+        row, key = todo[done]
+        mi = key.mi
         why = get!(() -> globals_changed(K, row), K.globals, row.id)
         why === nothing || return why
-        ir = infer_ir(K.interp, FnKey(mi))
+        ir = key.consts === () ? nothing : infer_ir(K.interp, key)
+        ir === nothing && (ir = infer_ir(K.interp, FnKey(mi)))
         ir isa IRCode || return str("no code for ", name_of(mi.def), isempty(K.interp.why[]) ? "" : ": ", K.interp.why[])
         why = widened(K, mi)
         why === nothing || return why
@@ -672,7 +686,7 @@ function globals_changed(K::Kernel, row::Row)
     return nothing
 end
 
-function follow!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, mi::MethodInstance, ir::IRCode, @nospecialize(stmt))
+function follow!(K::Kernel, todo::Vector{Tuple{Row,FnKey}}, row::Row, mi::MethodInstance, ir::IRCode, @nospecialize(stmt))
     stmt isa Expr || return nothing
     if stmt.head === :foreigncall
         for (name, runs_julia) in row.foreign
@@ -687,7 +701,15 @@ function follow!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, m
         return str("a statement `", stmt.head, "`")
     end
     ops = call_operands(ir, stmt, true)
-    ops === nothing && return "a call `f(x...)` with elements that are not known"
+    if ops === nothing
+        # `(x...,)` for an array or a tuple `x`: the elements are taken without a call of `iterate`
+        types = splatted_types(ir, stmt)
+        types isa Vector{Any} && contains(QUIET_BUILTINS, singleton_type(types[1])) || return "a call `f(x...)` with elements that are not known"
+        for t in types
+            is_vague_type(t, true) && return "a call with a type of which it is not known which one it is"
+        end
+        return nothing
+    end
     for o in ops
         is_vague_type(o.type, true) && return "a call with a type of which it is not known which one it is"
     end
@@ -700,14 +722,14 @@ function follow!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, m
     types = Any[dispatch_type(o.type) for o in ops]
     cases = split_cases(types)
     for types in (cases === nothing ? Vector{Any}[types] : cases)
-        why = follow_case!(K, todo, row, mi, types)
+        why = follow_case!(K, todo, row, mi, types, ops)
         why === nothing || return why
     end
     return nothing
 end
 
 # All methods that these types can reach. The types may be abstract. A builtin function or an opaque closure would not be found here
-function follow_case!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, from::MethodInstance, types::Vector{Any})
+function follow_case!(K::Kernel, todo::Vector{Tuple{Row,FnKey}}, row::Row, from::MethodInstance, types::Vector{Any}, ops::Vector{Operand})
     contains(types, Union{}) && return nothing      # there is no such value
     sig = Tuple{types...}
     f = types[1]
@@ -721,13 +743,15 @@ function follow_case!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::R
         surely_matched(sig, match) || return str("a call for which it is not sure what can be called: ", sig)
         next = specialize_method(match)
         push!(K.calls, (from, next))
-        why = follow_method!(K, todo, row, match.method, next)
+        # With the name in `x.name = y` it is known that y has the type of the field, and then nothing is converted
+        why = follow_method!(K, todo, row, match.method, FnKey(next, constants(ops, match.method)))
         why === nothing || return why
     end
     return nothing
 end
 
-function follow_method!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row::Row, m::Method, mi::MethodInstance)
+function follow_method!(K::Kernel, todo::Vector{Tuple{Row,FnKey}}, row::Row, m::Method, key::FnKey)
+    mi = key.mi
     has_method(row.below, m) || return str("the method ", name_of(m))
     next = row
     for r in K.table.rows
@@ -737,9 +761,9 @@ function follow_method!(K::Kernel, todo::Vector{Tuple{Row,MethodInstance}}, row:
         next = r
     end
     for (r, i) in todo
-        r.id == next.id && i === mi && return nothing
+        r.id == next.id && i === key && return nothing
     end
-    push!(todo, (next, mi))
+    push!(todo, (next, key))
     return nothing
 end
 

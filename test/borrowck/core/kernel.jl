@@ -812,6 +812,7 @@ end
     @test ask(Any[Expr(:gc_preserve_begin)], Any[Any], Any[FNTYPE]).text |> endswith("gc_preserve_begin")
     # the size of a constant that is not a type and not plain
     @test phrase_of(ask_call(Core.sizeof, Any[K("text")])) === :builtin && !is_refused(ask_call(Core.sizeof, Any[K(Int)]))
+    @test phrase_of(ask_call(Core.bitsizeof, Any[K("text")])) === :builtin && !is_refused(ask_call(Core.bitsizeof, Any[K(Int)]))
     # the exception as the operand of `isa` without a type
     @test :builtin in BorrowCoreTest.without_shapes(() -> verdict("f(n::Int) = try; n == 5 && throw(n); 1; catch e; isa(e); 2; end", "f, (Int,)"))
 end
@@ -833,6 +834,22 @@ end
     @test verdict(get1, call; table=change_row(3; premises=Tuple{UInt8,Int}[(BC.P_ANY_BITS, 2)])) == []
     @test verdict("f(v::Vector{Bool}) = v[1]", "f, (Vector{Bool},)"; table=change_row(3; premises=Tuple{UInt8,Int}[(BC.P_ANY_BITS, 2)])) == [:premise]
     @test !BC.premise_ok(small_fn(Any[], Any[]), 1, Any[Core.TypeEgal{Vector}], BC.P_ANY_BITS, 1)
+    # no reference, and a range whose length is right
+    none(T) = BC.premise_ok(small_fn(Any[], Any[]), 1, Any[T], BC.P_NO_REFERENCE, 1)
+    for T in Any[Int, Bool, Float64, Tuple{Int,Char}, UnitRange{Int}]
+        @test (T, none(T)) == (T, true)
+    end
+    for T in Any[String, Symbol, Vector{Int}, Any, Integer, Ref{Int}, Tuple{Int,String}, Union{Int,String}]
+        @test (T, none(T)) == (T, false)
+    end
+    counted(t) = invokelatest(BC.countable, t), invokelatest(BC.account_countable, t)
+    from(a) = Base.Compiler.PartialStruct(Base.Compiler.fallback_lattice, UnitRange{Int}, Any[a, Int])
+    for t in Any[Base.OneTo{Int}, Core.Const(1:0), Core.Const(Base.OneTo(5)), Core.Const(typemin(Int)+1:typemax(Int)), from(Core.Const(1)), from(Core.Const(typemin(Int) + 1))]
+        @test (t, counted(t)) == (t, (true, true))
+    end
+    for t in Any[UnitRange{Int}, Core.Const(typemin(Int):0), Core.Const(typemin(Int):typemax(Int)), from(Core.Const(typemin(Int))), from(Int), UnitRange{Int8}, Base.OneTo{Int8}, StepRange{Int,Int}, Any, Int, Core.Const(1), UnitRange]
+        @test (t, counted(t)) == (t, (false, false))
+    end
     again = "f(n::Int) = try; n == 5 && throw(n); n; catch; rethrow(); end"
     @test BorrowCoreTest.without_shapes(() -> verdict(again, "f, (Int,)"; table=change_row(15; premises=Tuple{UInt8,Int}[(0x77, 1)]))) == [:premise]
     # Methods of a test with a row for `g`, and `h` below it
@@ -849,6 +866,13 @@ end
     reasons(source) = (r = below(source); Any[(x[3].phrase, last(split(x[3].text, ": "; limit=2))) for x in r.refusals])
     @test reasons("h(x) = 1\ng(x) = h(x)") == []
     @test reasons("g(x) = (Core.Intrinsics.have_fma(Float64); 1)") == []
+    # A name that is a constant stays one in the method that is called. For another name there would be a call of `other`
+    names = "k(x) = 1\nother(x) = 1\nh(x, name::Symbol) = name === :a ? k(x) : other(x)\n"
+    @test reasons(names * "g(x) = h(x, :a)") == [] && startswith(only(reasons(names * "g(x) = h(x, :b)"))[2], "the method other")
+    @test startswith(only(reasons(names * "g(x) = h(x, Core.compilerbarrier(:type, :a)::Symbol)"))[2], "the method other")
+    # `(v...,)` calls nothing, but `f(v...)` does
+    vector = "g(x) = (v = Core.compilerbarrier(:type, x)::Vector{Symbol}; "
+    @test reasons(vector * "(v...,); 1)") == [] && length(reasons("h(xs...) = 1\n" * vector * "h(v...))")) == 1
     @test only(reasons("@generated h(x::Int) = error(\"no code\")\ng(x) = h(x)"))[2] |> startswith("no code for h")
     # one of two functions, and more combinations of types than there are cases
     @test reasons("h(x) = 1\nk(x) = 2\ng(x) = (x === 1 ? h : k)(x)") == []
@@ -877,7 +901,7 @@ end
     function follow(types...)
         K = BC.Kernel(Base.get_world_counter())
         K.ledger = BC.Ledger(K.world, BorrowCoreTest.dummy_key(BC), BC.RowTable())
-        why = BC.follow_case!(K, Tuple{BC.Row,Core.MethodInstance}[], row, K.ledger.entry.mi, Any[types...])
+        why = BC.follow_case!(K, Tuple{BC.Row,BC.FnKey}[], row, K.ledger.entry.mi, Any[types...], BC.Operand[BC.Operand(nothing, 0, t) for t in types])
         return why, K.ledger.evidence
     end
     mod = Module(:KernelReached)

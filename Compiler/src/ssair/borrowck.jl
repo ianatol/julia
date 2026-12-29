@@ -3310,7 +3310,7 @@ function bck_not_for_arguments(st::BckExtract, idx::Int, @nospecialize(f), args:
     elseif f === Base.collect && hasintersect(argtypes[2], Base.AbstractRange)
         bck_range_counted(st, args[2], argtypes[2], false) ||
             return bck_str(BCK_WHY_LENGTH, ": it may be too long to be counted, and then `collect` writes outside of its result; ",
-                           "write `[i for i in r]`, or give it a constant start or end")
+                           "write `[i for i in r]`, or give it a constant start")
     elseif f === Base.schedule || f === Threads._spawn_set_thrpool
         bck_unstarted(st, idx, args[2]) || return "a task that may have been started: only the method that created it can start it, once"
     end

@@ -74,6 +74,8 @@ const P_ANY_BITS   = 0x01   # `any_bits(eltype)` for the array type that the arg
 const P_IN_HANDLER = 0x02   # the statement is in a `catch` block. The argument number has no meaning
 const P_LENGTH     = 0x03   # stage 2, always false
 const P_STATE      = 0x04   # stage 2, always false
+const P_COUNTABLE  = 0x05   # the argument is a range of `Int` whose number of elements is less than 2^64, so that `length` is not wrong without saying so
+const P_NO_REFERENCE = 0x06 # the argument, and so an array of such elements, has no reference inside
 
 # What values of a type can refer to
 const K_PLAIN   = 0x00      # nothing
@@ -603,6 +605,13 @@ function may_evaluate(interp::AbstractInterpreter, known::Evaluated, @nospeciali
     return :none
 end
 
+# This is the only function that is run for the check itself. The code that lowering makes for a method with keywords compares the names in a call with those that the method has, and
+# only if the result is known it is seen that no `MethodError` is thrown. It is a method of Julia that reaches no others, its record says what it does, and typecheck.jl finds the same result in its own way
+function compares_names(interp::AbstractInterpreter, @nospecialize(f), effects::Effects, proof::Union{Nothing,InferenceProof}, arginfo::ArgInfo, sv::AbsIntState)
+    f === Base.diff_names && proof isa CodeInstance && only_julia(proof) || return false
+    return invoke(Compiler._concrete_eval_eligible, Tuple{AbstractInterpreter,Any,Effects,Union{Nothing,InferenceProof},ArgInfo,AbsIntState}, interp, f, effects, proof, arginfo, sv) === :concrete_eval
+end
+
 # The result of a call with constant arguments, compared with what the compiler can know of it
 function known_result(interp::AbstractInterpreter, known::Evaluated, result::MethodCallResult, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo, match::MethodMatch, sv::AbsIntState,
                       invokecall::Union{Nothing,InvokeCall})
@@ -652,7 +661,7 @@ Compiler.const_prop_methodinstance_heuristic(::KernelInterpreter, ::Union{Infere
     ::Compiler.ArgInfo, ::Compiler.AbsIntState) = true
 # `concrete_eval_eligible` asks this too. (There is no optimised code here, so only typecheck.jl looks at what the compiler does with it)
 Compiler._concrete_eval_eligible(interp::KernelInterpreter, @nospecialize(f), effects::Effects, proof::Union{Nothing,InferenceProof}, arginfo::ArgInfo, sv::AbsIntState) =
-    interp.native === nothing ? may_evaluate(interp, interp.known, f, effects, proof, arginfo, sv) : :none
+    interp.native === nothing ? may_evaluate(interp, interp.known, f, effects, proof, arginfo, sv) : compares_names(interp, f, effects, proof, arginfo, sv) ? :concrete_eval : :none
 Compiler.abstract_call_method_with_const_args(interp::KernelInterpreter, result::MethodCallResult, @nospecialize(f), arginfo::ArgInfo, si::StmtInfo, match::MethodMatch, sv::AbsIntState,
     invokecall::Union{Nothing,InvokeCall}=nothing) = known_result(interp, interp.known, result, f, arginfo, si, match, sv, invokecall)
 Compiler.code_cache(interp::KernelInterpreter) = BckCodeCache(interp.codes, InternalCodeCache(nothing, WorldRange(interp.world)))

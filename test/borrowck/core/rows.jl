@@ -18,7 +18,9 @@ struct Claim
     groups::Vector{Int}             # the first argument in the same region, 0 for :value, -1 for "all of these"
     ret::Any                        # :none, :static, :new, :any, or a group
     any_bits::Vector{Int}           # arguments for which `ANY_BITS` is a premise, 0 is the called object
+    others::Vector{Pair{Symbol,Int}} # and :no_reference and :countable
 end
+Claim(name, f, method, types, modes, groups, ret, any_bits) = Claim(name, f, method, types, modes, groups, ret, any_bits, Pair{Symbol,Int}[])
 mode(c::Claim, i::Int) = isempty(c.modes) ? :borrow : c.modes[min(i, length(c.modes))]
 group(c::Claim, i::Int) = isempty(c.groups) ? i : i > length(c.groups) && c.groups[end] == length(c.groups) ? length(c.groups) : c.groups[min(i, length(c.groups))]
 
@@ -28,7 +30,8 @@ function claims(table)
     return Claim[let F = Base.unwrap_unionall(first(Base.uniontypes(r.types))).parameters[1]
         ret = r.ret == BC.RET_NONE ? :none : r.ret == BC.RET_STATIC ? :static : r.ret == BC.RET_NEW ? :new : Int(r.ret) - 1
         Claim(string(r.id, " ", r.method.name), Base.isType(F) ? nothing : F.instance, r.method, r.types, [names[m] for m in r.modes[2:end]], [max(Int(g) - 1, 0) for g in r.groups[2:end]],
-              ret, [i - 1 for (p, i) in r.premises if p == BC.P_ANY_BITS])
+              ret, [i - 1 for (p, i) in r.premises if p == BC.P_ANY_BITS],
+              [(p == BC.P_NO_REFERENCE ? :no_reference : :countable) => i - 1 for (p, i) in r.premises if p in (BC.P_NO_REFERENCE, BC.P_COUNTABLE)])
     end for r in table.rows]
 end
 
@@ -186,7 +189,10 @@ Facts() = Facts(0, 0, 0, Dict{String,Int}(), Set{Int}(), Set{Int}(), Set{Tuple{I
 
 any_bits_type(@nospecialize T) = T <: Union{Base.BitInteger,Base.IEEEFloat,Char} || !Base.allocatedinline(T) && T !== Union{} ||
     T isa Union && all(any_bits_type, Base.uniontypes(T)) || T isa DataType && isconcretetype(T) && (T <: Union{Tuple,NamedTuple,Pair,Complex} || !in_base_type(T)) && all(any_bits_type, fieldtypes(T))
-premise_holds(c::Claim, ts) = all(i -> (T = ts[i+1]; Base.isType(T) && (T = T.parameters[1]); any_bits_type(eltype(T))), c.any_bits)
+premise_holds(c::Claim, ts) = all(i -> (T = ts[i+1]; Base.isType(T) && (T = T.parameters[1]); any_bits_type(eltype(T))), c.any_bits) &&
+    all(p -> p.first !== :no_reference || isbitstype(ts[p.second+1]), c.others)
+# A range with 2^64 elements
+countable_holds(c::Claim, args) = all(p -> p.first !== :countable || !(first(args[p.second]) == typemin(Int) && last(args[p.second]) == typemax(Int)), c.others)
 
 show_call(c::Claim, args) = first(string(c.method !== nothing ? c.method.name : c.f === nothing ? c.name : c.f, "(", join((first(sprint(show, a; context=:limit => true), 60) for a in args), ", "), ")"), 240)
 
@@ -217,6 +223,7 @@ function test_claim(c::Claim; seed::Int=1, types::Int=16, calls::Int=12, failure
                 skip(e isa NoSample ? sprint(showerror, e) : string("no value of ", ts))
                 break
             end
+            countable_holds(c, args) || (skip("a range that is too long"); continue)
             saved = Any[copy_argument(a) for a in args]
             r = one_call(c, f, args, facts, holds, (:access, 0))
             r === :stop && break
@@ -270,6 +277,10 @@ function make_arguments(rng, c::Claim, @nospecialize(ts), small::Bool)
     # `sizehint!(::Dict, n)` computes `3n`, and if that overflows, `rehash!` may look for a free slot forever. A bug of Base that is not about memory
     # Some functions of the old table would work for hours with a large number
     (c.f === sizehint! || CHECKER[] === :old) && (args = Any[a isa Int ? min(a, 1 << 10) : a for a in args])
+    # There is an array with 2^62 elements of size 0, but nobody wants to wait until each of them is set
+    c.f === fill && Base.issingletontype(typeof(args[1])) && (args[2] = map(n -> min(n, 1 << 10), args[2]))
+    # The one range that `:countable` leaves out
+    c.f === collect && !small && args[1] isa UnitRange{Int} && rand(rng) < 0.2 && (args[1] = typemin(Int):typemax(Int))
     return args
 end
 
@@ -354,6 +365,7 @@ copy_argument(@nospecialize a) = a isa Union{Type,Function} ? a : deepcopy(a)
 @noinline function remember!(weak, rng, c::Claim, @nospecialize(f), @nospecialize(ts))
     for _ in 1:2
         args = try make_arguments(rng, c, ts, true) catch; return end
+        countable_holds(c, args) || continue
         try invokelatest(f, args...) catch end
         for (i, a) in enumerate(args)
             ismutable(a) && !(a isa Union{String,Symbol,Type,Module}) && push!(weak, (i, WeakRef(a)))
@@ -487,7 +499,7 @@ same and then breaks it: this is the claim of a reader who has overlooked a stor
 """
 function planted_claims(c::Claim)
     r = Tuple{String,Claim}[]
-    with(; modes=c.modes, groups=c.groups, ret=c.ret, any_bits=c.any_bits) = Claim(c.name, c.f, c.method, c.types, modes, groups, ret, any_bits)
+    with(; modes=c.modes, groups=c.groups, ret=c.ret, any_bits=c.any_bits, others=c.others) = Claim(c.name, c.f, c.method, c.types, modes, groups, ret, any_bits, others)
     for i in eachindex(c.modes)
         if c.modes[i] === :mut && c.groups[i] == i
             push!(r, ("argument $i as borrow", with(; modes=Symbol[j == i || c.groups[j] == i ? :borrow : c.modes[j] for j in eachindex(c.modes)])))
@@ -499,9 +511,12 @@ function planted_claims(c::Claim)
     end
     c.ret isa Int && push!(r, ("result as new", with(; ret=:new)))
     isempty(c.any_bits) || push!(r, ("without ANY_BITS", with(; any_bits=Int[])))
+    for o in c.others
+        push!(r, ("without the premise $(o.first)", with(; others=filter(!=(o), c.others))))
+    end
     if c.ret in (:static, :new) && c.method !== nothing
         spoiled(what, g) = for ts in Any[planted_types(c, g)]
-            ts === nothing || push!(r, (what, Claim(c.name, g, nothing, ts, c.modes, c.groups, c.ret, c.any_bits)))
+            ts === nothing || push!(r, (what, Claim(c.name, g, nothing, ts, c.modes, c.groups, c.ret, c.any_bits, c.others)))
         end
         for i in eachindex(c.modes)
             c.modes[i] === :borrow || continue

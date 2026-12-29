@@ -570,6 +570,23 @@ end
         # a type that is only known as a `Type` has two forms, `Type` and `Core.AnyType`
         ("a Dict of types", "f, (Dict{Int,%},)", "@borrowck f(d::Dict{Int,%}) = (d[1] === Int)", ("Type", "Any")),
         ("a vector of types", "f, (Vector{%},)", "@borrowck f(v::Vector{%}) = (v[1] === Int)", ("Type", "Any")),
+        # elements that the compiler stores in a loop, and the one range whose length is wrong
+        ("fill, a reference", "f, (%,)", "@borrowck f(x::%) = (v = fill(x, 3); length(v))", ("Vector{Int}", "Int")),
+        ("fill, a string", "f, (%,)", "@borrowck f(x::%) = (v = fill(x, 3); length(v))", ("String", "Char")),
+        ("collect, a long range", "f, (Int,)", "@borrowck f(n::Int) = length(collect(%:n))", ("typemin(Int)", "1")),
+        ("collect, an unknown range", "f, (%,)", "@borrowck f(r::%) = length(collect(r))", ("UnitRange{Int}", "Base.OneTo{Int}")),
+        ("copy, three dimensions", "f, (Array{Float64,%},)", "@borrowck f(v::Array{Float64,%}) = (w = copy(v); length(w))", ("3", "2")),
+        ("popfirst!, borrowed", "f, (Vector{Int},)", "%f(v::Vector{Int}) = popfirst!(v)", ("@borrowck ", M)),
+        ("popfirst!, twice given", "f, (Vector{Vector{Int}},)", "@own v=:mut w=:mut @borrowck g(v::Vector{Vector{Int}}, w::Vector{Int}) = nothing\n" * M * "f(v::Vector{Vector{Int}}) = (w = popfirst!(v); %)", ("g(v, w)", "push!(w, 1); nothing")),
+        # a Dict: who may change it, what it refers to, and keys with a hash of their own
+        ("Dict setindex!, borrowed", "f, (Dict{Int,Int},)", "%f(d::Dict{Int,Int}) = (d[1] = 2; nothing)", ("@borrowck ", "@own d=:mut @borrowck ")),
+        ("Dict setindex!, a reference", "f, (%,)", "@borrowck f(x::%) = (d = Dict{Int,%}(); d[1] = x; length(d))", ("Vector{Int}", "Int")),
+        ("Dict setindex!, a conversion", "f, (Int,)", "@borrowck f(n::Int) = (d = Dict{Int,Float64}(); d[n] = %; length(d))", ("n", "1.0")),
+        # keywords, and an index of the program itself
+        ("a keyword that there is not", "f, (Int,)", "@borrowck g(x::Int; a::Int=1, b::Int=2) = x + a + b\n@borrowck f(n::Int) = g(n; %=3)", ("c", "b")),
+        ("iterate, a string", "f, (String,)", "@borrowck f(s::String) = (n = 0; for c in s; c === 'a' && (n += 1); end; n + (%))", ("unsafe_load(pointer(s))", "ncodeunits(s)")),
+        # a type with more fields than the compiler looks at one by one
+        ("many fields", "f, (Int,)", "mutable struct P; a::Int; b::Float64; c::String; d::Vector{Int}; e::Char; end\n@borrowck f(n::Int) = (p = P(1, 1.0, \"a\", [1], 'a'); p.a = n; p.b = 2.0; p.c = \"b\"; p.d = [n]; p.e = %; p.a)", ("n", "'b'")),
         # methods of others
         ("push!, a conversion", "f, (Vector{Float64},)", "struct S <: Real; end\nBase.convert(::Type{Float64}, x::S) = 1.0\n" * M * "f(v::Vector{Float64}) = (push!(v, %); nothing)", ("S()", "1.0")),
         ("a key", "f, (Dict{%,Int}, %)", "struct K; x::Int; end\nBase.hash(x::K, h::UInt) = h\n@borrowck f(d::Dict{%,Int}, k::%) = haskey(d, k)", ("K", "Int")))

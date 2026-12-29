@@ -78,7 +78,7 @@ function make_tickets!(BC, L, interp, fn, lax)
             f = C.singleton_type(ops[1].type)
             if f isa Core.Builtin
                 f in (getfield, setfield!, tuple, ===, isa, <:, typeof, nfields, Core.ifelse, typeassert, isdefined, Core.apply_type, fieldtype,
-                      Core.sizeof, getglobal, throw, Core.donotdelete, Core.compilerbarrier) || f isa Core.IntrinsicFunction || lax || throw(Stop("$f"))
+                      Core.sizeof, Core.bitsizeof, getglobal, throw, Core.donotdelete, Core.compilerbarrier) || f isa Core.IntrinsicFunction || lax || throw(Stop("$f"))
                 push!(fn.tickets, BC.Ticket(i, f isa Core.IntrinsicFunction ? BC.T_INTRINSIC : BC.T_BUILTIN))
             elseif f === (!==) || f === (>:) || f === getproperty && ops[2].type isa Core.Const && ops[2].type.val isa Module && ops[3].type isa Core.Const
                 push!(fn.tickets, BC.Ticket(i, BC.T_FORM))

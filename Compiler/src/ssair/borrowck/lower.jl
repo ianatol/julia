@@ -577,7 +577,7 @@ function builtin!(st::Lowering, @nospecialize(f), ops::Vector{Operand}, xs::Vect
     elseif f === typeassert && n == 2 || f === Core.compilerbarrier && n == 2 || f === Core.ifelse && n == 3
         vs = f === typeassert ? xs[2:2] : f === Core.ifelse ? xs[3:4] : xs[3:3]
         return D === 0 ? build!(st, 0, Any, vs) : assign!(st, D, vs)
-    elseif f === Core.apply_type || f === fieldtype || f === Core.sizeof || f === getglobal
+    elseif f === Core.apply_type || f === fieldtype || f === Core.sizeof || f === Core.bitsizeof || f === getglobal
         # The results are types and numbers. A global can be anything
         t = st.ir.stmts[st.idx][:type]
         if f === getglobal && t isa Const && kind(t) === K_TRACKED

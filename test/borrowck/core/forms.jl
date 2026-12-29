@@ -53,6 +53,14 @@ const ROW_CALLS = [
     RowCall(68, "d::Dict{Int,U}, i::Int", "Dict{Int,U}, Int", "haskey", ["d", "i"]),
     RowCall(69, "d::Dict{Int,U}, i::Int", "Dict{Int,U}, Int", "getindex", ["d", "i"]),
     RowCall(70, "d::Dict{Int,String}, i::Int, s::String", "Dict{Int,String}, Int, String", "get", ["d", "i", "s"]),
+    RowCall(71, "n::Int", "Int", "Base.diff_names", ["(:a, :b)", "(:b,)"]),
+    RowCall(72, "u::U", "U", "keys", ["(a = u,)"]),
+    RowCall(73, "n::Int", "Int", "fill", ["1.0", "(n, n)"]),
+    RowCall(74, "n::Int", "Int", "collect", ["1:n"]),
+    RowCall(77, "v::Vector{U}", "Vector{U}", "popfirst!", ["v"]; own="v=:mut"),
+    RowCall(79, "s::String, i::Int", "String, Int", "iterate", ["s", "i"]),
+    RowCall(80, "d::Dict{Int,Float64}, i::Int", "Dict{Int,Float64}, Int", "setindex!", ["d", "2.0", "i"]; own="d=:mut"),
+    RowCall(81, "s::String", "String", "collect", ["s"]),
     RowCall(31, "n::Int", "Int", "UnitRange{Int}", ["1", "n"]),
     RowCall(32, "u::U", "U", "Pair", ["u", "u"]),
     RowCall(33, "u::U", "U", "Pair{U,U}", ["u", "u"]),
@@ -71,7 +79,10 @@ const ROW_CALLS = [
     RowCall(46, "s::String", "String", "ErrorException", ["s"]),
     RowCall(47, "u::U", "U", "DomainError", ["u", "\"a\""]),
     RowCall(48, "u::U", "U", "InexactError", [":a", "Int", "u"]),
-    RowCall(49, "v::Vector{U}", "Vector{U}", "BoundsError", ["v", "1"])]
+    RowCall(49, "v::Vector{U}", "Vector{U}", "BoundsError", ["v", "1"]),
+    RowCall(50, "s::String", "String", "DimensionMismatch", ["s"]),
+    RowCall(51, "u::U", "U", "Base.Fix{1}", ["===", "u"]),
+    RowCall(52, "n::Int", "Int", "Base.OneTo{Int}", ["n"])]
 
 # How to call `f` with the arguments `a`: definitions and an expression. `nothing` if it cannot be written like this. `SIGN` is replaced by a macro with the
 # signature that a method with the arguments `x1, ...` needs. Closures cannot have one, so they are refused where one is needed

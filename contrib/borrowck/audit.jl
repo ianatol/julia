@@ -48,6 +48,8 @@ function samples(@nospecialize(t))
     t isa Union && return Any[samples(t.a); samples(t.b)]
     t isa UnionAll && return Any[x for s in samples(t.var) for x in (try; samples(t{s}); catch; Any[]; end)]
     t === Tuple && return Any[Tuple{}, Tuple{Int}, Tuple{Int,Int}, Tuple{Int,SampleObject}, Tuple{SampleObject,Int,String}]
+    # `Tuple{Vararg{Symbol}}`: tuples with a few elements
+    t isa DataType && t.name === Tuple.name && length(t.parameters) == 1 && Base.isvatuple(t) && return Any[Tuple{ntuple(Returns(s), n)...} for s in samples(t.parameters[1].T) for n in (0, 1, 2)]
     return Any[s for s in Any[SAMPLES; exact(Type{Int}); typeof(+)] if s <: t]
 end
 
@@ -105,25 +107,28 @@ function walk(root::Method, list::Vector{Any}, table; from::IdDict{Method,Method
     below, open = Method[], Tuple{Method,Symbol,String}[]
     seen, todo = Base.IdSet{Any}(), Any[]
     for e in list
-        push!(todo, Comp.specialize_method(Comp._findsup(e, nothing, world)[1]))
+        push!(todo, BC.FnKey(Comp.specialize_method(Comp._findsup(e, nothing, world)[1])))
     end
     while !isempty(todo)
-        mi = popfirst!(todo)::Core.MethodInstance
-        mi in seen && continue
-        push!(seen, mi)
+        key = popfirst!(todo)::BC.FnKey
+        key in seen && continue
+        push!(seen, key)
+        mi = key.mi
         m = mi.def::Method
         m === root || m in below || push!(below, m)
         m !== root && any(r -> r.method === m && mi.specTypes <: r.types, table.rows) && continue
-        ir = BC.infer_ir(interp, BC.FnKey(mi))
-        ir === nothing && error("no code for ", mi)
+        ir = @something BC.infer_ir(interp, key) BC.infer_ir(interp, BC.FnKey(mi)) Some(nothing)
         lost(what, text) = any(x -> x[1] === m && x[2] === what, open) || push!(open, (m, what, text))
+        ir === nothing && (lost(:no_code, "there is no code for it that can be looked at"); continue)
         for i in 1:length(ir.stmts)
             s = ir.stmts[i][:stmt]
             Meta.isexpr(s, :new_opaque_closure) && lost(:opaque_closure, string(s))
             Meta.isexpr(s, :call) || continue
             ops = BC.call_operands(ir, s, true)
             if ops === nothing
-                lost(:_apply_iterate, string(s))
+                # a tuple of the elements of an array or a tuple is made without a call of `iterate`
+                types = BC.splatted_types(ir, s)
+                types !== nothing && Comp.singleton_type(types[1]) in BC.QUIET_BUILTINS || lost(:_apply_iterate, string(s))
                 continue
             end
             f = Comp.singleton_type(ops[1].type)
@@ -141,7 +146,7 @@ function walk(root::Method, list::Vector{Any}, table; from::IdDict{Method,Method
                 matches === nothing && continue
                 for match in matches
                     match.method === root || get!(from, match.method, m)
-                    push!(todo, Comp.specialize_method(match))
+                    push!(todo, BC.FnKey(Comp.specialize_method(match), BC.constants(ops, match.method)))
                 end
             end
         end

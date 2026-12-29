@@ -40,7 +40,7 @@ const ACCOUNT_HEADS = Symbol[:static_parameter, :leave, :pop_exception, :throw_u
 
 # Builtin functions that programs may call. All others can run a method, or change something that no operation describes
 const ACCOUNT_BUILTINS = Any[===, isa, <:, typeof, nfields, Core.ifelse, typeassert, tuple, getfield, setfield!, isdefined, Core.apply_type,
-    fieldtype, Core.sizeof, Core.getglobal, throw, Core.donotdelete, Core.compilerbarrier]
+    fieldtype, Core.sizeof, Core.bitsizeof, Core.getglobal, throw, Core.donotdelete, Core.compilerbarrier]
 
 # Those that read plain data of each operand
 const ACCOUNT_READS = Any[===, <:, isa, typeof, nfields, isdefined, throw, Core.donotdelete]
@@ -50,7 +50,7 @@ const ACCOUNT_COPIES = Any[typeassert, Core.ifelse, Core.compilerbarrier]
 
 # Further ones that methods of rows may call, because they run no method. What they do with memory is the subject of the record
 const ACCOUNT_ROW_BUILTINS = Any[Core.memorynew, Core.memoryrefnew, Core.memoryrefoffset, Core.memoryrefget, Core.memoryrefset!, Core.memoryrefunset!,
-    Core.memoryref_isassigned, Core.bitsizeof, Core.svec, Core._svec_len, Core._svec_ref, Core._typevar, Core._expr, Core.isdefinedglobal,
+    Core.memoryref_isassigned, Core.svec, Core._svec_len, Core._svec_ref, Core._typevar, Core._expr, Core.isdefinedglobal,
     Core.get_binding_type, Core.has_free_typevars, Core.throw_methoderror, Core.current_scope]
 
 # Code that is not the body of a program and not that of a row, but is only looked at for what it runs, may have these too
@@ -265,7 +265,11 @@ function account_types!(w::AccountWalk)
         key = nd.key
         shape = nd.src isa CodeInfo && nd.ir isa IRCode ? account_shape(w, nd.src, nd.ir) : ""
         isempty(shape) || account_fail!(w, 0, "A15", str(shape, ", in ", key.mi))
-        exact = isdispatchtuple(key.mi.specTypes) && key.known === ()
+        # (the walk through the code of a row looks at a method with the names that it gets, and finds what it reaches by the types that were found for them)
+        exact = isdispatchtuple(key.mi.specTypes)
+        for (_, c) in key.known
+            exact &= c isa Const && c.val isa Symbol
+        end
         # Code of a program, of a row and of what a row or a trusted method calls: all that runs is of one of these instances
         (key.native || exact) && !haskey(w.types.given, key) || continue
         for (_, what) in typecheck_faults(nd, true)
@@ -1113,6 +1117,7 @@ function account_methods!(w::AccountWalk, fn::KFn, i::Int, ops::Vector{AccountOp
             continue
         end
         account_claim!(w, fn.key, i, found, m, FnKey(mi, account_consts(m, ops)))
+        found.kind === T_ROW && account_conditions!(w, fn.ir, i, found, c, ops, csig)
         push!(claims, (found, c))
     end
     # the same question for all cases at once
@@ -1128,6 +1133,54 @@ function account_methods!(w::AccountWalk, fn::KFn, i::Int, ops::Vector{AccountOp
     end
     return AccountCall(nothing, ops, claims)
 end
+
+# A3: the conditions of a row
+function account_conditions!(w::AccountWalk, ir::IRCode, i::Int, t::Ticket, types::Vector{Any}, ops::Vector{AccountOperand}, @nospecialize(sig))
+    row = account_find_row(w.ledger, Int(t.id))
+    row === nothing && return nothing       # `account_claim!` says it
+    for (what, k) in row.premises
+        if what === P_ANY_BITS
+            T = k <= length(types) ? types[k] : Any
+            T isa Core.TypeEgal && (T = type_parameter(T))
+            fine = T isa DataType && (T <: Array) && account_any_bits(T.parameters[1])
+        elseif what === P_NO_REFERENCE
+            T = k <= length(types) ? types[k] : Any
+            fine = T isa DataType && isconcretetype(T) && isbitstype(T)
+        elseif what === P_COUNTABLE
+            fine = k <= length(ops) && account_countable(ops[k].type)
+        else
+            info = what === P_IN_HANDLER ? compute_trycatch(ir) : nothing
+            fine = info !== nothing && info.handler_at[i][2] != 0     # is the statement in a `catch` block?
+        end
+        fine || account_fail!(w, i, "A3", "a condition of the row does not hold", sig)
+    end
+    return nothing
+end
+# Is the length of this range known to be right, or negative? It is `stop - start + 1`, and only 2^64 elements give 0 where there are some
+function account_countable(@nospecialize(t))
+    T = widenconst(t)
+    T === Base.OneTo{Int} && return true
+    T === UnitRange{Int} || return false
+    first = t isa Const ? getfield(t.val, :start) : t isa PartialStruct && t.fields[1] isa Const ? t.fields[1].val : nothing
+    return first isa Int && first > typemin(Int)
+end
+# May the memory for an element have any bits? A reference is null at first. Of the types of Julia this lists those for which it is so
+function account_any_bits(@nospecialize(T), depth::Int=0)
+    T isa Type && T !== Union{} && depth < 10 || return false
+    Base.allocatedinline(T) || return true
+    if T isa Union
+        return account_any_bits(T.a, depth) && account_any_bits(T.b, depth)
+    end
+    isconcretetype(T) || return false
+    account_in(T, ACCOUNT_BITS) && return true
+    isprimitivetype(T) && return false
+    account_in_base(T.name.module) && !(T <: Tuple || T <: NamedTuple || T.name === unwrap_unionall(Pair).name || T.name === unwrap_unionall(Complex).name) && return false
+    for k = 1:fieldcount(T)
+        (k > 1 && fieldtype(T, k) === fieldtype(T, k - 1)) || account_any_bits(fieldtype(T, k), depth + 1) || return false
+    end
+    return true
+end
+const ACCOUNT_BITS = Any[Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128, Float16, Float32, Float64, Char]
 
 # Is it right what a ticket says about this method?
 function account_claim!(w::AccountWalk, caller::FnKey, i::Int, t::Ticket, m::Method, key::FnKey)
@@ -1217,15 +1270,18 @@ end
 function account_row(w::AccountWalk, first::Row, mi::MethodInstance)
     what = account_row_methods(w, first)
     isempty(what) || return what
-    seen = IdDict{Tuple{Int,MethodInstance},Nothing}()
-    todo = Tuple{Row,MethodInstance}[(first, mi)]
-    seen[(first.id, mi)] = nothing
+    seen = IdDict{Tuple{Int,FnKey},Nothing}()
+    todo = Tuple{Row,FnKey}[(first, FnKey(mi))]
+    seen[(first.id, FnKey(mi))] = nothing
     while !isempty(todo)
-        row, x = pop!(todo)
+        row, key = pop!(todo)
+        x = key.mi
         m = x.def::Method
         what = account_row_globals(w, row)
         isempty(what) || return what
-        ir = infer_ir(w.interp, FnKey(x))
+        # A name that is a constant in the caller, like that of a field, is known in the method. If there is no code for this, the code for all names has to do
+        ir = infer_ir(w.interp, key)
+        ir === nothing && !isempty(key.consts) && (ir = infer_ir(w.interp, FnKey(x)))
         ir === nothing && return str("A4 no code for ", x)
         what = account_native(w, x)
         isempty(what) || return str("A12 in ", x, ": ", what)
@@ -1284,9 +1340,18 @@ end
 account_right(@nospecialize(sig), match::MethodMatch) = match.fully_covers && match.spec_types == sig || meets(sig, match.method.sig, match.spec_types)
 
 function account_row_call!(w::AccountWalk, row::Row, m::Method, ir::IRCode, stmt::Expr,
-                           seen::IdDict{Tuple{Int,MethodInstance},Nothing}, todo::Vector{Tuple{Row,MethodInstance}}, from::FnKey)
+                           seen::IdDict{Tuple{Int,FnKey},Nothing}, todo::Vector{Tuple{Row,FnKey}}, from::FnKey)
     ops = account_operands(ir, stmt, true)
-    ops === nothing && return "`f(x...)` where the elements of `x` are not known"
+    if ops === nothing
+        # `(x...,)` makes a tuple of the elements of an array or a tuple, without a call of `iterate`
+        g = length(stmt.args) >= 4 ? singleton_type(argextype(stmt.args[3], ir)) : nothing
+        types = g isa Builtin && account_runs_nothing(g) ? account_splat(ir, stmt) : nothing
+        types === nothing && return "`f(x...)` where the elements of `x` are not known"
+        for t in types
+            account_unsure(isvarargtype(t) ? unwrapva(t) : t, true) && return "an operand is a type that is not known"
+        end
+        return ""
+    end
     account_unsure_operand(ops, true) && return "an operand is a type that is not known"
     f = singleton_type(ops[1].type)
     if f isa IntrinsicFunction
@@ -1309,14 +1374,14 @@ function account_row_call!(w::AccountWalk, row::Row, m::Method, ir::IRCode, stmt
         for match in ms
             account_right(Tuple{c...}, match) || return str("it is not sure what can be called by ", Tuple{c...})
             push!(w.calls, (from, FnKey(specialize_method(match))))
-            what = account_row_method!(w, row, match, seen, todo)
+            what = account_row_method!(w, row, match, account_consts(match.method, ops), seen, todo)
             isempty(what) || return what
         end
     end
     return ""
 end
 
-function account_row_method!(w::AccountWalk, row::Row, match::MethodMatch, seen::IdDict{Tuple{Int,MethodInstance},Nothing}, todo::Vector{Tuple{Row,MethodInstance}})
+function account_row_method!(w::AccountWalk, row::Row, match::MethodMatch, consts::Tuple, seen::IdDict{Tuple{Int,FnKey},Nothing}, todo::Vector{Tuple{Row,FnKey}})
     m = match.method
     (m === row.method || account_in(m, row.below)) || return str("this method is not in the record: ", m, " for ", match.spec_types)
     x = specialize_method(match)
@@ -1330,9 +1395,10 @@ function account_row_method!(w::AccountWalk, row::Row, match::MethodMatch, seen:
             next = r
         end
     end
-    haskey(seen, (next.id, x)) && return ""
-    seen[(next.id, x)] = nothing
-    push!(todo, (next, x))
+    key = FnKey(x, consts)
+    haskey(seen, (next.id, key)) && return ""
+    seen[(next.id, key)] = nothing
+    push!(todo, (next, key))
     return ""
 end
 

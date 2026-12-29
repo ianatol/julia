@@ -1169,7 +1169,8 @@ function record_position(ms::Vector{Method}, m::Method)
 end
 
 record_lowering(@nospecialize(x)) = x === :call ? L_CALL : x === :read ? L_READ : x === :release ? L_RELEASE : x === :move ? L_MOVE : record_error("`lowering` is unknown")
-record_premise(x::Symbol) = x === :any_bits ? P_ANY_BITS : x === :in_handler ? P_IN_HANDLER : x === :length ? P_LENGTH : x === :state ? P_STATE :
+record_premise(x::Symbol) = x === :any_bits ? P_ANY_BITS : x === :in_handler ? P_IN_HANDLER : x === :length ? P_LENGTH : x === :state ? P_STATE : x === :countable ? P_COUNTABLE :
+    x === :no_reference ? P_NO_REFERENCE :
     record_error(str("the premise `", x, "` is unknown"))
 
 # What depends on other records. Returns the reason to leave this one out, or ""

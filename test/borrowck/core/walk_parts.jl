@@ -421,7 +421,7 @@ end
         mi = instance(m, :h, Tuple{Int,Int8,Vector{Int}})
         row = invokelatest(BC.mkrow, 1, mi.def, Tuple{typeof(get(m, :h)),Any}, BC.L_READ, (:borrow,), :static)
         ir = small_fn(Any[E(QuoteNode(get(m, :h)), A(1))], Any[Any]; argtypes=Any[Nothing, get(m, :X)]).ir
-        what = invokelatest(BC.account_row_call!, audit(mi), row, mi.def, ir, ir.stmts.stmt[1], IdDict{Tuple{Int,C.MethodInstance},Nothing}(), Tuple{BC.Row,C.MethodInstance}[], BC.FnKey(mi))
+        what = invokelatest(BC.account_row_call!, audit(mi), row, mi.def, ir, ir.stmts.stmt[1], IdDict{Tuple{Int,BC.FnKey},Nothing}(), Tuple{BC.Row,BC.FnKey}[], BC.FnKey(mi))
         @test right ? what == "" : occursin("not sure what can be called", what)
     end
     # which code calls which, for the search for recursions

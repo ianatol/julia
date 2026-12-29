@@ -183,7 +183,7 @@ end
     @test needs(call(S(10), 1), true) && needs(E(:(=), L(1), call(S(10), 1)), true) && !needs(call(isa_, 1, 2), true) && !needs(E(:(=), L(1), 1), true) && !needs(G(Names, :data), true)
     @test needs(call(call(S(10), 1), 1), true) && !needs(call(S(10), call(S(10), 1)))
     # a harmless function is one of these
-    for f in (===, isa, <:, typeof, nfields, Core.ifelse, typeassert, tuple, fieldtype, Core.apply_type, Core.sizeof, throw, Core.donotdelete, Core.compilerbarrier, Core.Intrinsics.xor_int)
+    for f in (===, isa, <:, typeof, nfields, Core.ifelse, typeassert, tuple, fieldtype, Core.apply_type, Core.sizeof, Core.bitsizeof, throw, Core.donotdelete, Core.compilerbarrier, Core.Intrinsics.xor_int)
         @test BC.record_harmless_function(f)
     end
     for f in (getfield, setfield!, isdefined, Core.svec, Core._apply_iterate, Core.memoryrefnew, Core.finalizer, invoke, Core.invokelatest, Core.Intrinsics.pointerref, Core.Intrinsics.bitcast, sin, 1)

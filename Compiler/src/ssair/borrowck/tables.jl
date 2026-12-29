@@ -55,6 +55,7 @@ const BUILTINS = BuiltinRule[
     BuiltinRule(Core.apply_type, 1, typemax(Int), B_TYPE),
     BuiltinRule(fieldtype, 2, 2, B_TYPE),
     BuiltinRule(Core.sizeof, 1, 1, B_SIZEOF),
+    BuiltinRule(Core.bitsizeof, 1, 1, B_SIZEOF),
     BuiltinRule(getglobal, 2, 2, B_GLOBAL),
     BuiltinRule(throw, 1, 1, B_ANY),
     BuiltinRule(Core.donotdelete, 0, typemax(Int), B_ANY),

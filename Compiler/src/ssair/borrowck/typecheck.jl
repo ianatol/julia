@@ -160,7 +160,8 @@ TypeCheck(world::UInt, interp::KernelInterpreter) = TypeCheck(world, interp, Com
 # The only value of this type, as a `Const`, or `nothing`
 function typecheck_const(@nospecialize(t))
     t isa Const && return t
-    t === Core.TypeofBottom && return Const(Union{})
+    # (nothing but `Union{}` is a subtype of `Union{}`, so no other object is equal to it)
+    (t === Core.TypeofBottom || t === Type{Union{}}) && return Const(Union{})
     only_type(t) && return Const(type_parameter(t))
     t isa DataType && Base.isdefined(t, :instance) && typecheck_plain(t) && return Const(t.instance)
     return nothing
@@ -910,6 +911,13 @@ function typecheck_known_call(tc::TypeCheck, nd::TypeNode, @nospecialize(claim),
     if f !== nothing
         f = f.val
         f isa IntrinsicFunction && return typecheck_intrinsic(f, ts)
+        if f === typeof && length(ts) == 2
+            r = typecheck_builtin(tc, f, ts)
+            T = typecheck_widen(ts[2])
+            typecheck_le(r, claim) && return r
+            # It is known that this is a `DataType`. For an object of the type `T` it is also a type below `T`: only `Type{X}`, and a tuple with one, has objects for which this is not so
+            return T isa DataType && !(T <: Tuple) && !Base.isType(T) && !Base.has_free_typevars(T) ? (Type{S} where S<:T) : r
+        end
         f isa Builtin && return account_runs_nothing(f) || f === Core.svec || f === Core._svec_len || f === Core.has_free_typevars || f === Core.bitsizeof ?
             typecheck_builtin(tc, f, ts) : nothing
         if (f === Core.:(!==) || f === Core.:(>:)) && length(ts) == 3
@@ -968,10 +976,25 @@ function typecheck_method(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, @nospeci
             end
         end
     end
+    if length(ts) == 3 && types[1] === typeof(Base.diff_names) && account_in(m, ACCOUNT_METHODS)
+        # Lowering makes this call for each method with keywords. It gives the names in the first tuple that are not in the second one, as its record says
+        a, b = typecheck_const(ts[2]), typecheck_const(ts[3])
+        a !== nothing && b !== nothing && return Const(typecheck_diff(a.val::Tuple{Vararg{Symbol}}, b.val::Tuple{Vararg{Symbol}}))
+    end
     mi = specialize_method(r.matches[1])
     mi.specTypes == Tuple{types...} || return nothing
     if m === ACCOUNT_MODULE_FIELD && ts[2] isa Const && ts[3] isa Const
         return typecheck_global(tc, ts[2].val::Module, ts[3].val::Symbol)
+    end
+    # A name that is a constant, like that of a field, is known in the method, as in the bodies of the ledger. For all names, `x.name = y` could convert y to anything
+    names = Tuple{Int,Any}[]
+    for k = 2:min(length(ts), Int(m.nargs) - m.isva)
+        ts[k] isa Const && ts[k].val isa Symbol && push!(names, (k, ts[k]))
+    end
+    if !isempty(names)
+        named = typecheck_node!(tc, TypeKey(mi, (names...,), false))
+        push!(named.callers, nd)
+        typecheck_le(named.ret, claim) && return named.ret
     end
     callee = typecheck_node!(tc, TypeKey(mi, (), false))
     push!(callee.callers, nd)
@@ -994,6 +1017,17 @@ function typecheck_method(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, @nospeci
         typecheck_le(t, claim) && return t
     end
     return typecheck_special(tc, nd, mi, known, callee.ret)
+end
+function typecheck_diff(a::Tuple{Vararg{Symbol}}, b::Tuple{Vararg{Symbol}})
+    left = Any[]
+    for i = 1:nfields(a)
+        x, found = getfield(a, i), false
+        for k = 1:nfields(b)
+            found |= getfield(b, k) === x
+        end
+        found || push!(left, x)
+    end
+    return (left...,)::Tuple{Vararg{Symbol}}
 end
 # What the method returns for these arguments. For all of its arguments it returns a `t`
 function typecheck_special(tc::TypeCheck, nd::TypeNode, mi::MethodInstance, known::Vector{Tuple{Int,Any}}, @nospecialize(t))
@@ -1185,6 +1219,8 @@ function typecheck_builtin(tc::TypeCheck, @nospecialize(f), ts::Vector{Any})
         return T === nothing ? Int : Const(fieldcount(T))
     elseif f === Core.has_free_typevars && c !== nothing
         return Const(f(c.val))
+    elseif f === isdefined && n == 2 && d !== nothing
+        return typecheck_isdefined(typecheck_typeof(x), d.val)
     elseif f === isdefined || f === Core.memoryref_isassigned || f === Core.has_free_typevars || f === Core.isdefinedglobal
         return Bool
     elseif (f === Core.sizeof || f === Core.bitsizeof) && n == 1
@@ -1222,6 +1258,21 @@ function typecheck_builtin(tc::TypeCheck, @nospecialize(f), ts::Vector{Any})
         return n == 3 ? Const(nothing) : Union{}
     end
     return Any
+end
+# Does each object of this type have the field? `new` tests how many are given, and nothing takes a value away. For a module this is about a global
+function typecheck_isdefined(@nospecialize(T), @nospecialize(name))
+    T isa DataType && isconcretetype(T) && !(T <: Type) && T !== Module && !isprimitivetype(T) || return Bool
+    if name isa Symbol
+        i = 0
+        for k = 1:fieldcount(T)
+            fieldname(T, k) === name && (i = k)
+        end
+    elseif name isa Int
+        i = 1 <= name <= fieldcount(T) ? name : 0
+    else
+        return Bool
+    end
+    return i == 0 ? Const(false) : i <= datatype_min_ninitialized(T) ? Const(true) : Bool
 end
 # `apply_type` gives a type, but for `Vararg` and a number
 typecheck_applied(@nospecialize(c)) = c !== nothing && c.val isa Type ? (c.val === Core.TypeEgal ? Core.TypeEgal : Type) : Any
@@ -1265,8 +1316,8 @@ const TYPECHECK_CONVERT = let I = Core.Intrinsics   # the first operand is the t
 end
 
 # Is there one right result for these constants, whatever the rounding mode is, if numbers near zero are taken for zero, and if there are more bits for what is computed?
-# This is so for comparisons, and for conversions of numbers that exist in both types. Everything else is not known: arithmetic, NaN, infinity, numbers near zero, and numbers
-# that are out of the range of the integer, where the result of the conversion is not defined at all
+# This is so for comparisons, for conversions of numbers that exist in both types, and for arithmetic if the exact result exists in the type, see `typecheck_exact`. Everything else is
+# not known: NaN, infinity, numbers near zero, and numbers that are out of the range of the integer, where the result of the conversion is not defined at all
 function typecheck_one_result(f::IntrinsicFunction, vals::Vector{Any})
     I = Core.Intrinsics
     if account_in(f, TYPECHECK_COMPARE_FLOAT)
@@ -1281,8 +1332,60 @@ function typecheck_one_result(f::IntrinsicFunction, vals::Vector{Any})
         e = typecheck_exponent(vals[2])
         T = vals[1]
         return e !== nothing && (T === Int8 || T === Int16 || T === Int32 || T === Int64) && e < 8 * Core.sizeof(T) - 1
+    elseif f === I.fpext
+        return vals[1] === Float64 && vals[2] isa Float32 && typecheck_exponent(vals[2]) !== nothing
+    elseif f === I.neg_float || f === I.abs_float
+        return typecheck_exponent(vals[1]) !== nothing      # only the sign changes
+    elseif f === I.add_float || f === I.sub_float || f === I.mul_float || f === I.div_float
+        return typecheck_exact(f, vals[1], vals[2])
     end
     return false
+end
+# Is the exact result of this arithmetic a number of the same type, so that nothing is rounded? This is found with integers. A result of zero does not count: its sign can depend on the rounding mode
+function typecheck_exact(f::IntrinsicFunction, @nospecialize(x), @nospecialize(y))
+    I = Core.Intrinsics
+    typeof(x) === typeof(y) && typecheck_exponent(x) !== nothing && typecheck_exponent(y) !== nothing || return false
+    (m, a) = typecheck_odd(x)
+    (n, b) = typecheck_odd(y)
+    if f === I.mul_float || f === I.div_float
+        m == 0 || n == 0 ? (return false) : nothing
+        if f === I.mul_float
+            r, e = Int128(m) * n, a + b
+        else
+            rem(m, n) == 0 || return false
+            r, e = Int128(div(m, n)), a - b
+        end
+    else
+        f === I.sub_float && (n = -n)
+        n == 0 && (b = a)
+        m == 0 && (a = b)
+        e = min(a, b)
+        a - e <= 64 && b - e <= 64 || return false      # no such number has so many digits, unless one of them is zero
+        r = (Int128(m) << (a - e)) + (Int128(n) << (b - e))
+    end
+    r == 0 && return false
+    z = trailing_zeros(r)
+    r, e = abs(r >> z), e + z
+    top = 128 - leading_zeros(r)        # the number of digits
+    (digits, limit) = x isa Float64 ? (53, 1023) : (24, 127)
+    return top <= digits && 1 - limit <= e + top - 1 <= limit
+end
+# The odd number `m` and `e` with x == m * 2^e, or 0 and 0. `x` is a number for which there is a `typecheck_exponent`
+function typecheck_odd(@nospecialize(x))
+    if x isa Float64
+        u = Core.Intrinsics.bitcast(UInt64, x)
+        m, e, negative = Int64(u & 0x000fffffffffffff), Int((u >> 52) & 0x7ff), u >> 63 != 0
+        m, e = m | Int64(1) << 52, e - 1023 - 52
+        u << 1 == 0 && return (Int64(0), 0)
+    else
+        v = Core.Intrinsics.bitcast(UInt32, x::Float32)
+        m, e, negative = Int64(v & 0x007fffff), Int((v >> 23) & 0xff), v >> 31 != 0
+        m, e = m | Int64(1) << 23, e - 127 - 23
+        v << 1 == 0 && return (Int64(0), 0)
+    end
+    z = trailing_zeros(m)
+    m >>= z
+    return (negative ? -m : m, e + z)
 end
 # e for a number x with 2^e <= abs(x) < 2^(e + 1), and a small number for zero. `nothing` for all that `typecheck_one_result` does not know
 function typecheck_exponent(@nospecialize(x))
@@ -1644,9 +1747,51 @@ function typecheck_have(f::TypeForm, reads::Vector{Tuple{Int,Any}}, sets::Vector
             y isa Union{SSAValue,Argument,QuoteNode,GlobalRef} || continue
             fine |= typecheck_le(typecheck_operand(f.check, f.node, y), t)
         end
-        fine || return false
+        fine || v in typecheck_idle(f.src.code) || return false
     end
     return true
+end
+
+function typecheck_mention!(used::BitSet, taken::BitSet, @nospecialize(x))
+    if x isa SlotNumber
+        push!(used, x.id)
+    elseif x isa SSAValue
+        push!(taken, x.id)
+    elseif x isa Expr
+        for y in x.args
+            typecheck_mention!(used, taken, y)
+        end
+    elseif x isa GotoIfNot
+        typecheck_mention!(used, taken, x.cond)
+    elseif x isa ReturnNode && isdefined(x, :val)
+        typecheck_mention!(used, taken, x.val)
+    elseif x isa EnterNode && isdefined(x, :scope)
+        typecheck_mention!(used, taken, x.scope)
+    end
+    return nothing
+end
+
+# The variables whose values are only given to other such variables: the value of `if c; x = 1; end` that nobody asked for. The code has no phi node for them, and it makes no difference
+# what inference takes for their type, as no call, condition or `return` ever sees it
+function typecheck_idle(code::Vector{Any})
+    used, taken = BitSet(), BitSet()        # variables, and statements
+    while true
+        n = length(used) + length(taken)
+        for p = 1:length(code)
+            x = code[p]
+            to = isexpr(x, :(=)) && x.args[1] isa SlotNumber ? x.args[1].id : 0
+            to == 0 || (x = x.args[2])
+            (x isa SlotNumber || x isa SSAValue) && !(p in taken) && !(to in used) && continue
+            typecheck_mention!(used, taken, x)
+        end
+        length(used) + length(taken) == n && break
+    end
+    out = BitSet()
+    for p = 1:length(code)
+        x = code[p]
+        isexpr(x, :(=)) && x.args[1] isa SlotNumber && !(x.args[1].id in used) && push!(out, x.args[1].id)
+    end
+    return out
 end
 
 # A statement of the code that is only another name, or belongs to a phic node

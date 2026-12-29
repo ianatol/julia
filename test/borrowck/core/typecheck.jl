@@ -332,7 +332,29 @@ end
     for x in (NaN, Inf, -Inf, 5e-324, -1e-310, NaN32, Inf32, 1f-45)
         @test !known(I.lt_float, C(x), C(one(x))) && !known(I.eq_float, C(one(x)), C(x)) && !known(I.fptosi, C(Int), C(x))
     end
-    @test !known(I.lt_float, C(1.0), Float64) && !known(I.add_float, C(1.0), C(2.0))
+    @test !known(I.lt_float, C(1.0), Float64) && !known(I.add_float, C(1.0), Float64)
+    # Arithmetic only if nothing is rounded, in comparison with numbers of any size. The sign of a zero can depend on the mode
+    arithmetic = ((I.add_float, +), (I.sub_float, -), (I.mul_float, *), (I.div_float, /))
+    for F in (Float64, Float32)
+        special = F[0, -0.0, 1, -1, 2, 3, 0.1, 10, 1/3, floatmax(F), -floatmax(F), floatmin(F), prevfloat(floatmin(F)), nextfloat(F(1)), prevfloat(F(1)), 1 / eps(F), 2 / eps(F), eps(F), Inf, NaN]
+        bits = F === Float64 ? UInt64 : UInt32
+        pick() = (k = rand(1:4); k == 1 ? rand(special) : k == 2 ? F(rand(-100:100)) : k == 3 ? F(rand(-1000:1000)) * F(2)^rand(-60:60) : reinterpret(F, rand(bits)))
+        found = 0
+        for _ in 1:5000, (f, op) in arithmetic
+            x, y = pick(), pick()
+            normal(z) = isfinite(z) && !issubnormal(z)
+            r = op(x, y)
+            exact = normal(x) && normal(y) && normal(r) && r != 0 && !(op === (/) && y == 0) && op(big(x), big(y)) == r
+            if op in (+, -) && exact
+                exact = setprecision(() -> op(big(x), big(y)) == r, 5000)
+            end
+            @test known(f, C(x), C(y)) == exact
+            exact && (found += 1; @test value(f, C(x), C(y)) === r)
+        end
+        @test found > 1000
+    end
+    @test value(I.neg_float, C(1.0)) === -1.0 && value(I.abs_float, C(-2f0)) === 2f0 && value(I.neg_float, C(0.0)) === -0.0 && value(I.fpext, C(Float64), C(0.1f0)) === Float64(0.1f0)
+    @test !known(I.neg_float, C(NaN)) && !known(I.fpext, C(Float64), C(1f-45)) && !known(I.fptrunc, C(Float32), C(0.1)) && !known(I.sqrt_llvm, C(4.0)) && !known(I.muladd_float, C(1.0), C(1.0), C(1.0))
     for (F, n) in ((Float64, 53), (Float32, 24))
         @test value(I.sitofp, C(F), C(3)) === F(3) && value(I.uitofp, C(F), C(0x03)) === F(3)
         @test known(I.sitofp, C(F), C(1 << n)) && known(I.sitofp, C(F), C(-(1 << n))) && !known(I.sitofp, C(F), C(1 << n + 1)) && !known(I.sitofp, C(F), C(typemin(Int)))
@@ -343,6 +365,35 @@ end
     @test !known(I.fptosi, C(Int8), C(128.0)) && !known(I.fptosi, C(Int), C(2.0^63)) && !known(I.fptosi, C(Int), C(1e300))
     # one operand is enough
     @test value(I.and_int, C(false), Bool) === false && value(I.or_int, Bool, C(true)) === true && !known(I.and_int, C(true), Bool) && !known(I.or_int, C(false), Bool) && !known(I.and_int, C(0), Int)
+end
+
+@testset "values that only one object can have" begin
+    C, I = CC.Const, Core.Intrinsics
+    @test BCT.typecheck_const(Type{Union{}}) == C(Union{}) && BCT.typecheck_const(Core.TypeofBottom) == C(Union{}) && BCT.typecheck_const(Type{Int}) === nothing && BCT.typecheck_const(Core.TypeEgal{Int}) == C(Int)
+    # `isdefined`, compared with objects
+    for (x, T) in Any[(1:2, UnitRange{Int}), (Ref(1), Base.RefValue{Int}), (Ref{String}(), Base.RefValue{String}), (Ref("a"), Base.RefValue{String}), ((1, "a"), Tuple{Int,String}), ((a=1,), @NamedTuple{a::Int}), (1, Int), (Int, DataType), (Base, Module), (Union{}, Core.TypeofBottom), ("a", String)],
+        name in Any[:start, :x, :a, :zzz, 0, 1, 2, 3, -1]
+        r = BCT.typecheck_isdefined(T, name)
+        @test (T, name, r === Bool || r.val === isdefined(x, name)) == (T, name, true)
+    end
+    @test BCT.typecheck_isdefined(UnitRange{Int}, :stop) == C(true) && BCT.typecheck_isdefined(Base.RefValue{String}, :x) === Bool && BCT.typecheck_isdefined(UnitRange{Int}, :x) == C(false)
+    @test BCT.typecheck_isdefined(Integer, :x) === Bool && BCT.typecheck_isdefined(Tuple{Int}, Symbol) === Bool && BCT.typecheck_isdefined(Union{Int,Base.RefValue{Int}}, :x) === Bool
+    # the names of keywords
+    names = (:a, :b, :c)
+    tuples = Any[(), ((x,) for x in names)..., ((x, y) for x in names for y in names)...]
+    @test all(BCT.typecheck_diff(a, b) === Base.diff_names(a, b) for a in tuples for b in tuples)
+end
+
+@testset "variables that nobody uses" begin
+    s, v = Core.SlotNumber, Core.SSAValue
+    idle(code...) = sort!(collect(BCT.typecheck_idle(Any[code...])))
+    set(i, x) = Expr(:(=), s(i), x)
+    ret = Core.ReturnNode(1)
+    @test idle(set(2, 1), s(2), ret) == [2] && idle(set(2, 1), Core.ReturnNode(s(2))) == [] && idle(set(2, 1), Core.GotoIfNot(s(2), 3), ret) == []
+    # through other variables and statements
+    @test idle(set(2, 1), s(2), set(3, v(2)), set(2, s(3)), ret) == [2, 3] && idle(set(2, 1), s(2), set(3, v(2)), Core.ReturnNode(s(3))) == [] && idle(set(2, 1), s(2), Core.ReturnNode(v(2))) == []
+    @test idle(set(2, 1), set(3, s(2)), Expr(:call, sin, s(3)), ret) == [] && idle(set(2, 1), set(3, s(2)), Expr(:isdefined, s(2)), ret) == [3] && idle(set(2, 1), set(3, Expr(:call, sin, s(2))), ret) == [3]
+    @test idle(set(2, 1), set(3, Expr(:new, Base.RefValue{Any}, s(2))), ret) == [3] && idle(set(2, 1), Core.EnterNode(3, s(2)), ret) == [] && idle(set(2, 1), Expr(:throw_undef_if_not, :x, s(2)), ret) == []
 end
 
 @testset "one method for an argument that can be many types" begin

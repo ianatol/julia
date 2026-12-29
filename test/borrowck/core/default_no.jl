@@ -4,7 +4,7 @@
 using Test
 
 const LISTED_BUILTINS = Any[===, isa, <:, typeof, nfields, Core.ifelse, typeassert, tuple, getfield, setfield!, isdefined, Core.apply_type,
-    fieldtype, Core.sizeof, getglobal, throw, Core.donotdelete, Core.compilerbarrier, Core._apply_iterate]
+    fieldtype, Core.sizeof, Core.bitsizeof, getglobal, throw, Core.donotdelete, Core.compilerbarrier, Core._apply_iterate]
 
 const LISTED_INTRINSICS = Symbol[
     :add_int, :sub_int, :mul_int, :neg_int, :not_int, :and_int, :or_int, :xor_int, :shl_int, :lshr_int, :ashr_int, :eq_int, :ne_int, :slt_int, :sle_int,
@@ -82,7 +82,7 @@ wrong_builtin_calls() = Any[
     (setfield!, Any[Base.Threads.Atomic{Int}, K(:value), Int]),
     (isdefined, Any[Module, K(:x)]), (isdefined, Any[K(Base), K(:x)]), (isdefined, Any[Any, K(:x)]), (isdefined, Any[UserMutable, Symbol]), (isdefined, Any[UserMutable]),
     (Core.apply_type, Any[K(Vector), DataType]), (Core.apply_type, Any[Any]), (fieldtype, Any[DataType, Symbol]),
-    (Core.sizeof, Any[Vector{Int}]), (Core.sizeof, Any[Memory{Int}]), (Core.sizeof, Any[Any]),
+    (Core.sizeof, Any[Vector{Int}]), (Core.sizeof, Any[Memory{Int}]), (Core.sizeof, Any[Any]), (Core.bitsizeof, Any[Vector{Int}]), (Core.bitsizeof, Any[Any]),
     (getglobal, Any[Module, K(:x)]), (getglobal, Any[K(Base), Symbol]), (getglobal, Any[K(Base), K(:DEPOT_PATH), K(:monotonic)]), (getglobal, Any[K(Base), K(:no_such_name)]),
     (Core.compilerbarrier, Any[Symbol, Int]), (Core.compilerbarrier, Any[K(:type)]),
     (throw, Any[]), (throw, Any[Int, Int]),

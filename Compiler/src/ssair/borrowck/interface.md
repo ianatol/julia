@@ -116,7 +116,7 @@ stage 1 as test data (`stage1_table()`). They are not audited. `core_table()` in
 
 * `row_mode(r, i)`, `row_group(r, i)`: for operand `i`, also for varargs.
 * `L_READ` needs `ret` `RET_STATIC` or `RET_NONE`, and `L_RELEASE` needs `RET_NONE`. `L_MOVE` has one argument with `MODE_V`, and `ret` is `RET_NEW`.
-* Premises: `(P_ANY_BITS, i)` holds if operand `i` is, or has as its type, an `Array{T}` with `any_bits(T)`. `(P_IN_HANDLER, _)` holds if the statement is only reached through a handler, before the `:pop_exception` of it. `P_LENGTH` and `P_STATE` never hold.
+* Premises: `(P_ANY_BITS, i)` holds if operand `i` is, or has as its type, an `Array{T}` with `any_bits(T)`. `(P_IN_HANDLER, _)` holds if the statement is only reached through a handler, before the `:pop_exception` of it. `(P_COUNTABLE, i)` holds if operand `i` is a `OneTo{Int}`, or a `UnitRange{Int}` of which inference knows the first number, and this is not `typemin(Int)`: then the range has less than 2^64 elements, and `length` gives their number or a negative one. `(P_NO_REFERENCE, i)` holds if the type of operand `i` is a plain type (`isbitstype`). `P_LENGTH` and `P_STATE` never hold.
 * `closed`: the methods that are reached from the instance have to be in `below`. One that has a row itself is not entered, and this row has to have no premise unless its method is in `needs`.
 * `foreign` has the names as in the first argument of `:foreigncall`, as text (`"(:memmove,)"`), and `true` if it may run Julia code. Only `false` is accepted.
 * `globals`: each global in the code of `method` and of `below`, whether it was a constant when the row was made, and its value. `mkrow` fills it. See "What is compared at each check".
@@ -243,6 +243,9 @@ Not refused, and not wrong in memory: a program that the compiler never finishes
 
 `closed`, and A4 in the audit, follow each call in the code of the row for the types of the instance. If the types in a call are not concrete, all methods that match are followed, at most `MAX_REACHED`, and each has to be in `below` or has to have a row. Refused are: a call of something that is not known, a call for which a
 type is not known (above), a builtin function that is not in `QUIET_BUILTINS`, an opaque closure, and `f(x...)` if the elements of `x` are not known. What was found is evidence, also that there was no method, so a method that is defined later is noticed.
+
+`(x...,)` for an array or a tuple calls nothing, so it is only looked at what `x` is. An argument that is a constant `Symbol`, like the name in `x.field`, is one in the method that is called too: each walk goes through `(method, names)` (`FnKey`), and not through the method for all names,
+as `x.name = y` could convert `y` to anything then. A13 looks at the same code (`typecheck_method`), and reports each wrong type in it.
 
 The code is that after inference. A branch is only left out if inference has seen that it is not taken. For `reinterpret(UInt, ::Int)` it sees this as Base has inferred `isprimitivetype(UInt)`. If a method of a user makes this result invalid, the branch with `_reinterpret` is there again, and the row is
 refused, although it may still be right.
@@ -422,9 +425,9 @@ is one step from the others, which is a proof by induction over the run of the p
 | arguments | the types of the signature, which has to be exact (or, for native code, is what it is) |
 | phi, upsilon, phic | each value that can come in is covered. A handler can be entered from each statement of its `try` |
 | pi, and a value in a branch | only by the condition of the branch that dominates it: `isa` with a known type, `===`, `!==`, `not_int`, or a function that has a known result for each member of the union. A member is dropped only if the test is decided for all of it |
-| builtins, intrinsic functions | a list, with a rule written by hand for each. All others are not believed. One with constants as operands is run, but one with floats only if each rounding mode, and flushing small numbers to zero, gives the same (`typecheck_one_result`): the compiler and the running program can have different modes |
+| builtins, intrinsic functions | a list, with a rule written by hand for each. All others are not believed. One with constants as operands is run, but one with floats only if each rounding mode, and flushing small numbers to zero, gives the same (`typecheck_one_result`): for arithmetic, if the exact result exists in the type: the compiler and the running program can have different modes |
 | fields that are known better than their type | only those that cannot change: all of an immutable object, and `const` fields of a mutable one (`typecheck_pack`) |
-| calls | the method is looked up. If the types are exact, there is one, and its body, tested itself for these types, returns no more than is claimed. Otherwise this holds for each method that can be meant. For `f(a, t...)`, where the number of elements of `t` is not known, this is each method for any number of them. If only one method can be meant, then the constants among the arguments count here too (`typecheck_wide`) |
+| calls | the method is looked up. If the types are exact, there is one, and its body, tested itself for these types, returns no more than is claimed. Otherwise this holds for each method that can be meant. For `f(a, t...)`, where the number of elements of `t` is not known, this is each method for any number of them. If only one method can be meant, then the constants among the arguments count here too (`typecheck_wide`). A constant `Symbol` always counts. `diff_names`, which lowering calls for keywords, is worked out for two constants (`typecheck_diff`), and inference runs it then (`compares_names`) |
 | rows, makers | nothing special: their code is tested like all other code, so also the result of a row comes from its code and not from inference. What the row says is tested by A3 and A4 |
 | `ccall` | the declared type is believed (`Any` for `Ref{T}`; `Union{}` for a function that never returns) |
 | type parameters | read from the instance, as the runtime does. Put into the signature of the method, within its bounds, this has to take the types of the call (`<:`, as the signature can say less than the call). A `TypeVar` means that it has no value |
@@ -435,7 +438,7 @@ and what follows a statement only if this is confirmed never to return. A jump w
 
 **Native code.** What runs is not the checked code but what the compiler makes of its own inference, for these types and maybe for wider ones (`account_larger`), and for the constants that it has propagated. `typecheck_native!` therefore runs inference with the parameters of the compiler, keeps each body that is inferred on the way
 (`CompiledInterpreter`: for a callee in a recursion, or for constants, this can be other code than for the method alone), and tests all of it by the same rules, but strictly: here a claim that is not confirmed as it is gives a refusal, since the compiler uses it. There is one exception: the type of the exception may be too small, if it is only an operand of `isa`, whose result only chooses a branch, or thrown again: then the native code takes the other branch, and both are checked. No handler may be missing.
-What inference takes for the type of a variable is a claim too, for each statement that reads it. It is not in the code with values instead of variables, but the methods that are called were inferred for it (`reads`, `typecheck_reads!`). What a variable is in a handler has to be the same value wherever in the `try`, or in one inside of it, the exception comes from (`typecheck_handlers`), see above. What the
+What inference takes for the type of a variable is a claim too, for each statement that reads it. It is not in the code with values instead of variables, but the methods that are called were inferred for it (`reads`, `typecheck_reads!`), unless its value is only given to other variables that nobody uses (`typecheck_idle`). What a variable is in a handler has to be the same value wherever in the `try`, or in one inside of it, the exception comes from (`typecheck_handlers`), see above. What the
 code that is stored already says that it returns is compared too (`typecheck_stored`).
 
 What remains for native code, and is **assumed**:
@@ -478,7 +481,8 @@ Programs that the plan expects in stage 1, and that are refused because a rule o
 
 * `x::T...` with types or many elements, or a function as `@nospecialize` argument, whose type is used (`typeof(x)`): the native code is for a wider type, and there is no rule for a type that is made of a type that is not known exactly. Also `iterate(::Tuple)`, `zip(v, w...)` and recursion over such varargs.
 * `llvmcall`, also below a trusted method, and `Expr(:throw_undef_if_not)` in the source.
-* A keyword function that is called with keywords (it was refused before, too).
+* `sum(v)`, `maximum(v)`, `map(f, v)`: the compiler makes one code for all functions `f` and `op` that these methods hand on, and what this code calls is not known. Also `v[a:b]` and `[f(x) for x in v]`: one code for all types `T` in `similar(a, T, dims)`.
+* `fill(x, n)` if `x` has a reference: the same reference is stored in each round of a loop, see "Shapes of code that are refused". `collect(a:b)` if `a` is not a constant.
 
 ## Tests
 

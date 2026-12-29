@@ -222,7 +222,7 @@ If it finds no error, then the second one has to accept the program as well (`Co
 language, refuses each call that it cannot read and that nobody has audited, and refuses code of some shapes for which the compiler is known to make mistakes: each `try`, a variable that may have no value, a `Bool` that is something else in another
 case, and a reference that is stored in a loop, unless a new object is stored each time. This is a list, made by hand from the mistakes that were found, and it looks at the code before the optimiser has changed it. It is no promise that the compiler gets everything else right. Before it says yes,
 it looks at the whole program a second time in another way, and compares. So many safe programs are refused, and also most functions of Base, for example `sum`, `sort!` and `println`. Audited are, among others, `push!`, `pop!`, `append!`, `resize!`, `empty!`,
-`copy` and `copyto!` for vectors, `get`, `haskey` and `d[k]` for a `Dict` with `Int` keys, and `s[i]` and `ncodeunits` for a `String`, some of them only for certain element types. `contrib/borrowck/audit.jl list` shows all of them.
+`popfirst!`, `copyto!` and `fill` for vectors, `copy` for vectors and matrices, `collect(1:n)`, `get`, `haskey`, `d[k]` and `d[k] = v` for a `Dict` with `Int` keys, and `s[i]`, `ncodeunits`, `collect(s)` and `for c in s` for a `String`, some of them only for certain element types. `contrib/borrowck/audit.jl list` shows all of them.
 
 A method that the compiler has checked alone was only seen by the first checker. That such a method runs without a `BorrowCheckError` does not mean that `check_program` accepts it.
 

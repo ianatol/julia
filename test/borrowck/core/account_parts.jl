@@ -389,15 +389,18 @@ end
     # calls. `below` are the methods of the record
     function call(xs...; types=(), below=Method[], needs=Method[], w=walk_of(), row=row_of(PM.plain, Int; below, needs))
         ir = statements((Expr(:call, xs...),), (Any,); argtypes=Any[types...])
-        todo = Tuple{BC.Row,Core.MethodInstance}[]
-        r = BC.account_row_call!(w, row, m, ir, ir.stmts.stmt[1], IdDict{Tuple{Int,Core.MethodInstance},Nothing}(), todo, BC.FnKey(instance(PM.plain, Tuple{Int})))
-        return r, Any[(x[1].id, x[2].specTypes) for x in todo]
+        todo = Tuple{BC.Row,BC.FnKey}[]
+        r = BC.account_row_call!(w, row, m, ir, ir.stmts.stmt[1], IdDict{Tuple{Int,BC.FnKey},Nothing}(), todo, BC.FnKey(instance(PM.plain, Tuple{Int})))
+        return r, Any[(x[1].id, x[2].mi.specTypes) for x in todo]
     end
     refused(text, xs...; kw...) = (r = call(xs...; kw...); contains(r[1], text) && isempty(r[2]))
     all2 = collect(methods(PM.two))
     @test call(PM.plain, 1) == ("", [(99, Tuple{typeof(PM.plain),Int})]) && refused("not in the record", PM.two, 1) && call(PM.two, 1; below=all2) == ("", [(99, Tuple{typeof(PM.two),Int})])
     @test length(call(PM.two, A(1); types=(Union{Int,Char},), below=all2)[2]) == 2 && refused("not in the record", PM.kindof, A(1); types=(Union{Int,Char},), below=all2)
     @test refused("the elements of `x` are not known", Core._apply_iterate, iterate, PM.plain, A(1); types=(VI,)) && call(Core._apply_iterate, Core.iterate, PM.plain, A(1); types=(Tuple{Int},))[1] == ""
+    # `(x...,)` calls nothing, whatever `x` is, but only if it is an array or a tuple, and only for a function that calls nothing itself
+    @test call(Core._apply_iterate, iterate, tuple, A(1); types=(VI,))[1] == "" && refused("the elements of `x` are not known", Core._apply_iterate, iterate, tuple, A(1); types=(Any,)) &&
+        refused("the elements of `x` are not known", Core._apply_iterate, iterate, Core.invokelatest, A(1); types=(VI,))
     @test call(Core.Intrinsics.pointerref, A(1), 1, 1; types=(Ptr{Int},))[1] == "" && refused("the intrinsic function", Core.Intrinsics.llvmcall, 1) && refused("the intrinsic function", Core.Intrinsics.cglobal, 1)
     @test call(typeof, 1)[1] == "" && call(Core.memoryrefget, A(1), Q(:not_atomic), false; types=(MemoryRef{Int},))[1] == "" && refused("a call of `", Core.invokelatest, PM.plain, 1) && refused("a call of `", Core.finalizer, 1, 1)
     @test refused("an operand is a type that is not known", PM.plain, A(1); types=(Type{Int},)) && call(PM.plain, A(1); types=(Type,))[1] == ""

@@ -683,7 +683,7 @@ function call!(a::Analysis, s::State, i::Int, stmt::Expr, @nospecialize f)
         store!(a, s, i, args[2], args[4])
     elseif f === Core.memoryrefset! && nargs >= 2
         store!(a, s, i, args[2], args[3])
-    elseif f === (===) || f === isa || f === typeof || f === Core.sizeof || f === nfields || f === isdefined || f === Core.memoryrefoffset ||
+    elseif f === (===) || f === isa || f === typeof || f === Core.sizeof || f === Core.bitsizeof || f === nfields || f === isdefined || f === Core.memoryrefoffset ||
             f === Core.memoryref_isassigned || f === (<:) || f === throw || f === Core.donotdelete
         only_uses!(a, s, i)
     elseif f === Core.Intrinsics.bitcast || f === Core.Intrinsics.add_ptr || f === Core.Intrinsics.sub_ptr
