@@ -522,7 +522,7 @@ function is_vague_type(@nospecialize(t), any::Bool=false)
     t isa TypeVar && return is_vague_type(t.ub, any)
     t === Union{} && return false
     t isa Union && return is_vague_type(t.a, any) || is_vague_type(t.b, any)
-    t === Type && return !any
+    (t === Type || t === Core.AnyType) && return !any       # the same set of objects: `Vector{Type}` is a `Vector{Core.AnyType}`
     t isa UnionAll && return is_vague_type(t.body, any)
     Compiler.isconstType(t) && return false
     Base.isType(t) && return true

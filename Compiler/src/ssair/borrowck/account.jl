@@ -48,12 +48,12 @@ const ACCOUNT_READS = Any[===, <:, isa, typeof, nfields, isdefined, throw, Core.
 const ACCOUNT_COPIES = Any[typeassert, Core.ifelse, Core.compilerbarrier]
 
 # Further ones that methods of rows may call, because they run no method. What they do with memory is the subject of the record
-const ACCOUNT_ROW_BUILTINS = Any[Core.memorynew, Core.memoryrefnew, Core.memoryrefoffset, Core.memoryrefget, Core.memoryrefset!,
+const ACCOUNT_ROW_BUILTINS = Any[Core.memorynew, Core.memoryrefnew, Core.memoryrefoffset, Core.memoryrefget, Core.memoryrefset!, Core.memoryrefunset!,
     Core.memoryref_isassigned, Core.bitsizeof, Core.svec, Core._svec_len, Core._svec_ref, Core._typevar, Core._expr, Core.isdefinedglobal,
     Core.get_binding_type, Core.has_free_typevars, Core.throw_methoderror, Core.current_scope]
 
 # Code that is not the body of a program and not that of a row, but is only looked at for what it runs, may have these too
-const ACCOUNT_REACH_BUILTINS = Any[Core.swapfield!, Core.replacefield!, Core.setfieldonce!, Core.const_memoryrefget, Core.memoryrefunset!, Core.memoryrefswap!,
+const ACCOUNT_REACH_BUILTINS = Any[Core.swapfield!, Core.replacefield!, Core.setfieldonce!, Core.const_memoryrefget, Core.memoryrefswap!,
     Core.memoryrefreplace!, Core.memoryrefsetonce!]
 account_runs_nothing(@nospecialize(f)) = account_in(f, ACCOUNT_BUILTINS) || account_in(f, ACCOUNT_ROW_BUILTINS) || account_in(f, ACCOUNT_REACH_BUILTINS)
 

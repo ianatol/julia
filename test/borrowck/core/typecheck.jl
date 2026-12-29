@@ -322,6 +322,35 @@ earlier(call, source) = invokelatest(run_check, load_case(Case("earlier", :may, 
     end
 end
 
+@testset "constants of floats" begin
+    # A comparison or a conversion of constants is only believed if each rounding mode, and flushing small numbers to zero, gives the same
+    I = Core.Intrinsics
+    C(x) = Core.Const(x)
+    known(f, xs...) = BCT.typecheck_intrinsic(f, Any[C(f), xs...]) isa Core.Const
+    value(f, xs...) = BCT.typecheck_intrinsic(f, Any[C(f), xs...]).val
+    @test value(I.lt_float, C(1.0), C(2.0)) === true && value(I.eq_float, C(0.0), C(-0.0)) === true && value(I.le_float, C(3f0), C(2f0)) === false
+    for x in (NaN, Inf, -Inf, 5e-324, -1e-310, NaN32, Inf32, 1f-45)
+        @test !known(I.lt_float, C(x), C(one(x))) && !known(I.eq_float, C(one(x)), C(x)) && !known(I.fptosi, C(Int), C(x))
+    end
+    @test !known(I.lt_float, C(1.0), Float64) && !known(I.add_float, C(1.0), C(2.0))
+    for (F, n) in ((Float64, 53), (Float32, 24))
+        @test value(I.sitofp, C(F), C(3)) === F(3) && value(I.uitofp, C(F), C(0x03)) === F(3)
+        @test known(I.sitofp, C(F), C(1 << n)) && known(I.sitofp, C(F), C(-(1 << n))) && !known(I.sitofp, C(F), C(1 << n + 1)) && !known(I.sitofp, C(F), C(typemin(Int)))
+        @test known(I.uitofp, C(F), C(UInt(1) << n)) && !known(I.uitofp, C(F), C(typemax(UInt)))
+    end
+    @test !known(I.sitofp, C(Float16), C(1))
+    @test value(I.fptosi, C(Int), C(-3.5)) === -3 && value(I.fptosi, C(Int8), C(127.9)) === Int8(127)
+    @test !known(I.fptosi, C(Int8), C(128.0)) && !known(I.fptosi, C(Int), C(2.0^63)) && !known(I.fptosi, C(Int), C(1e300))
+    # one operand is enough
+    @test value(I.and_int, C(false), Bool) === false && value(I.or_int, Bool, C(true)) === true && !known(I.and_int, C(true), Bool) && !known(I.or_int, C(false), Bool) && !known(I.and_int, C(0), Int)
+end
+
+@testset "fields of a mutable object" begin
+    # only a `const` field keeps what is known about it
+    t = BCT.typecheck_pack(Base.Compiler.PartialStruct(Base.Compiler.fallback_lattice, Forms.Mut, Any[Core.Const(1), Core.Const(1.5)]))
+    @test t isa BCT.KnownFields && t.fields[1] === Int && t.fields[2] === Core.Const(1.5)
+end
+
 @testset "without the other tests" begin
     Core.eval(BCT, quote
         meets(@nospecialize(a), @nospecialize(b), @nospecialize(r)) = true

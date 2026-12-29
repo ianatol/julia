@@ -405,11 +405,11 @@ helps if the types of all arguments are known.
 """)
 _borrowck_explain!(:unconfirmed_types, "here", """
 The checker works out all types of the program a second time, without the compiler, and did not come to the same result. Usually this is no mistake: the compiler knows the result of some
-calculations with constants, such as those with floating point numbers, on which the checker does not rely. An example is the comparison of a `Float64` with an `Int`.
+calculations with constants, such as those with floating point numbers, on which the checker does not rely. An example is the comparison of a `Float64` with a constant that is a `Float32`.
 """, """
-@borrowck f(n::Int) = Float64(n) > 3
+@borrowck f(x::Float64) = x > 0.5f0
 """, """
-@borrowck f(n::Int) = Float64(n) > 3.0
+@borrowck f(x::Float64) = x > 0.5
 """)
 _borrowck_explain!(:not_audited, "this call", """
 The program calls a function whose body cannot be checked, and which nobody has audited for these types: it is a generated function, calls C, has a promise about its effects

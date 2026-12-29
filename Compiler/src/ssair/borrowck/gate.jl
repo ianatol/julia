@@ -1115,7 +1115,7 @@ function check_program(world::UInt, mi::MethodInstance, table::RowTable)
     if r === nothing
         # with these types the body would not be read as it runs
         for t in (unwrap_unionall(mi.specTypes)::DataType).parameters
-            t !== Type && is_vague_type(t) && (r = refusal(0, :not_concrete, VAGUE_TYPE))
+            t !== Type && t !== Core.AnyType && is_vague_type(t) && (r = refusal(0, :not_concrete, VAGUE_TYPE))
         end
     end
     if r isa Refusal

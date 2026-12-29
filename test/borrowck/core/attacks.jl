@@ -14,8 +14,8 @@ isassigned(BorrowCoreTest.CORE) || load_core()
 const BCA = BorrowCoreTest.CORE[]
 attack(source, call) = run_check(load_case(Case("attack", :may, 1, call, Symbol[], "", source)), core_table())
 # (A `try` is refused, whatever is in it. Then there is nothing to compare, and this is only about the wrong one)
-function pair(name, call, wrong, right)
-    r, s = attack(wrong, call), attack(right, call)
+function pair(name, call, wrong, right, call_right=call)
+    r, s = attack(wrong, call), attack(right, call_right)
     @test (name, r.status in (:refused, :violations)) == (name, true)
     want = occursin(r"\btry\b", right) ? :refused : :accepted
     @test (name, s.status) == (name, want)
@@ -539,5 +539,36 @@ end
     end
     for f in invokelatest(made[12], 1)
         @test BCA.is_closure_type(typeof(f)) && BCA.account_closure(typeof(f))
+    end
+end
+
+# Methods with a record of their own: next to each program that a record is for, one that is outside of its types, modes or premises
+@testset "audited methods of everyday use" begin
+    M = "@own v=:mut @borrowck "
+    for (name, call, source, x) in (
+        # new elements that nobody has written
+        ("resize!, Bool", "f, (Vector{%}, Int)", M * "f(v::Vector{%}, n::Int) = (resize!(v, n); nothing)", ("Bool", "Int")),
+        ("resize!, a pointer", "f, (Vector{%}, Int)", M * "f(v::Vector{%}, n::Int) = (resize!(v, n); nothing)", ("Ptr{Int}", "Vector{Int}")),
+        # who may change what
+        ("resize!, borrowed", "f, (Vector{Int}, Int)", "%f(v::Vector{Int}, n::Int) = (resize!(v, n); nothing)", ("@borrowck ", M)),
+        ("empty!, borrowed", "f, (Vector{Int},)", "%f(v::Vector{Int}) = (empty!(v); nothing)", ("@borrowck ", M)),
+        ("pop!, borrowed", "f, (Vector{Int},)", "%f(v::Vector{Int}) = pop!(v)", ("@borrowck ", M)),
+        ("copyto!, the source", "f, (Vector{Int}, Vector{Int})", M * "f(v::Vector{Int}, w::Vector{Int}) = (copyto!(%); nothing)", ("w, v", "v, w")),
+        ("append!, to itself", "f, (Vector{Int}, Vector{Int})", M * "f(v::Vector{Int}, w::Vector{Int}) = (append!(%); nothing)", ("v, v", "v, w")),
+        # references to something that can change
+        ("push!, a link", "f, (Vector{Vector{Int}}, Vector{Int})", "@own v=:mut % @borrowck f(v::Vector{Vector{Int}}, w::Vector{Int}) = (push!(v, w); nothing)", ("", "w=into(v)")),
+        ("append!, elements", "f, (Vector{%}, Vector{%})", M * "f(v::Vector{%}, w::Vector{%}) = (append!(v, w); nothing)", ("Vector{Int}", "String")),
+        ("copy, elements", "f, (Vector{%},)", "@borrowck f(v::Vector{%}) = (w = copy(v); length(w))", ("Vector{Int}", "String")),
+        ("get, a default", "f, (Dict{Int,%}, %)", "@borrowck f(d::Dict{Int,%}, x::%) = (y = get(d, 1, x); 0)", ("Vector{Int}", "String")),
+        ("a value of a Dict", "f, (Dict{Int,Vector{Int}},)", "%@borrowck f(d::Dict{Int,Vector{Int}}) = (push!(d[1], 2); nothing)", ("", "@own d=:mut ")),
+        # an element that is still used when the vector is changed
+        ("pop!, twice given", "f, (Vector{Vector{Int}},)", "@own v=:mut w=:mut @borrowck g(v::Vector{Vector{Int}}, w::Vector{Int}) = nothing\n" * M * "f(v::Vector{Vector{Int}}) = (w = pop!(v); %)", ("g(v, w)", "push!(w, 1); nothing")),
+        # a type that is only known as a `Type` has two forms, `Type` and `Core.AnyType`
+        ("a Dict of types", "f, (Dict{Int,%},)", "@borrowck f(d::Dict{Int,%}) = (d[1] === Int)", ("Type", "Any")),
+        ("a vector of types", "f, (Vector{%},)", "@borrowck f(v::Vector{%}) = (v[1] === Int)", ("Type", "Any")),
+        # methods of others
+        ("push!, a conversion", "f, (Vector{Float64},)", "struct S <: Real; end\nBase.convert(::Type{Float64}, x::S) = 1.0\n" * M * "f(v::Vector{Float64}) = (push!(v, %); nothing)", ("S()", "1.0")),
+        ("a key", "f, (Dict{%,Int}, %)", "struct K; x::Int; end\nBase.hash(x::K, h::UInt) = h\n@borrowck f(d::Dict{%,Int}, k::%) = haskey(d, k)", ("K", "Int")))
+        pair(name, replace(call, "%" => x[1]), replace(source, "%" => x[1]), replace(source, "%" => x[2]), replace(call, "%" => x[2]))
     end
 end

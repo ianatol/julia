@@ -19,9 +19,10 @@ using ..Compiler: MethodLookupResult, PartialStruct, basic_blocks_starts, dataty
 
 const TYPECHECK_MAX_NODES = 3000
 const TYPECHECK_MAX_METHODS = 2000
-const TYPECHECK_LAYOUT = Any[typeof(isprimitivetype), typeof(isbitstype), typeof(isconcretetype)]
+const TYPECHECK_LAYOUT = Any[typeof(isprimitivetype), typeof(isbitstype), typeof(isconcretetype), typeof(Base.allocatedinline), typeof(Base.datatype_alignment), typeof(Base.aligned_sizeof),
+    typeof(Base.datatype_layoutsize), typeof(Base.datatype_arrayelem)]
 
-# An immutable object of which some fields are known better than its type says. Two of them are `===` if they mean the same
+# An object of which some fields are known better than its type says, and will not change. Two of them are `===` if they mean the same
 struct KnownFields
     type::Any
     fields::Tuple
@@ -387,9 +388,14 @@ function typecheck_pack(@nospecialize(t))
     t isa Const && return typecheck_const(typecheck_widen(t)) === nothing ? t : nothing
     t isa Union{PartialStruct,TypeParts} || return nothing
     T, fields = typecheck_widen(t), typecheck_fields(t)
-    (fields === nothing || ismutabletype(T)) && return nothing
+    fields === nothing && return nothing
     out = Any[]
-    for f in fields
+    for (i, f) in enumerate(fields)
+        if ismutabletype(T) && !isconst(T, i)
+            # another value can come in at any time
+            push!(out, fieldtype(T, i))
+            continue
+        end
         x = f isa Const ? f : typecheck_pack(f)
         push!(out, x === nothing ? typecheck_widen(f) : x)
     end
@@ -858,7 +864,7 @@ function typecheck_result(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, k::Int, 
     return r !== nothing && typecheck_le(r, Const(yes))
 end
 
-# The operands of a call. For `f(a, t...)`, those of `f`. `nothing` if they are not known
+# The operands of a call. For `f(a, t...)`, those of `f`, with a `Vararg` as the last one if their number is not known. `nothing` if they are not known
 function typecheck_operands(tc::TypeCheck, nd::TypeNode, stmt::Expr)
     ts = Any[]
     for x in stmt.args
@@ -873,6 +879,10 @@ function typecheck_operands(tc::TypeCheck, nd::TypeNode, stmt::Expr)
     for k = 4:length(ts)
         T = typecheck_widen(ts[k])
         T isa DataType && T.name === Tuple.name || return nothing
+        if k == length(ts) && isvatuple(T) && ts[k] isa Type
+            append!(out, T.parameters)
+            return out
+        end
         fields = typecheck_fields(ts[k])
         fields === nothing && return nothing
         append!(out, fields)
@@ -886,7 +896,7 @@ function typecheck_call(tc::TypeCheck, nd::TypeNode, i::Int, stmt::Expr)
     ts === nothing && return Any
     f = typecheck_const(ts[1])
     f !== nothing && f.val === Core.finalizer && return Const(nothing)      # what it runs later is not known here
-    t = typecheck_known_call(tc, nd, nd.types[i], ts)
+    t = isvarargtype(ts[end]) ? typecheck_open_call(tc, nd, ts, nd.types[i]) : typecheck_known_call(tc, nd, nd.types[i], ts)
     t === nothing && return Any
     delete!(nd.open, i)
     return t
@@ -947,9 +957,16 @@ function typecheck_method(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, @nospeci
     m = r.matches[1].method
     Tuple{types...} <: m.sig || return nothing
     if length(ts) == 2 && account_in(types[1], TYPECHECK_LAYOUT) && account_in(m, ACCOUNT_METHODS)
-        # These read the bits of a type that are fixed when it is made
+        # These read the bits of a type that are fixed when it is made. They are run in the world of the caller, but only as they are in Julia: no more special method may be found for the
+        # call, and what a method for one type of the user could change is part of `below` of the records
         c = typecheck_const(ts[2])
-        c !== nothing && c.val isa DataType && isconcretetype(c.val) && return Const(types[1].instance(c.val))
+        if c !== nothing && c.val isa DataType && isconcretetype(c.val)
+            try
+                return Const(types[1].instance(c.val))
+            catch e
+                e isa InterruptException && rethrow()       # it has no layout
+            end
+        end
     end
     mi = specialize_method(r.matches[1])
     mi.specTypes == Tuple{types...} || return nothing
@@ -976,10 +993,37 @@ function typecheck_method(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, @nospeci
         end
         typecheck_le(t, claim) && return t
     end
-    isempty(known) && return callee.ret
+    return typecheck_special(tc, nd, mi, known, callee.ret)
+end
+# What the method returns for these arguments. For all of its arguments it returns a `t`
+function typecheck_special(tc::TypeCheck, nd::TypeNode, mi::MethodInstance, known::Vector{Tuple{Int,Any}}, @nospecialize(t))
+    isempty(known) && return t
     special = typecheck_node!(tc, TypeKey(mi, (known...,), false))
     push!(special.callers, nd)
-    return typecheck_le(special.ret, callee.ret) ? special.ret : callee.ret
+    return typecheck_le(special.ret, t) ? special.ret : t
+end
+
+# `f(a, t...)` where the number of the elements of `t` is not known: what each method returns that can be called. `ts` ends with a `Vararg`
+function typecheck_open_call(tc::TypeCheck, nd::TypeNode, ts::Vector{Any}, @nospecialize(claim))
+    types = Any[]
+    for t in ts
+        t === Union{} && return Union{}
+        w = isvarargtype(t) ? t : typecheck_widen(t)
+        w !== Union{} && !Base.has_free_typevars(w) || return nothing
+        push!(types, w)
+    end
+    account_dispatched(types[1]) || return nothing
+    r = findall(Tuple{types...}, method_table(tc.interp); limit=ACCOUNT_MAX_MATCHES)
+    r isa MethodLookupResult || return nothing
+    t = typecheck_methods(tc, nd, types, r)
+    (t === nothing || typecheck_le(t, claim)) && return t
+    length(r.matches) == 1 && r.matches[1].fully_covers || return t
+    known = Tuple{Int,Any}[]
+    for k = 2:(length(ts) - 1)
+        x = typecheck_pack(ts[k])
+        x === nothing || push!(known, (k, x))
+    end
+    return typecheck_special(tc, nd, specialize_method(r.matches[1]), known, t)
 end
 
 # The call for types that are larger than those of one object: what any of its methods returns. The method table takes intersections of types for this, and these can be wrong. So each
@@ -1168,6 +1212,8 @@ function typecheck_builtin(tc::TypeCheck, @nospecialize(f), ts::Vector{Any})
         return T isa DataType && isconcretetype(T) && T <: GenericMemoryRef && T.parameters[1] === :not_atomic ? T.parameters[2] : Any
     elseif f === Core.memoryrefset!
         return n >= 2 ? y : Union{}
+    elseif f === Core.memoryrefunset!
+        return n == 3 ? Const(nothing) : Union{}
     end
     return Any
 end
@@ -1212,6 +1258,38 @@ const TYPECHECK_CONVERT = let I = Core.Intrinsics   # the first operand is the t
     IntrinsicFunction[I.sitofp, I.uitofp, I.fptosi, I.fptoui, I.fptrunc, I.fpext, I.trunc_int, I.sext_int, I.zext_int, I.bitcast]
 end
 
+# Is there one right result for these constants, whatever the rounding mode is, if numbers near zero are taken for zero, and if there are more bits for what is computed?
+# This is so for comparisons, and for conversions of numbers that exist in both types. Everything else is not known: arithmetic, NaN, infinity, numbers near zero, and numbers
+# that are out of the range of the integer, where the result of the conversion is not defined at all
+function typecheck_one_result(f::IntrinsicFunction, vals::Vector{Any})
+    I = Core.Intrinsics
+    if account_in(f, TYPECHECK_COMPARE_FLOAT)
+        return length(vals) == 2 && typecheck_exponent(vals[1]) !== nothing && typecheck_exponent(vals[2]) !== nothing
+    elseif f === I.sitofp || f === I.uitofp
+        T, x = vals[1], vals[2]
+        limit = T === Float64 ? Int64(1) << 53 : T === Float32 ? Int64(1) << 24 : Int64(-1)
+        return x isa Union{Int8,Int16,Int32,Int64} && f === I.sitofp ? -limit <= x <= limit :
+               x isa Union{UInt8,UInt16,UInt32,UInt64} && f === I.uitofp ? limit >= 0 && x <= limit % UInt64 : false
+    elseif f === I.fptosi
+        # the exponent is that of the highest bit
+        e = typecheck_exponent(vals[2])
+        T = vals[1]
+        return e !== nothing && (T === Int8 || T === Int16 || T === Int32 || T === Int64) && e < 8 * Core.sizeof(T) - 1
+    end
+    return false
+end
+# e for a number x with 2^e <= abs(x) < 2^(e + 1), and a small number for zero. `nothing` for all that `typecheck_one_result` does not know
+function typecheck_exponent(@nospecialize(x))
+    if x isa Float64
+        n = Int((Core.Intrinsics.bitcast(UInt64, x) >> 52) & 0x7ff)
+        return n == 0x7ff ? nothing : n != 0 ? n - 1023 : Core.Intrinsics.bitcast(UInt64, x) << 1 == 0 ? -1023 : nothing
+    elseif x isa Float32
+        n = Int((Core.Intrinsics.bitcast(UInt32, x) >> 23) & 0xff)
+        return n == 0xff ? nothing : n != 0 ? n - 127 : Core.Intrinsics.bitcast(UInt32, x) << 1 == 0 ? -127 : nothing
+    end
+    return nothing
+end
+
 function typecheck_intrinsic(f::IntrinsicFunction, ts::Vector{Any})
     length(ts) >= 2 || return Any
     if f === Core.Intrinsics.pointerref || f === Core.Intrinsics.pointerset || f === Core.Intrinsics.add_ptr || f === Core.Intrinsics.sub_ptr
@@ -1224,7 +1302,8 @@ function typecheck_intrinsic(f::IntrinsicFunction, ts::Vector{Any})
         c = typecheck_const(ts[2])
         length(ts) == 3 && c !== nothing && c.val isa DataType && isprimitivetype(c.val) && typecheck_primitive(ts[3]) !== nothing || return Any
         r = c.val
-        float = f === Core.Intrinsics.fptosi || f === Core.Intrinsics.fptoui || f === Core.Intrinsics.fptrunc || f === Core.Intrinsics.fpext
+        float = f === Core.Intrinsics.fptosi || f === Core.Intrinsics.fptoui || f === Core.Intrinsics.fptrunc || f === Core.Intrinsics.fpext ||
+            f === Core.Intrinsics.sitofp || f === Core.Intrinsics.uitofp
     else
         T = typecheck_primitive(ts[2])
         T === nothing && return Any
@@ -1249,13 +1328,21 @@ function typecheck_intrinsic(f::IntrinsicFunction, ts::Vector{Any})
         end
     end
     r === Any && return Any
+    # One operand can be enough
+    if r === Bool && (f === Core.Intrinsics.and_int || f === Core.Intrinsics.or_int)
+        for k = 2:length(ts)
+            c = typecheck_const(ts[k])
+            c !== nothing && c.val === (f === Core.Intrinsics.or_int) && return c
+        end
+    end
     # For constants, the intrinsic function itself says the result. But compiled code may do the arithmetic of floating point numbers in another way
     vals = Any[]
     for k = 2:length(ts)
         c = typecheck_const(ts[k])
-        (c === nothing || float) && return r
+        c === nothing && return r
         push!(vals, c.val)
     end
+    float && !typecheck_one_result(f, vals) && return r
     try
         return Const(f(vals...))
     catch e
@@ -1582,6 +1669,17 @@ function typecheck_extra!(f::TypeForm, j::Int, sets::Vector{Vector{Any}}, ups::B
     return nothing
 end
 
+# The block where the code goes on, if there is nothing left in this one but a jump that is not from the source
+function typecheck_moved(f::TypeForm, j::Int, stop::Int)
+    stmts = f.ir.stmts.stmt
+    while j < stop && stmts[j] === nothing
+        j += 1
+    end
+    j == stop || return 0
+    y = stmts[j]
+    return y isa GotoNode && typecheck_line(f, j) == 0 ? y.label : 0
+end
+
 function typecheck_walk!(f::TypeForm, b::Int)
     st = f.states[b]::TypeState
     sets, ups, tries, p = copy(st.sets), copy(st.ups), copy(st.tries), st.at
@@ -1592,6 +1690,11 @@ function typecheck_walk!(f::TypeForm, b::Int)
     end
     while isempty(f.fault)
         x = code[p]
+        if !(x isa GotoNode) && p in f.starts
+            # The compiler may put this block of the source to another place, and then a jump to there
+            to = typecheck_moved(f, j, stop)
+            to == 0 || return typecheck_edge!(f, b, to, p, sets, ups, tries, false)
+        end
         # (a jump and `leave` do nothing that can throw)
         x isa GotoNode || isexpr(x, :leave) || typecheck_throw!(f, sets, ups, tries)
         # the counterpart of this statement, and what stands before it
