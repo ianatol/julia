@@ -147,8 +147,9 @@ end
 # May this be a value that is a type, of which only `Type{X}` is known?
 function bck_is_loose_type(@nospecialize(t), depth::Int=0)
     isa(t, Const) && return false
-    isa(t, Union{Type,TypeVar}) || isvarargtype(t) || (t = widenconst(t))
     depth > 20 && return true
+    isa(t, DataType) && return false # most are, and this test is much faster than the next one
+    isa(t, Union{Type,TypeVar}) || isvarargtype(t) || (t = widenconst(t))
     isa(t, Union) && return bck_is_loose_type(t.a, depth + 1) || bck_is_loose_type(t.b, depth + 1)
     isa(t, TypeVar) && return bck_is_loose_type(t.ub, depth + 1)
     isvarargtype(t) && return isdefined(t, :T) && bck_is_loose_type(t.T, depth + 1)
@@ -199,7 +200,7 @@ function bck_is_rebound(prog, m::Method)
     r = get(known, m, nothing)
     r === nothing || return r::Bool
     isdefined(m, :source) || return known[m] = false
-    src = isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    src = bck_source(prog, m)
     world = get_inference_world(prog.interp)
     return known[m] = Base.any(x -> bck_has_rebound(x, src.code, world), src.code)
 end
@@ -384,15 +385,19 @@ struct BckShared
     promises::IdDict{Any,Any}   # see `bck_promise`
     callees::IdDict{Any,Any}    # method instance => (BckFn, BckCaught, record, `fns` and `bykey` of the program), for methods with a signature that
                                 # were checked for the compiler
+    catches::IdDict{Any,Any}    # see `bck_catches`: what was asked => (answer, record), if the answer has nothing to do with the program
+    # These two are only about the source of a method, which never changes. So they are good for all worlds
+    metas::IdDict{Method,Any}   # see `bck_method_meta`
+    sources::IdDict{Method,CodeInfo}    # see `bck_source`
 end
-BckShared(world::UInt) = BckShared(world, IdDict{MethodInstance,CodeInstance}(), IdDict{Any,Any}(), IdDict{Any,Any}(), BckRecord(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
-                                   IdDict{Any,Any}())
+BckShared(world::UInt, metas::IdDict{Method,Any}=IdDict{Method,Any}(), sources::IdDict{Method,CodeInfo}=IdDict{Method,CodeInfo}()) =
+    BckShared(world, IdDict{MethodInstance,CodeInstance}(), IdDict{Any,Any}(), IdDict{Any,Any}(), BckRecord(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
+              IdDict{Any,Any}(), IdDict{Any,Any}(), metas, sources)
 
 struct BckProgram{I<:AbstractInterpreter}
     interp::I
     fns::Vector{BckFn}
     bykey::IdDict{Any,Any}      # (MethodInstance => role => BckFn), or trusted entries, or (BckFn => BckCaught)
-    metas::IdDict{Method,Any}
     trusted::Vector{Any}        # what is taken for granted: (function or its name, signature type, reason or model)
     views::Vector{Tuple{Any,BckFn,Int}}     # use of a view of a `Vector`, whose type is given
     shrinks::Vector{Tuple{Any,Any}}         # calls that may shrink a `Vector`: (its type, function)
@@ -401,7 +406,7 @@ struct BckProgram{I<:AbstractInterpreter}
     compiled::Bool              # is this for the compiler? Then callees that were checked already are taken from `shared`
 end
 BckProgram(interp::AbstractInterpreter, shared::BckShared=BckShared(get_inference_world(interp)), record::BckRecord=BckRecord(); compiled::Bool=false) =
-    BckProgram{typeof(interp)}(interp, BckFn[], IdDict{Any,Any}(), IdDict{Method,Any}(), Any[], Tuple{Any,BckFn,Int}[], Tuple{Any,Any}[],
+    BckProgram{typeof(interp)}(interp, BckFn[], IdDict{Any,Any}(), Any[], Tuple{Any,BckFn,Int}[], Tuple{Any,Any}[],
                                shared, RefValue{BckRecord}(record), compiled)
 
 function bck_use!(prog::BckProgram, record::BckRecord)
@@ -524,12 +529,20 @@ struct BckMeta
     names::Vector{Symbol}
 end
 
+# The code of a method as it was lowered, which is only for reading. Unpacking it takes time, and many ask for the same methods of Base.
+function bck_source(prog::BckProgram, m::Method)
+    isa(m.source, CodeInfo) && return m.source::CodeInfo
+    src = get(prog.shared.sources, m, nothing)
+    src === nothing || return src::CodeInfo
+    return prog.shared.sources[m] = _uncompressed_ir(m)
+end
+
 function bck_method_meta(prog::BckProgram, m::Method)
-    r = get(prog.metas, m, missing)
+    r = get(prog.shared.metas, m, missing)
     r === missing || return r
     r = nothing
     if isdefined(m, :source)
-        src = isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+        src = bck_source(prog, m)
         for stmt in src.code
             if isexpr(stmt, :meta) && length(stmt.args) >= 1 && stmt.args[1] === :own
                 r = BckMeta(stmt.args[2:end], src.slotnames)
@@ -537,7 +550,7 @@ function bck_method_meta(prog::BckProgram, m::Method)
             end
         end
     end
-    prog.metas[m] = r
+    prog.shared.metas[m] = r
     return r
 end
 
@@ -703,7 +716,7 @@ end
 # (A local function with keywords is in a `Box`, so calls of it are not resolved anyway.)
 function bck_is_keywordless(prog::BckProgram, m::Method)
     isdefined(m, :source) && !isdefined(m, :generator) || return false
-    src = isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    src = bck_source(prog, m)
     ret = nothing
     for stmt in src.code
         isa(stmt, ReturnNode) || continue
@@ -821,7 +834,7 @@ function bck_callee!(prog::BckProgram, mi::MethodInstance, role::Symbol, caller,
     if meta !== nothing
         reason = bck_trusted_reason(meta)
         # With a promise, inference may remove a call of a trusted function, and what it does with it. Then `bck_extract!` refuses it.
-        reason == "" || !bck_is_base(m) && bck_has_override(m) || (status = :trusted)
+        reason == "" || !bck_is_base(m) && bck_has_override(prog, m) || (status = :trusted)
     end
     annotated = meta !== nothing && role === :call
     # The real functions behind these models allocate the result or check the length only once. (`foreach` does not.)
@@ -1878,7 +1891,7 @@ function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=
         bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` is a generated function"))
         return bck_giveup!(fn)
     end
-    if !bck_is_base(m) && bck_has_override(m)
+    if !bck_is_base(m) && bck_has_override(prog, m)
         bck_violation!(fn, :unsupported, 0, bck_str(BCK_WHY_PROMISE, ": `", m.name, "` has one, and nothing shows that it is true"))
         return bck_giveup!(fn)
     end
@@ -3065,7 +3078,7 @@ function _bck_promise(prog::BckProgram, @nospecialize(start), first_::MethodInst
         bck_is_base(m) || continue # it is checked as a call, or refused
         ps = (unwrap_unionall(mi.specTypes)::DataType).parameters
         mi !== first_ && bck_is_for_all(m) && !Base.any(bck_has_internal, ps) && continue
-        (get!(() -> bck_has_promise(m), known, m)::Bool) &&
+        (get!(() -> bck_has_promise(prog, m), known, m)::Bool) &&
             return bck_str(BCK_WHY_INTERNAL, ": `", first_.def.name, "` relies on `@assume_effects :noub` in `", m.name,
                            "`, which may be wrong for arguments that Base does not give to it")
         ci = isa(code, CodeInstance) ? code : get(code_cache(prog.interp), mi, nothing)
@@ -3081,12 +3094,12 @@ function _bck_promise(prog::BckProgram, @nospecialize(start), first_::MethodInst
     return nothing
 end
 # Does this method have an `@assume_effects` that turns off a check, for all of it or for a statement, or an unchecked division?
-function bck_has_promise(m::Method)
+function bck_has_promise(prog::BckProgram, m::Method)
     bck_is_harmless(m) && return false
     promises(o::EffectsOverride) = o.noub || o.noub_if_noinbounds
     promises(decode_effects_override(m.purity)) && return true
     isdefined(m, :source) || return isdefined(m, :generator)
-    src = isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    src = bck_source(prog, m)
     for i = 1:length(src.code)
         i <= length(src.ssaflags) && promises(decode_statement_effects_override(src.ssaflags[i])) && return true
         stmt = src.code[i]
@@ -3121,10 +3134,10 @@ function bck_names_division(@nospecialize x)
 end
 # Does this method have any promise of `@assume_effects`, for all of it or for a statement? `m.purity` does not show the latter. The flags in
 # the source are those of the promises, as inference adds its own to a copy.
-function bck_has_override(m::Method)
+function bck_has_override(prog::BckProgram, m::Method)
     m.purity == 0x0000 || return true
     isdefined(m, :source) || return isdefined(m, :generator)
-    src = isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    src = bck_source(prog, m)
     mask = (one(UInt32) << NUM_EFFECTS_OVERRIDES - one(UInt32)) << NUM_IR_FLAGS
     return Base.any(flag -> flag & mask != 0, src.ssaflags)
 end
@@ -3141,7 +3154,7 @@ function bck_calls_override(prog::BckProgram, start::MethodInstance)
         length(seen) > 1000 && return bck_str(BCK_WHY_PROMISE, ": `", (start.def::Method).name, "` can reach too many methods to look for one")
         m = mi.def
         isa(m, Method) || continue
-        bck_is_base(m) || !bck_has_override(m) || return bck_str(BCK_WHY_PROMISE, ": `", m.name,
+        bck_is_base(m) || !bck_has_override(prog, m) || return bck_str(BCK_WHY_PROMISE, ": `", m.name,
             "` has one, and nothing shows that it is true. The trusted `", (start.def::Method).name, "` calls it")
         # Then the type of the result that inference has found may be wrong
         Base.any(v -> isa(v, Union{Type,TypeVar}) && bck_is_loose_type(v), mi.sparam_vals) && return bck_str(BCK_WHY_LOOSE, ": the trusted `", (start.def::Method).name, "` gives one to `", m.name, "`")
@@ -5131,18 +5144,21 @@ end
 const BCK_KEPT = BckKept(nothing)
 const BCK_KEPT_FRAMES = 500     # as many results of inference are kept: they are large
 const BCK_KEPT_CODES = 10000
+const BCK_KEPT_SOURCES = 1000   # also large
 
 function bck_take_shared!(world::UInt)
     shared = @atomicswap :acquire_release BCK_KEPT.shared = nothing
     # (`BCK_REASONS` gets a reason when it is found, and would miss those that are known)
-    shared !== nothing && shared.world == world && BCK_REASONS[] === nothing && return shared
-    return BckShared(world)
+    shared === nothing && return BckShared(world)
+    shared.world == world && BCK_REASONS[] === nothing && return shared
+    return BckShared(world, shared.metas, shared.sources)
 end
 function bck_give_shared!(shared::BckShared)
     # The system image must not have it
     ccall(:jl_generating_output, Cint, ()) != 0 && JLOptions().incremental == 0 && return nothing
     length(shared.frames) > BCK_KEPT_FRAMES && empty!(shared.frames)
-    length(shared.callees) + length(shared.codes) > BCK_KEPT_CODES && return nothing
+    length(shared.sources) > BCK_KEPT_SOURCES && empty!(shared.sources)
+    length(shared.callees) + length(shared.codes) + length(shared.catches) + length(shared.metas) > BCK_KEPT_CODES && return nothing
     @atomic :release BCK_KEPT.shared = shared
     return nothing
 end

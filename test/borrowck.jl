@@ -843,9 +843,9 @@ end
     for n in (1, 62, 63, 100, 249, 250, 251)
         @test small_(n, 10000) == sum(2.0:10001.0)
         a = @allocated small_(n, 10000)
-        g = Base.gc_num().pause
-        small_(n, 10000)
-        500 < 8n <= 2000 && get(ENV, "JULIA_GC_POISON_RELEASED", "0") == "0" && @test Base.gc_num().pause == g
+        # (The objects of the arrays are not released, and lead to a collection in about one of 50 of these calls)
+        pauses() = (g = Base.gc_num().pause; small_(n, 10000); Base.gc_num().pause - g)
+        500 < 8n <= 2000 && get(ENV, "JULIA_GC_POISON_RELEASED", "0") == "0" && @test minimum(_ -> pauses(), 1:3) == 0
     end
 end
 
@@ -3769,6 +3769,20 @@ end
         println(hints(g) > 0, " ", g(1000))
         """)
     @test out == ["true 1.0 true", "BorrowCheckError", "true 2.0"]
+    # What was read from the source of a method stays when the world changes, but a new method with the same types has a source of its own
+    out = run_("""
+        @own v=:mut touch!(v::Vector{Float64}) = (v[1] = 1.0; nothing)
+        @borrowck h1(n::Int) = (a = zeros(n); touch!(a); a[1])
+        println(hints(h1) > 0, " ", h1(1000), " ", length(BC.BCK_KEPT.shared.sources) > 0)
+        n = length(BC.BCK_KEPT.shared.sources)
+        @own v=:move touch!(v::Vector{Float64}) = (v[1] = 3.0; nothing)
+        println(try; h1(1000); catch e; nameof(typeof(e)); end)
+        @borrowck h2(n::Int) = (a = zeros(n); a[1])
+        println(h2(1000), " ", length(BC.BCK_KEPT.shared.sources) >= n)
+        touch!(v::Vector{Float64}) = (v[1] = 4.0; nothing)
+        println(try; h1(1000); catch e; nameof(typeof(e)); end)
+        """)
+    @test out == ["true 1.0 true", "BorrowCheckError", "0.0 true", "4.0"]
     # The hints do not depend on what was compiled before, also when a callee is inlined that has callees itself
     code = """
         @own out=:mut function low!(out::Vector{Float64}, v::Vector{Float64})
@@ -3803,6 +3817,53 @@ end
         println(length(s.callees), " ", all(x -> length(x[4]) < 15, values(s.callees)))
         """)
     @test out == ["$n true"]
+    # The same for methods that do not call each other, and only share functions of Base
+    for order in ("(g1, g2)", "(g2, g1)")
+        out = run_("""
+            @borrowck g1(n::Int) = (a = fill(Item(2.0), n); a[n])
+            @borrowck g2(n::Int) = (a = fill(Item(2.0), n); a[1])
+            for f in $order; precompile(f, (Int,)); end
+            println(hints(g1) > 0, " ", hints(g2) > 0, " ", length(BC.BCK_KEPT.shared.catches) > 0)
+            @noinline Base.fill!(a::Vector{Item}, x::Item) = (push!(KEPT, a); for i in eachindex(a); a[i] = x; end; a)
+            g1(1000); g2(1000)
+            others = [fill(0.5, 1000) for _ = 1:10]
+            println(length(KEPT), " ", sum(x -> x.x, KEPT[1]), " ", sum(x -> x.x, KEPT[2]))
+            """)
+        @test out == ["true true true", "2 2000.0 2000.0"]
+    end
+end
+
+# The search for handlers: an answer that is kept is the same as a new one, with the same edges, unless it was about a method of this program
+@testset "kept answers about handlers" begin
+    code = """
+        const BC = Base.Compiler
+        struct Printed; v::Vector{Int}; end
+        Base.show(io::IO, x::Printed) = (try; error(x); catch; end; print(io, "P"))
+        W = Base.get_world_counter()
+        function edges(record)
+            found, seen, todo = Set{Any}(), Base.IdSet{Any}(), Any[record]
+            while !isempty(todo)
+                r = pop!(todo)
+                r in seen && continue
+                push!(seen, r); append!(todo, r.uses); union!(found, r.edges)
+            end
+            return found
+        end
+        new(shared) = BC.BckProgram(BC.BorrowInterpreter(shared), shared)
+        ask(p, T, given) = (BC.bck_catches(p, T, given), edges(p.record[]))
+        for T in (Tuple{typeof(zeros),Type{Float64},Int}, Tuple{typeof(sort!),Vector{Int}}, Tuple{typeof(push!),Vector{Any},Vector{Int}}, Tuple{typeof(string),Printed},
+                  Tuple{typeof(print),IOBuffer,Vector{Int}}, Tuple{typeof(map),typeof(sin),Vector{Float64}}, Tuple{typeof(Base.unlock),ReentrantLock}),
+            given in (BC.GIVEN_REFUSED, BC.GIVEN_CHECKED, BC.GIVEN_KNOWN, BC.GIVEN_FOLLOWED)
+            shared = BC.BckShared(W)
+            first_ = ask(new(shared), T, given)
+            n = length(shared.catches)
+            again = ask(new(shared), T, given)
+            alone = ask(new(BC.BckShared(W)), T, given)
+            (first_ == again == alone) || println("differs: ", T, " ", given)
+            n == 1 || given === BC.GIVEN_KNOWN && T === Tuple{typeof(string),Printed} || println("not kept: ", T, " ", given)
+        end
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == ""
 end
 
 # Who calls a method of Base did not ask for the checker, so it never throws, even if it is rejected

@@ -815,10 +815,11 @@ entry points, and the methods in `base/borrowck_precompile.jl` are checked while
 by dynamic dispatch. It runs in the world of the rest of the compiler, so definitions in packages do not invalidate it. The first annotated
 method in a process therefore costs no more than the others: a few milliseconds at most for a small method.
 
-Compiling with annotations takes about twice as long as without for the workloads in `test/borrowck/perf` together. The time grows with
-the size of the program: 160 annotated methods that call each other took 0.6 s, and 0.1 s without annotations. For that, what was found
+Compiling with annotations takes about 1.6 times as long as without for the workloads in `test/borrowck/perf` together. The time grows with
+the size of the program: 160 annotated methods that call each other took 0.4 s, and 0.08 s without annotations. For that, what was found
 out about one method is kept for the next one (`BckShared`): the signatures of accepted callees, the results of inference, and why calls
-in Base were refused. It is good for one world only, so any new definition starts from nothing. Each result has a record of the method
+in Base were refused or may catch an exception. It is good for one world only, so any new definition starts from nothing. (What was
+read from the source of a method stays, as that never changes.) Each result has a record of the method
 table lookups that it rests on, and whoever uses it takes over its edges, so a later method invalidates the same code as if everything had
 been found out again. Both checkers of `check_program` take about 5 ms for each method.
 

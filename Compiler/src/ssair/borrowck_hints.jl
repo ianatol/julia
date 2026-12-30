@@ -177,15 +177,30 @@ const GIVEN_FOLLOWED = 0x03 # for trusted functions of users: their code is sear
 
 # May a handler in one of the functions with the signature `tt`, or in what they call, keep an exception that refers to an argument
 # or the result?
+#
+# The search is long, and all methods of a program ask for the same functions of Base. So the answer is kept for the next method, with a record of
+# the edges that it relies on. But not if a method of others was looked up in `prog`: this answer is only for this program.
 function bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
     key = Tuple{Val{given},tt}
     r = get(prog.bykey, key, nothing)
     r === nothing || return r::Bool
-    r = _bck_catches(prog, tt, given)
-    prog.bykey[key] = r
-    return r
+    known = prog.shared.catches
+    kept = get(known, key, nothing)
+    if kept === nothing
+        caller, record = prog.record[], BckRecord()
+        prog.record[] = record
+        asked = RefValue{Bool}(false)
+        r = _bck_catches(prog, tt, given, asked)
+        prog.record[] = caller
+        asked[] || (known[key] = Core.svec(r, record))
+    else
+        r, record = kept::SimpleVector
+    end
+    bck_use!(prog, record::BckRecord)
+    return prog.bykey[key] = r::Bool
 end
-function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
+# Sets `asked` if the answer depends on what `prog` knows about its methods
+function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::RefValue{Bool})
     interp = prog.interp
     # This is a reason for refusals in all callers, which name only the function that they call
     function why_all(why::String, @nospecialize where_)
@@ -231,6 +246,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
         if !bck_is_base(m) && given !== GIVEN_FOLLOWED
             given === GIVEN_CHECKED && continue
             given === GIVEN_KNOWN || return why_all("a method of others", mi)
+            asked[] = true
             byrole = bck_byrole(prog, mi)
             byrole === nothing && return why_all("a method of others", mi)
             for fn in values(byrole::IdDict{Any,Any})
@@ -299,7 +315,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8)
     return false
 end
 function bck_has_handler(prog::BckProgram, m::Method, mi::MethodInstance)
-    src = isdefined(m, :generator) ? retrieve_code_info(mi, get_inference_world(prog.interp)) : isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    src = isdefined(m, :generator) ? retrieve_code_info(mi, get_inference_world(prog.interp)) : bck_source(prog, m)
     return Base.any(s -> isa(s, EnterNode) && s.catch_dest != 0, (src::CodeInfo).code)
 end
 
@@ -314,7 +330,7 @@ const BCK_FOREIGN_NO_HANDLER = Symbol[:memmove, :memcpy, :memset, :memcmp, :memc
 # is not known are a reason, and otherwise only a handler after which the method can return.
 function bck_method_handlers(prog::BckProgram, m::Method, mi::MethodInstance, strict::Bool)
     src = isdefined(m, :generator) ? retrieve_code_info(mi, get_inference_world(prog.interp)) :
-        !isdefined(m, :source) ? nothing : isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+        !isdefined(m, :source) ? nothing : bck_source(prog, m)
     isa(src, CodeInfo) || return "it has no Julia code"
     code = src.code
     for s in code
@@ -360,7 +376,7 @@ end
 # refer to an object of one of these types, constant or not, the current task, and the scope for scoped values.
 function bck_uses_context(prog::BckProgram, m::Method, mi::MethodInstance, @nospecialize(edges), held::Vector{Any})
     world = get_inference_world(prog.interp)
-    src = isdefined(m, :generator) ? retrieve_code_info(mi, world) : isa(m.source, CodeInfo) ? m.source : _uncompressed_ir(m)
+    src = isdefined(m, :generator) ? retrieve_code_info(mi, world) : bck_source(prog, m)
     isa(src, CodeInfo) || return true
     unknown = false
     for x in src.code
