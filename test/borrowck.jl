@@ -1036,7 +1036,7 @@ global VALIDATOR_KEEPS = nothing
             return s
         end
         @test f4(1000, 10) == 45
-        @test freed(f4, 1000, 10) <= 1
+        @test freed(f4, 1000, 10) <= 2 # initial v after `all_` dies plus the unused final `step_(v)` at loop exit
         # the way out of a loop, and an operand that a branch keeps
         @borrowck function f5(n::Int, k::Int)
             r = zeros(n)
@@ -3658,7 +3658,7 @@ end
 @testset "hints call only builtin functions" begin
     known = Symbol[:jl_gc_release_memory, :jl_gc_free_inline_memory, :jl_gc_finalize_recent]
     n = 0
-    for f in (Base._release_hint, Base._release_large_hint, Base._growth_hint, Base._finalize_hint), m in methods(f)
+    for f in (Base._release_hint, Base._release_large_hint, Base._growth_hint, Base._dict_growth_hint, Base._finalize_hint), m in methods(f)
         code = Base.uncompressed_ir(m).code
         for stmt in code
             Meta.isexpr(stmt, :(=)) && (stmt = stmt.args[2])
@@ -4047,3 +4047,241 @@ end
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no --compile=min -e $code_min`) == "refused [:setup]"
 end
+
+@testset "early-free optimizations" begin
+    function measure_freed(f, args...)
+        f(args...) # warmup
+        GC.gc()
+        GC.enable(false)
+        a = Base.gc_num()
+        r = f(args...)
+        b = Base.gc_num()
+        GC.enable(true)
+        return r, Int(b.freecall - a.freecall), Int(b.malloc - a.malloc)
+    end
+
+    # Dict and Set growth + death early frees (including String keys)
+    @borrowck function opt_dict_int(n::Int)
+        d = Dict{Int,Int}()
+        for i in 1:n
+            d[i] = i * 3
+        end
+        s = 0
+        for i in 1:n
+            s += d[i]
+        end
+        return s
+    end
+    r, fc, mc = measure_freed(opt_dict_int, 2000)
+    @test r == 3 * sum(1:2000)
+    @test mc > 0 && fc == mc
+
+    @borrowck function opt_dict_str(words::Vector{String})
+        d = Dict{String,Int}()
+        for w in words
+            d[w] = get(d, w, 0) + 1
+        end
+        return length(d)
+    end
+    words = ["k$(mod(i * 2654435761, 1200))" for i in 1:2500]
+    r, fc, mc = measure_freed(opt_dict_str, words)
+    @test r == length(Set(words))
+    @test mc > 0 && fc == mc
+
+    @borrowck function opt_set_int(n::Int)
+        s = Set{Int}()
+        for i in 1:n
+            push!(s, mod(i * 2654435761, n))
+        end
+        return length(s)
+    end
+    r, fc, mc = measure_freed(opt_set_int, 2000)
+    @test r > 0 && mc > 0 && fc == mc
+
+    # Soundness boundary: Dict{Int,Any} / Dict{Int,Vector{Int}} are never safe for _dict_growth_hint
+    @test BC.bck_is_safe_grown_container(Dict{Int,Int})
+    @test BC.bck_is_safe_grown_container(Dict{String,Int})
+    @test BC.bck_is_safe_grown_container(Set{String})
+    @test !BC.bck_is_safe_grown_container(Dict{Int,Any})
+    @test !BC.bck_is_safe_grown_container(Dict{Int,Vector{Int}})
+    @test !BC.bck_is_safe_grown_container(Set{Any})
+    function bad_dict_growth(n::Int)
+        d = Dict{Int,Any}()
+        d[1] = d.slots
+        sl, ks, vs = d.slots, d.keys, d.vals
+        sizehint!(d, n)
+        Base._dict_growth_hint(1, sl, ks, vs, d)
+        return length(d[1]::Memory{UInt8})
+    end
+    @test BC.bck_validate_hints(only(Base.code_ircode(bad_dict_growth, (Int,)))[1])[1] != 0
+
+    # Multi-arg println (> 3 args) unfolds cleanly in bck_catches without false refusal
+    let prog = BC.BckProgram(BC.NativeInterpreter(Base.get_world_counter()))
+        @test BC.bck_catches(prog, Tuple{typeof(println),IOBuffer,Int,Char,Int,Char,String,Int}, BC.GIVEN_KNOWN) === false
+    end
+
+    # Reference-bearing plain-element vectors (String, SubString) and isbitsunion (Union{Float64,Missing})
+    @borrowck function opt_vec_strings(n::Int)
+        v = Vector{String}(undef, n)
+        for i in 1:n
+            v[i] = "x"
+        end
+        return length(v)
+    end
+    r, fc, mc = measure_freed(opt_vec_strings, 1000)
+    @test r == 1000 && mc == 1 && fc == 1
+
+    @borrowck function opt_union_missing(n::Int)
+        v = Vector{Union{Float64,Missing}}(undef, n)
+        for i in 1:n
+            v[i] = isodd(i) ? Float64(i) : missing
+        end
+        s = 0.0
+        for x in v
+            x === missing || (s += x)
+        end
+        return s
+    end
+    r, fc, mc = measure_freed(opt_union_missing, 1000)
+    @test r == sum(Float64(i) for i in 1:1000 if isodd(i)) && mc == 1 && fc == 1
+
+    # NamedTuple, Pair, RefValue, Some buffer fields + single-field inline pool frees
+    @borrowck opt_make_nt(n::Int) = (; a=fill(1.0, n), b=fill(2.0, n))
+    @borrowck opt_nt(n::Int) = (nt = opt_make_nt(n); sum(nt.a) + sum(nt.b))
+    r, fc, mc = measure_freed(opt_nt, 1000)
+    @test r == 3000.0 && mc == 2 && fc == 2
+
+    @borrowck opt_make_pair(n::Int) = fill(1.0, n) => fill(3.0, n)
+    @borrowck opt_pair(n::Int) = (p = opt_make_pair(n); sum(p.first) + sum(p.second))
+    r, fc, mc = measure_freed(opt_pair, 1000)
+    @test r == 4000.0 && mc == 2 && fc == 2
+
+    @borrowck opt_ref_some(n::Int) = (rv = Ref(fill(1.0, n)); sv = Some(fill(2.0, n)); sum(rv[]) + sum(something(sv)))
+    r, fc, mc = measure_freed(opt_ref_some, 1000)
+    @test r == 3000.0 && mc == 2 && fc == 2
+
+    struct SingleBufBox; v::Vector{Float64}; end
+    @borrowck function opt_single_field_inline(n::Int)
+        s = 0.0
+        for i in 1:n
+            b = SingleBufBox(Vector{Float64}(undef, 128))
+            b.v[1] = Float64(i)
+            s += b.v[1]
+        end
+        return s
+    end
+    ir_sf = only(Base.code_ircode(opt_single_field_inline, (Int,)))[1]
+    @test any(BC.bck_is_cell_free, ir_sf.stmts.stmt)
+    @test opt_single_field_inline(200) == sum(1.0:200.0)
+
+    # Drained worklist (pop! / empty! using memoryrefunset!) releases backing Memory despite length == 0
+    @borrowck function opt_worklist_drain(n::Int)
+        q = Int[]
+        for i in 1:n
+            push!(q, i)
+        end
+        s = 0
+        while !isempty(q)
+            s += pop!(q)
+        end
+        return s
+    end
+    r, fc, mc = measure_freed(opt_worklist_drain, 2000)
+    @test r == sum(1:2000) && mc > 0 && fc == mc
+
+    # Loop-carried temporary: final iteration freed via conditional loop-exit edge split + multi-arg eachindex
+    @borrowck function opt_step_vec(v::Vector{Float64})
+        out = similar(v)
+        for i in eachindex(v, out)
+            out[i] = v[i] + 1.0
+        end
+        return out
+    end
+    @borrowck function opt_loop_last(n::Int)
+        v = fill(1.0, n)
+        acc = 0.0
+        for _ in 1:4
+            v = opt_step_vec(v)
+            acc += v[1]
+        end
+        return acc
+    end
+    r, fc, mc = measure_freed(opt_loop_last, 1000)
+    @test r == 2.0 + 3.0 + 4.0 + 5.0 && mc == 5 && fc == 5
+
+    # Unannotated Base methods: sortperm!, unique, unique!, union, intersect, setdiff, symdiff, split
+    v_flt = [Float64(mod(i * 2654435761, 10_000)) for i in 1:10_000]
+    p_buf = Vector{Int}(undef, length(v_flt))
+    _, fc, mc = measure_freed(sortperm!, p_buf, v_flt)
+    @test issorted(v_flt[p_buf]) && mc >= 1 && fc >= 1
+
+    v_int1 = [mod(i * 2654435761, 5_000) for i in 1:10_000]
+    v_int2 = [mod(i * 1597334677, 5_000) + 2_500 for i in 1:10_000]
+    u_res, fc, mc = measure_freed(unique, v_int1)
+    @test u_res == invoke(unique, Tuple{Any}, v_int1) && mc > 1 && fc == mc - 1
+
+    v_copy = copy(v_int1)
+    u_in, fc, mc = measure_freed(unique!, v_copy)
+    @test u_in === v_copy && u_in == u_res && mc > 0 && fc == mc
+
+    un_res, fc, mc = measure_freed(union, v_int1, v_int2)
+    @test un_res == invoke(union, Tuple{Any,Any}, v_int1, v_int2) && mc > 1 && fc == mc - 1
+
+    in_res, fc, mc = measure_freed(intersect, v_int1, v_int2)
+    @test in_res == invoke(intersect, Tuple{Any,Any}, v_int1, v_int2) && mc > 1 && fc == mc - 1
+
+    sd_res, fc, mc = measure_freed(setdiff, v_int1, v_int2)
+    @test sd_res == invoke(setdiff, Tuple{Any,Any}, v_int1, v_int2) && mc > 1 && fc == mc - 1
+
+    sym_res, fc, mc = measure_freed(symdiff, v_int1, v_int2)
+    @test sym_res == invoke(symdiff, Tuple{Any,Any}, v_int1, v_int2) && mc > 1 && fc == mc - 1
+
+    txt = join(["$i,a$(i%20),b" for i in 1:2_000], '\n')
+    sp_res, fc, mc = measure_freed(split, txt, '\n')
+    @test length(sp_res) == 2_000 && mc > 1 && fc == mc - 1
+
+    # Edge-case semantic checks (-0.0, NaN, empty, duplicates, dims)
+    @test isequal(unique([0.0, -0.0, NaN, NaN, 1.0]), [0.0, -0.0, NaN, 1.0])
+    @test isequal(setdiff([0.0, -0.0, 1.0, 1.0], [0.0]), [-0.0, 1.0])
+    @test isequal(intersect([1, 2, 1, 3], [3, 1, 1]), [1, 3])
+    @test isequal(symdiff([1, 2, 1, 3], [2, 4, 4]), [1, 3, 4])
+    @test unique([1 2; 1 2]; dims=1) == [1 2]
+    @test unique!(Int[]) == Int[]
+    @test unique!([1, 1, 2, 3, 3]) == [1, 2, 3]
+
+    # Poison run verifying zero UAF or double-free across all new early-free paths
+    code_poison = """
+        using Base: @borrowck
+        @borrowck function run_all(n::Int)
+            d = Dict{String,Int}()
+            for i in 1:n; d["k\$i"] = i; end
+            s = Set{Int}()
+            for i in 1:n; push!(s, i % 500); end
+            io = IOBuffer()
+            for i in 1:200; println(io, i, ',', i + 1, ',', "abc", ',', Float64(i)); end
+            txt = String(take!(io))
+            lines = split(txt, '\\n')
+            um = Vector{Union{Float64,Missing}}(undef, n)
+            for i in 1:n; um[i] = isodd(i) ? Float64(i) : missing; end
+            q = Int[]
+            for i in 1:n; push!(q, i); end
+            qsum = 0
+            while !isempty(q); qsum += pop!(q); end
+            v = fill(1.0, n)
+            for _ in 1:3
+                w = similar(v)
+                for i in eachindex(v, w); w[i] = v[i] + 1.0; end
+                v = w
+            end
+            a = [mod(i * 17, 600) for i in 1:n]
+            b = [mod(i * 31, 600) + 300 for i in 1:n]
+            p = sortperm(Float64.(a))
+            return length(d) + length(s) + length(lines) + qsum + Int(v[1]) +
+                   length(unique(a)) + length(union(a, b)) + length(intersect(a, b)) +
+                   length(setdiff(a, b)) + length(symdiff(a, b)) + length(p)
+        end
+        println(run_all(1200) > 0)
+        """
+    @test readchomp(addenv(`$(Base.julia_cmd()) --startup-file=no -e $code_poison`, "JULIA_GC_POISON_RELEASED" => "1")) == "true"
+end
+

@@ -396,10 +396,11 @@ let getfield = GlobalRef(Core, :getfield), size_of = GlobalRef(Core, :sizeof), l
         # it could have removed. `elsz` is the size of an element, which the compiler knows.
         for (N, len) in ((1, :($getfield($getfield(a, :size), 1))),
                          (2, :($times($getfield($getfield(a, :size), 1), $getfield($getfield(a, :size), 2)))))
+            thresh = f === :_release_hint ? 500 : 2000
             @eval function $f(id::Int, a::Array{<:Any,$N}, elsz::Int)
                 @inline
                 size = $times($len, elsz)
-                if $less(500, size)
+                if $less($thresh, size)
                     m = $buffer
                     $release
                 end
@@ -407,14 +408,38 @@ let getfield = GlobalRef(Core, :getfield), size_of = GlobalRef(Core, :sizeof), l
             end
         end
     end
-    # After a call that may have given the array `a` another buffer than `m`. That `a` is an operand tells the check of the
+    # After a call that may have given `a` another buffer than `m`. That `a` is an operand tells the check of the
     # optimized code which kind of hint this is.
+    release_grown = quote
+        size = $size_of(m)
+        if $less(2000, size)
+            $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id, :a))
+        elseif $less(500, size)
+            $(Expr(:foreigncall, QuoteNode(:jl_gc_free_inline_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id, :a))
+        end
+    end
     @eval function _growth_hint(id::Int, m::Memory, a::Array)
         @inline
         # In this order LLVM can remove both for the path on which the array did not grow, if that is inlined.
         if $egal(m, $buffer)
-        elseif $less(2000, $size_of(m))
-            $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), :m, :m, :id, :a))
+        else
+            $release_grown
+        end
+        return nothing
+    end
+    # After a call that may have rehashed a `Dict` or `Set`, releasing its old `slots`, `keys`, and `vals` buffers.
+    release_dict_buf(sym) = quote
+        if $less(2000, $size_of($sym))
+            $(Expr(:foreigncall, QuoteNode(:jl_gc_release_memory), Cint, Core.svec(Any), 0, QuoteNode(:ccall), sym, sym, :id, :a))
+        end
+    end
+    @eval function _dict_growth_hint(id::Int, slots::Memory{UInt8}, keys::Memory, vals::Memory, a::Dict)
+        @inline
+        if $egal(slots, $getfield(a, :slots))
+        else
+            $(release_dict_buf(:slots))
+            $(release_dict_buf(:keys))
+            $(release_dict_buf(:vals))
         end
         return nothing
     end
@@ -553,6 +578,9 @@ const _BIndex = Union{Int,CartesianIndex}
 # Annotated methods of Base itself, see the end of this file
 const _BSortPlain = Union{BitInteger,IEEEFloat,Char}
 const _BSortOrder = Union{Order.ForwardOrdering,Order.ReverseOrdering{Order.ForwardOrdering}}
+const _BSortDefault = Union{Sort.DefaultStable,Sort.DefaultUnstable}
+const _BSortPerm = Order.Perm{<:_BSortOrder,<:Vector{<:_BSortPlain}}
+const _BSplitDelim = Union{_BStr,Fix2{typeof(isequal),Char},typeof(isspace)}
 
 function _borrowck_table!()
     Compiler.eval(:(empty!(BCK_TRUSTED); empty!(BCK_SPECIAL); empty!(BCK_SYNC); empty!(BCK_FINALIZED); empty!(BCK_GUARDED); empty!(BCK_SHRINK);
@@ -572,6 +600,7 @@ function _borrowck_table!()
     for f in (length, size, axes, isempty, eachindex, firstindex, lastindex, ndims, keys, LinearIndices, CartesianIndices, eltype)
         f isa Type ? t(f, Tuple{Type{f},_BArr}, (b,), :fresh, "reads the size") : t(f, Tuple{_BArr}, (b,), :fresh, "reads the size")
     end
+    t(eachindex, Tuple{_BArr,Vararg{_BArr}}, (b,), :fresh, "reads the sizes")
     t(size, Tuple{_BArr,Int}, (b,), :fresh, "reads the size")
     t(axes, Tuple{_BArr,Int}, (b,), :fresh, "reads the size")
     t(lastindex, Tuple{_BArr,Int}, (b,), :fresh, "reads the size")
@@ -690,6 +719,7 @@ function _borrowck_table!()
     t(delete!, Tuple{Dict{K},K} where {K<:_BKey}, (m, b), 1, "removes a key")
     t(pop!, Tuple{Dict{K},K} where {K<:_BKey}, (m, b), 1, "removes a key and returns the value")
     t(empty!, Tuple{D}, (m,), 1, "removes all keys")
+    t(sizehint!, Tuple{Union{D,Set{<:_BKey}},Int}, (m, b), 1, "may reallocate the table")
     t(copy, Tuple{D}, (b,), -1, "copies the table")
     t(iterate, Tuple{Union{D,KeySet{<:_BKey,<:Dict},ValueIterator{<:Dict{<:_BKey}}},Vararg{Int}}, (b,), 1, "finds the next entry, with checks")
     t(length, Tuple{Union{KeySet{<:_BKey,<:Dict},ValueIterator{<:Dict{<:_BKey}}}}, (b,), :fresh, "reads the size")
@@ -699,7 +729,12 @@ function _borrowck_table!()
     t(push!, Tuple{Set{K},K} where {K<:_BKey}, (m, b), 1, "adds a key")
     t(delete!, Tuple{Set{K},K} where {K<:_BKey}, (m, b), 1, "removes a key")
     t(in, Tuple{_BKey,Set{<:_BKey}}, (b, b), :fresh, "looks up a key")
+    t(in!, Tuple{_BKey,Set{<:_BKey}}, (b, m), :fresh, "checks and adds a key")
     t(iterate, Tuple{Set{<:_BKey},Vararg{Int}}, (b,), 1, "finds the next element, with checks")
+    for f in (union, intersect, setdiff, symdiff)
+        t(f, Tuple{Vector{K},Vector{K}} where {K<:_BKey}, (b, b), :fresh, "allocates a vector using Base hashing and equality")
+    end
+    t(unique!, Tuple{Vector{K}} where {K<:_BKey}, (m,), 1, "removes duplicates in place using Base hashing and equality")
 
     # characters
     for f in (isspace, isletter, isdigit, isnumeric, isuppercase, islowercase, ispunct, isprint, iscntrl, isxdigit, isascii,
@@ -879,6 +914,7 @@ function _borrowck_table!()
     end
 
     t(Sort.sort_scratch!, Tuple{Vector{<:_BSortPlain},_BSortOrder}, (m, b), :fresh, "permutes elements, and returns the scratch space, which nobody else has")
+    t(Sort.sort_scratch!, Tuple{Vector{<:_BSortPlain},_BSortDefault,_BSortPerm}, (m, b, b), :fresh, "permutes indices by a borrowed vector, and returns the scratch space, which nobody else has")
 
     append!(Compiler.BCK_TASK_SETUP, Any[Threads._spawn_set_thrpool, istaskstarted, istaskdone, istaskfailed])
     Compiler.BCK_GUARD[] = _borrowck_guard
@@ -917,13 +953,113 @@ _borrowck_table!()
 # Annotated methods of Base #
 #############################
 
-# For larger vectors, `sort!` needs scratch space, often as much as the vector has. It is no longer used when `sort!` returns, so it is released there. Only for elements and
-# orders for which all code that runs is that of Base. If somebody else has defined methods for them, then the table above does not hold, and nothing is released.
+# For larger vectors, `sort!` and `sortperm!` need scratch space, often as much as the vector has. It is no longer used when they return, so it is released there.
+# Only for elements and orders for which all code that runs is that of Base. If somebody else has defined methods for them, then the table above does not hold, and nothing is released.
 const _bsort_scratch! = Sort.sort_scratch!
-const _BSortDefault = Union{Sort.DefaultStable,Sort.DefaultUnstable}
 @noinline Sort.sort_scratch!(v::Vector{<:_BSortPlain}, o::_BSortOrder) = Sort._sort!(v, Sort.DEFAULT_UNSTABLE, o, (; scratch=nothing))
+@noinline Sort.sort_scratch!(v::Vector{<:_BSortPlain}, a::_BSortDefault, o::_BSortPerm) = Sort._sort!(v, a, o, (; scratch=nothing))
 @noinline @own v=:mut function Sort.sort_vector!(v::Vector{<:_BSortPlain}, ::_BSortDefault, o::_BSortOrder, ::Nothing)
     scratch = _bsort_scratch!(v, o)
     scratch isa Vector && donotdelete(scratch)  # it is released after its last use
     return nothing
+end
+@noinline @own v=:mut function Sort.sort_vector!(v::Vector{<:_BSortPlain}, a::_BSortDefault, o::_BSortPerm, ::Nothing)
+    scratch = _bsort_scratch!(v, a, o)
+    scratch isa Vector && donotdelete(scratch)  # it is released after its last use
+    return nothing
+end
+
+# `unique`, `unique!`, `union`, `intersect`, `setdiff`, `symdiff`, and `split` on Base types allocate temporary
+# `Set` tables and grow output vectors. Annotating them releases temporary hash-table buffers (both on rehash
+# and on exit) and old output buffers immediately.
+@borrowck function _unique_dims(v::Array{T}, ::Colon) where {T<:_BKey}
+    out = Vector{T}()
+    seen = Set{T}()
+    for x in v
+        !in!(x, seen) && push!(out, x)
+    end
+    return out
+end
+
+@own v=:mut ret=:v function _unique!(v::Vector{T}) where {T<:_BKey}
+    seen = Set{T}()
+    idx = firstindex(v)
+    for x in v
+        if !in!(x, seen)
+            v[idx] = x
+            idx += 1
+        end
+    end
+    resize!(v, idx - firstindex(v))
+    return v
+end
+
+@borrowck function union(a::Vector{T}, b::Vector{T}) where {T<:_BKey}
+    out = Vector{T}()
+    seen = Set{T}()
+    for x in a
+        !in!(x, seen) && push!(out, x)
+    end
+    for x in b
+        !in!(x, seen) && push!(out, x)
+    end
+    return out
+end
+
+@borrowck function intersect(a::Vector{T}, b::Vector{T}) where {T<:_BKey}
+    keep = Set{T}()
+    sizehint!(keep, length(b))
+    for x in b
+        push!(keep, x)
+    end
+    out = Vector{T}()
+    for x in a
+        if x in keep
+            delete!(keep, x)
+            push!(out, x)
+        end
+    end
+    return out
+end
+
+@borrowck function setdiff(a::Vector{T}, b::Vector{T}) where {T<:_BKey}
+    excl = Set{T}()
+    sizehint!(excl, length(b))
+    for x in b
+        push!(excl, x)
+    end
+    out = Vector{T}()
+    for x in a
+        !in!(x, excl) && push!(out, x)
+    end
+    return out
+end
+
+@borrowck function symdiff(a::Vector{T}, b::Vector{T}) where {T<:_BKey}
+    in_a = Set{T}()
+    sizehint!(in_a, length(a))
+    for x in a
+        push!(in_a, x)
+    end
+    in_b = Set{T}()
+    sizehint!(in_b, length(b))
+    for x in b
+        push!(in_b, x)
+    end
+    out = Vector{T}()
+    for x in a
+        !in!(x, in_b) && push!(out, x)
+    end
+    for x in b
+        !in!(x, in_a) && push!(out, x)
+    end
+    return out
+end
+
+@borrowck function _collect(::UnitRange{Int}, itr::SplitIterator{<:_BStr,<:_BSplitDelim}, ::HasEltype, ::SizeUnknown)
+    a = Vector{SubString{String}}()
+    for x in itr
+        push!(a, x)
+    end
+    return a
 end
