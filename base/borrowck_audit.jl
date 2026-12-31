@@ -703,7 +703,7 @@ audit(id = 15, stage = 1, mod = :Base, name = :rethrow, file = "error.jl", line 
 
 # The markers of borrowck.jl
 
-audit(id = 16, stage = 1, mod = :Base, name = :move, file = "borrowck.jl", line = 197,
+audit(id = 16, stage = 1, mod = :Base, name = :move, file = "borrowck.jl", line = 181,
       types = Tuple{typeof(Base.move), Any},
       lowering = :move, modes = (:move,), ret = :new, premises = (),
       claim = "returns x itself and does nothing else. Nothing is copied, changed, finalized or released, so everything that could be reached from x can be reached from the result, and the caller has given up the whole region of x",
@@ -719,7 +719,7 @@ audit(id = 16, stage = 1, mod = :Base, name = :move, file = "borrowck.jl", line 
       env = (),
       by = "reader one, automated", second = "independent reader, automated")
 
-audit(id = 17, stage = 1, mod = :Base, name = :drop!, file = "borrowck.jl", line = 209,
+audit(id = 17, stage = 1, mod = :Base, name = :drop!, file = "borrowck.jl", line = 193,
       types = Tuple{typeof(Base.drop!), Any},
       lowering = :release, modes = (:move,), ret = :none, premises = (),
       claim = "does nothing and returns nothing. It frees no memory and runs no finalizer, so a reference to x that somebody still has stays valid. Giving up the region is only a rule for the caller. An Owned has a method of its own, which is not this one and has no record. An Owned inside of x is not freed here either, but later by its own finalizer",

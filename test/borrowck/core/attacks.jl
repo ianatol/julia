@@ -535,11 +535,24 @@ end
         (var"#A", var"#B"{Int}, var"#C", var"#D"{Int}, E{Int}, var"#G"{Int}, var"#H"{Int}, var"#I"{Int}, var"#J"{Int}, K{Int}, var"#L"{Int}, outer)
     end)
     for T in made[1:11]
-        @test !BCA.account_closure(T) && (T.name.name === Symbol("#B") || !BCA.is_closure_type(T))
+        @test !BCA.account_closure(T) && !BCA.is_closure_type(T)
     end
     for f in invokelatest(made[12], 1)
         @test BCA.is_closure_type(typeof(f)) && BCA.account_closure(typeof(f))
     end
+    # World-age isolation: adding a constructor in a newer world must not affect checks in an older world
+    clo_mod = Core.eval(Module(), quote
+        using Base: @borrowck
+        @borrowck f(n::Int) = (g = x -> x + n; g)
+        (f, typeof(f(1)))
+    end)
+    w1 = Base.get_world_counter()
+    mi_clo = Base.Compiler.specialize_method(Base.Compiler._findsup(Tuple{Core.Typeof(clo_mod[1]),Int}, nothing, w1)[1])
+    @test BCA.accepted(BCA.verdict(w1, mi_clo, core_table()))
+    Core.eval(Module(), :((::Type{$(clo_mod[2])})(x::Int, y::Int) = x + y))
+    @test BCA.accepted(BCA.verdict(w1, mi_clo, core_table()))
+    v2 = BCA.verdict(Base.get_world_counter(), mi_clo, core_table())
+    @test !BCA.accepted(v2) && all(p -> p.kind !== :internal, v2.problems)
 end
 
 # Methods with a record of their own: next to each program that a record is for, one that is outside of its types, modes or premises
@@ -622,6 +635,11 @@ end
                                  "c = [2]; k = K(nothing); h = k.h; if h !== nothing; h.a = c; end; 1"))
         pair(name, "f, (Int,)", P * "@borrowck f(n::Int) = ($wrong)", P * "@borrowck f(n::Int) = ($right)")
     end
+    pair("a string", "f, (String, Int)",
+         "mutable struct HS; s::String; end\n@borrowck f(s::String, n::Int) = (h = HS(\"a\"); for i in 1:n; h.s = s; end; ncodeunits(h.s))",
+         "mutable struct HS; s::String; end\n@borrowck f(s::String, n::Int) = (h = HS(\"a\"); h.s = s; for i in 1:n; end; ncodeunits(h.s))")
+    @test !BCA.needs_no_barrier(String) && !BCA.needs_no_barrier(Memory{Int})
+    @test !BCA.account_silent(String) && !BCA.account_silent(Memory{Int})
     pair("recursion", "f, (Int,)", P * "@own h=:mut c=into(h) g(h::H, c::Vector{Int}, n::Int) = (h.a = c; n < 1 ? 0 : g(h, c, n - 1))\n@borrowck f(n::Int) = (h = H([1]); g(h, [2], n))",
          P * "@own h=:mut c=into(h) g(h::H, c::Vector{Int}, n::Int) = (h.a = [n]; n < 1 ? 0 : g(h, c, n - 1))\n@borrowck f(n::Int) = (h = H([1]); g(h, [2], n))")
     pair("a trusted method", "f, (Int,)", P * "@own h=:mut c=into(h) trusted=because g(h::H, c::Vector{Int}) = (h.a = c; nothing)\n@borrowck f(n::Int) = (h = H([1]); c = [2]; for i in 1:n; g(h, c); end; h.a[1])",

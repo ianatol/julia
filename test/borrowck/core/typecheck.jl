@@ -100,17 +100,31 @@ function again(tc, nd, ir, reads=nd.reads)
 end
 has_value(@nospecialize(s)) = !(s === nothing || s isa Union{Core.GotoNode,Core.GotoIfNot,Core.ReturnNode,Core.EnterNode} || Meta.isexpr(s, (:leave, :meta, :pop_exception, :throw_undef_if_not)))
 form(@nospecialize(s)) = s isa Expr ? s.head : nameof(typeof(s))
+# Independent subtype/const check so `wrong_types` does not rely on `BCT.typecheck_le` (the function under test)
+function ref_const(@nospecialize(t))
+    t isa Core.Const && return t
+    (t === Core.TypeofBottom || t === Type{Union{}}) && return Core.Const(Union{})
+    t isa Core.TypeEgal && return Core.Const(Base.type_parameter(t))
+    t isa DataType && Base.issingletontype(t) && Base.isdefined(t, :instance) && return Core.Const(t.instance)
+    return nothing
+end
+function ref_le(@nospecialize(a), @nospecialize(b))
+    (a === b || a === Union{} || b === Any) && return true
+    b isa Type && return (a isa Core.Const ? a.val isa b : BCT.typecheck_widen(a) <: b)
+    b isa Core.Const && (ca = ref_const(a); return ca !== nothing && ca.val === b.val)
+    return false
+end
 # Types that a statement does not have: those that do not follow from what is confirmed of it
 function wrong_types(@nospecialize(t))
     out = Any[]
     for w in Any[Union{}, Core.Const(:planted), Nothing, Int, String, Core.TypeEgal{Int}, Core.Const(77)]
-        BCT.typecheck_le(t, w) || push!(out, w)
+        ref_le(t, w) || push!(out, w)
     end
-    c = BCT.typecheck_const(t)
+    c = ref_const(t)
     # nearly right: another value of the same type, and a type that is only a part
     c === nothing || c.val isa Bool && push!(out, Core.Const(!c.val))
     for u in Base.uniontypes(BCT.typecheck_widen(t))
-        BCT.typecheck_le(t, u) || push!(out, u)
+        ref_le(t, u) || push!(out, u)
     end
     BCT.typecheck_widen(t) === Bool && c === nothing && push!(out, Core.Const(true), Core.Const(false))
     return out
@@ -419,6 +433,24 @@ end
     @test t isa BCT.KnownFields && t.fields[1] === Int && t.fields[2] === Core.Const(1.5)
 end
 
+@testset "Memory{T} is not a singleton" begin
+    @test BCT.typecheck_const(Memory{Int}) === nothing
+    @test !BCT.typecheck_le(Memory{Int}, Core.Const(Memory{Int}()))
+    tc = new_check()
+    f_mem(r::Base.RefValue{Memory{Int}}) = r[]
+    nd = BCT.typecheck_node!(tc, BCT.TypeKey(exact(f_mem, Base.RefValue{Memory{Int}}), (), true))
+    BCT.typecheck_solve!(tc)
+    @test BCT.typecheck_builtin(tc, getfield, Any[Core.Const(getfield), Memory{Int}, Core.Const(:length)]) === Int
+    @test BCT.typecheck_builtin(tc, ===, Any[Core.Const(===), Memory{Int}, Memory{Int}]) === Bool
+    for i in 1:length(nd.ir.stmts.type)
+        if nd.ir.stmts.type[i] === Memory{Int}
+            nd.ir.stmts.type[i] = Core.Const(Memory{Int}())
+            break
+        end
+    end
+    @test !isempty(BCT.typecheck_faults(nd, true))
+end
+
 @testset "without the other tests" begin
     Core.eval(BCT, quote
         meets(@nospecialize(a), @nospecialize(b), @nospecialize(r)) = true
@@ -457,6 +489,10 @@ end
     for e in EARLIER
         with, without = found[e], earlier(e[3], e[4])
         println(rpad(e[1], 40), with.status, ", without A13: ", without.status)
+        if CC.is_asserts() && e[1] == "GotoNode"
+            @test (e[1], with.status, without.status) == (e[1], :refused, :refused)
+            continue
+        end
         @test (e[1], without.status) == (e[1], :accepted)
         if e[5] === true
             @test (e[1], with.status) == (e[1], :accepted)
