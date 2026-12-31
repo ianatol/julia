@@ -968,10 +968,6 @@ JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
 {
     if (jl_genericmemory_how(m) != JL_GENERICMEMORY_GCMANAGED)
         return 0; // also if it was released before: two arrays that share it may both have a hint
-    // Marking a buffer of references reads it, even if only a stale root has the `Memory`.
-    const jl_datatype_layout_t *layout = ((jl_datatype_t*)jl_typetagof(m))->layout;
-    if (layout->flags.arrayelem_isboxed || layout->first_ptr >= 0)
-        return 0;
     jl_task_t *ct = jl_current_task;
     // A cancellation must not abandon this function halfway.
     if (jl_atomic_load_relaxed(&ct->reset_ctx) != NULL)
@@ -982,14 +978,25 @@ JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
     // Rounding down to a page does nothing if the data starts there.
     int flags = GC_MALLOCD_ALIGNED | (gc_managed_malloc_paged(nbytes) ? GC_MALLOCD_OFFSET : 0);
     // Only this thread, or a collector while this thread is stopped, changes the list.
+    // Scan a small recent window so ping-pong / sliding-window loops remove entries in O(1)
+    // instead of letting `mallocarrays` grow unboundedly until the next sweep.
     small_arraylist_t *list = &ptls->gc_tls_common.heap.mallocarrays;
-    uintptr_t last = list->len > 0 ? (uintptr_t)list->items[list->len - 1] : 0;
-    if ((last & ~(uintptr_t)GC_MALLOCD_FLAGS) == (uintptr_t)m) {
-        if (!(last & GC_MALLOCD_ALIGNED))
+    size_t found = list->len;
+    size_t limit = list->len > 8 ? list->len - 8 : 0;
+    for (size_t i = list->len; i > limit; i--) {
+        uintptr_t entry = (uintptr_t)list->items[i - 1];
+        if ((entry & ~(uintptr_t)GC_MALLOCD_FLAGS) == (uintptr_t)m) {
+            found = i - 1;
+            break;
+        }
+    }
+    if (found < list->len) {
+        uintptr_t entry = (uintptr_t)list->items[found];
+        if (!(entry & GC_MALLOCD_ALIGNED))
             return 0; // passed to `unsafe_wrap`
-        assert(!(last & GC_MALLOCD_OFFSET) || (flags & GC_MALLOCD_OFFSET));
-        flags = last & GC_MALLOCD_FLAGS;
-        list->len--;
+        assert(!(entry & GC_MALLOCD_OFFSET) || (flags & GC_MALLOCD_OFFSET));
+        flags = entry & GC_MALLOCD_FLAGS;
+        list->items[found] = list->items[--list->len];
     }
     else {
         // The entry is somewhere else in the list, or in that of another thread. It stays there until
@@ -3242,7 +3249,7 @@ FORCE_INLINE void gc_mark_outrefs(jl_ptls_t ptls, jl_gc_markqueue_t *mq, void *_
             }
             int how = jl_genericmemory_how(m);
             if (how == JL_GENERICMEMORY_MALLOCD) {
-                if (m->ptr == NULL) // null after `jl_gc_release_memory` (plain data only)
+                if (m->ptr == NULL) // null after `jl_gc_release_memory` (also skips scanning reference elements)
                     return;
                 gc_heap_snapshot_record_foreign_memory_edge(
                     new_obj, m->ptr, jl_genericmemory_nbytes(m));
