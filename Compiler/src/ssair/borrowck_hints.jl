@@ -665,12 +665,12 @@ end
 function bck_can_refer(@nospecialize t)
     t = widenconst(t)
     isa(t, DataType) && isconcretetype(t) || return true
-    bck_is_array(t) && return bck_kind(t.parameters[1]) === BCK_TRACKED
-    (bck_is_memory(t) || bck_is_memoryref(t)) && return bck_kind(t.parameters[2]) === BCK_TRACKED
+    bck_is_array(t) && return bck_kind(t.parameters[1], 1) === BCK_TRACKED || bck_holds_ptr(t.parameters[1])
+    (bck_is_memory(t) || bck_is_memoryref(t)) && return bck_kind(t.parameters[2], 1) === BCK_TRACKED || bck_holds_ptr(t.parameters[2])
     (t === Task || t.name.module === Core && t.name !== Tuple.name) && return true
     for i = 1:fieldcount(t)
         ft = fieldtype(t, i)
-        bck_kind(ft) === BCK_TRACKED && (ismutabletype(t) || bck_can_refer(ft)) && return true
+        (bck_kind(ft, 1) === BCK_TRACKED || bck_holds_ptr(ft)) && (ismutabletype(t) || bck_can_refer(ft)) && return true
     end
     return false
 end
@@ -678,11 +678,33 @@ end
 # Functions of the table give no array the buffer of another one of their arguments. Others can, also below a method that was checked, and their signature says so
 bck_never_links(callee::BckFn) = callee.status === :trusted && callee.mi === nothing
 
-# May a finalizer for an object of type `t` reach something that a hint could free?
+# May a finalizer for (or callable of) type `t` reach something that a hint could free?
 # It may run long after its object died, and in the newest world, where the function may have another method than the one that
 # was checked. So only the type counts here, and not what the finalizer does.
-bck_finalizer_reaches(@nospecialize t) =
-    bck_can_refer(t) || (t = widenconst(t); bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t))
+function bck_finalizer_reaches(@nospecialize(t), seen::Vector{Any}=Any[])
+    t = widenconst(t)
+    t === Bottom && return false
+    t isa TypeVar && return bck_finalizer_reaches(t.ub, seen)
+    t isa Union && return bck_finalizer_reaches(t.a, seen) || bck_finalizer_reaches(t.b, seen)
+    t = unwrap_unionall(t)
+    t isa Union && return bck_finalizer_reaches(t.a, seen) || bck_finalizer_reaches(t.b, seen)
+    t isa Type || return true
+    t <: Type && return false
+    t isa DataType || return true
+    (t === Symbol || t === Module || t <: Builtin) && return false
+    bck_holds_ptr(t) && return true
+    (bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t) || t === Task) && return true
+    isprimitivetype(t) && return false
+    isconcretetype(t) || return true
+    (t.name.module === Core && t.name !== Tuple.name) && return true
+    contains_is(seen, t) && return false
+    length(seen) < 200 || return true
+    push!(seen, t)
+    for i = 1:fieldcount(t)
+        bck_finalizer_reaches(fieldtype(t, i), seen) && return true
+    end
+    return false
+end
 
 # The fields of a new object of type `t`, and of the objects in them, that hold a buffer which can be released
 function bck_buffer_fields(@nospecialize(t), paths::Vector{Vector{Int}}=Vector{Int}[], path::Vector{Int}=Int[])
@@ -1715,7 +1737,7 @@ function bck_leads_to_buffer(@nospecialize(t), depth::Int=0)
     t <: Union{Symbol,Type,Module,Builtin} && return false
     isa(t, Union) && return bck_leads_to_buffer(t.a, depth + 1) || bck_leads_to_buffer(t.b, depth + 1)
     isa(t, DataType) && isconcretetype(t) || return true
-    t <: Ptr && return true
+    (t <: Ptr || t.name === Core.LLVMPtr.body.body.name) && return true
     (issingletontype(t) || isprimitivetype(t)) && return false
     ismutabletype(t) && return true
     for i = 1:fieldcount(t)
@@ -1766,8 +1788,7 @@ that were computed from the header are followed too, because LLVM may load them 
 function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     n = length(ir.stmts)
     na = length(ir.argtypes)
-    isaddr(@nospecialize t) = (t = widenconst(t); t !== Bottom && (bck_kind(t) === BCK_TRACKED || !Base.isempty(uniontypes(t)) &&
-        any(u -> isa(u, DataType) && (u <: Ptr || bck_holds_ptr(u)), uniontypes(unwrap_unionall(t)))))
+    isaddr(@nospecialize t) = (t = widenconst(t); t !== Bottom && (bck_kind(t) === BCK_TRACKED || bck_holds_ptr(t)))
     for i = 1:n
         bck_is_known_statement(ir.stmts[i][:stmt]) || return bck_any_hint(ir, cells), bck_str(BCK_WHY_STATEMENT, ": ", ir.stmts[i][:stmt])
     end
@@ -1956,7 +1977,8 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 bck_join!(R, Int[ext], args)
                 result = Int[ext]
             elseif f === Core.finalizer
-                length(stmt.args) >= 3 && !bck_finalizer_reaches(argextype(stmt.args[3], ir)) || bck_join!(R, Int[kept], args)
+                length(stmt.args) >= 3 && !bck_finalizer_reaches(argextype(stmt.args[2], ir)) &&
+                    !bck_finalizer_reaches(argextype(stmt.args[3], ir)) || bck_join!(R, Int[kept], args)
             elseif isa(f, IntrinsicFunction) ? contains_is(BCK_ARITHMETIC, f) || f === Intrinsics.pointerref :
                     f === Core.getfield || f === memoryrefget || f === memoryrefnew || f === typeassert || f === Core.ifelse ||
                     f === Core.tuple || f === compilerbarrier || f === Core.sizeof || f === memoryrefoffset || f === isdefined ||
@@ -2324,26 +2346,52 @@ end
 
 bck_memory_type(@nospecialize t) = fieldtype(fieldtype(t, :ref), :mem)
 
-# Could a value of this type be a reference to the memory of an array itself, or an address in it?
-function bck_holds_buffer(@nospecialize t)
+# Could a value of this type be (or contain) a reference to the memory of an array itself, another array aliasing it,
+# or an address in it? Plain-element top-level arrays (e.g. `Vector{Int}`) return `false` because `bck_validate_hints`
+# checks same-array identity separately, preserving `_growth_hint` for plain arrays while rejecting aliased containers.
+function bck_holds_buffer(@nospecialize(t), seen::Vector{Any}=Any[], top::Bool=true)
+    t = widenconst(t)
+    t === Bottom && return false
+    isa(t, Union) && return bck_holds_buffer(t.a, seen, top) || bck_holds_buffer(t.b, seen, top)
     isa(t, DataType) && isconcretetype(t) || return true
-    (bck_is_memory(t) || bck_is_memoryref(t) || bck_kind(t) !== BCK_TRACKED) && return true
-    (bck_is_array(t) || ismutabletype(t)) && return false
+    (bck_is_memory(t) || bck_is_memoryref(t) || bck_holds_ptr(t) || bck_kind(t) !== BCK_TRACKED) && return true
+    if bck_is_array(t)
+        top || return true
+        el = t.parameters[1]
+        return bck_kind(el, 1) === BCK_TRACKED || bck_holds_ptr(el)
+    end
+    contains_is(seen, t) && return false
+    length(seen) < 200 || return true
+    push!(seen, t)
     for i = 1:fieldcount(t)
         ft = fieldtype(t, i)
-        bck_kind(ft) === BCK_PLAIN && !bck_holds_ptr(ft) && continue
-        bck_holds_buffer(ft) && return true
+        bck_kind(ft, 1) === BCK_PLAIN && !bck_holds_ptr(ft) && continue
+        bck_holds_buffer(ft, seen, false) && return true
     end
     return false
 end
-bck_holds_ptr(@nospecialize t) = !isa(t, Type) || t !== Bottom
 
-function bck_holds_ptr(t::DataType)
-    t <: Ptr && return true
-    isconcretetype(t) || return false
-    for i = 1:fieldcount(t)
-        ft = fieldtype(t, i)
-        isa(ft, DataType) && (ft <: Ptr || bck_holds_ptr(ft)) && return true
+function bck_holds_ptr(@nospecialize(t), seen::Vector{Any}=Any[])
+    t = widenconst(t)
+    t === Bottom && return false
+    t isa TypeVar && return bck_holds_ptr(t.ub, seen)
+    t isa Union && return bck_holds_ptr(t.a, seen) || bck_holds_ptr(t.b, seen)
+    t = unwrap_unionall(t)
+    t isa Union && return bck_holds_ptr(t.a, seen) || bck_holds_ptr(t.b, seen)
+    t isa Type || return true
+    t <: Type && return false
+    t isa DataType || return true
+    (t === Symbol || t === Module || t <: Builtin) && return false
+    (t.name === Ptr.body.name || t.name === Core.LLVMPtr.body.body.name) && return true
+    isprimitivetype(t) && return false
+    isconcretetype(t) || return true
+    contains_is(seen, t) && return false
+    length(seen) < 200 || return true
+    push!(seen, t)
+    types = (bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t)) ? t.parameters : Base.datatype_fieldtypes(t)
+    for u in types
+        u = Base.unwrapva(u)
+        (isa(u, Type) || isa(u, TypeVar)) && bck_holds_ptr(u, seen) && return true
     end
     return false
 end

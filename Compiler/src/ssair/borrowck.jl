@@ -60,7 +60,7 @@ they are never collected while they can be reached, and nothing can be done to t
 function bck_kind(@nospecialize(t), depth::Int=0)
     isa(t, Type) || isa(t, TypeVar) || isvarargtype(t) || (t = widenconst(t))
     t === Bottom && return BCK_PLAIN
-    isa(t, Union) && return max(bck_kind(t.a, depth), bck_kind(t.b, depth))
+    isa(t, Union) && return max(bck_kind(t.a, depth + 1), bck_kind(t.b, depth + 1))
     isa(t, TypeVar) && return depth > 8 ? BCK_TRACKED : bck_kind(t.ub, depth + 1)
     isvarargtype(t) && return isdefined(t, :T) ? bck_kind(t.T, depth + 1) : BCK_TRACKED
     t <: Type && return BCK_PLAIN
@@ -74,12 +74,14 @@ function bck_kind(@nospecialize(t), depth::Int=0)
     if t.name === Tuple.name
         k = BCK_PLAIN
         for p in t.parameters
-            k = max(k, bck_kind(p, depth))
+            k = max(k, bck_kind(p, depth + 1))
         end
         return k
     end
     (isabstracttype(t) || t === SimpleVector) && return BCK_TRACKED
-    isbitstype(t) && return BCK_PLAIN
+    t.name === Ptr.body.name && return depth > 0 ? BCK_TRACKED : BCK_PLAIN
+    t.name === Core.LLVMPtr.body.body.name && return BCK_TRACKED
+    isprimitivetype(t) && return BCK_PLAIN
     contains_is(BCK_SYNC, t.name) && return BCK_SHARED
     (bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t) || t === Task || t === Core.TypeName) && return BCK_TRACKED
     (depth > 8 || !isconcretetype(t)) && return BCK_TRACKED
@@ -2336,8 +2338,24 @@ function bck_has_pointer(@nospecialize U)
     U = unwrap_unionall(U)
     isa(U, DataType) && !isabstracttype(U) && !bck_is_base(U.name.module) || return false
     (isbitstype(U) || Base.startswith(Base.String(U.name.name), "#")) && return false
-    for t in U.types, u in uniontypes(t)
-        isa(u, Type) && u !== Bottom && u <: Ptr && return true
+    return bck_type_has_pointer(U, Any[])
+end
+
+function bck_type_has_pointer(@nospecialize(t), seen::Vector{Any})
+    t = unwrap_unionall(t isa TypeVar ? t.ub : widenconst(t))
+    t === Bottom && return false
+    isa(t, Union) && return bck_type_has_pointer(t.a, seen) || bck_type_has_pointer(t.b, seen)
+    isa(t, DataType) || return false
+    (t.name === Ptr.body.name || t.name === Core.LLVMPtr.body.body.name) && return true
+    contains_is(seen, t) && return false
+    length(seen) < 200 || return true
+    push!(seen, t)
+    base = bck_is_base(t.name.module)
+    base && (t.name.name === :Cstring || t.name.name === :Cwstring || t.name.name === :LLVMPtr) && return true
+    types = base ? t.parameters : Base.datatype_fieldtypes(t)
+    for u in types
+        u = Base.unwrapva(u)
+        (isa(u, Type) || isa(u, TypeVar)) && bck_type_has_pointer(u, seen) && return true
     end
     return false
 end
@@ -5571,6 +5589,9 @@ function borrowck_program(mi::MethodInstance, world::UInt)
     bck_spread!(prog)
     JLOptions().check_bounds == 2 &&
         bck_violation!(fn, :bounds, 0, "Julia was started with `--check-bounds=no`")
+    (JLOptions().compile_enabled == 0 || JLOptions().compile_enabled == 3) &&
+        bck_violation!(fn, :setup, 0, JLOptions().compile_enabled == 0 ?
+            "Julia was started with `--compile=no`" : "Julia was started with `--compile=min`")
     for (P, f, idx) in prog.views
         for (V, g) in prog.shrinks
             hasintersect(P, V) || continue

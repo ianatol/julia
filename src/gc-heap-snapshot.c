@@ -383,7 +383,13 @@ static size_t record_node_to_gc_snapshot(jl_value_t *a) JL_NOTSAFEPOINT
 
     jl_datatype_t *type = (jl_datatype_t*)jl_typeof(a);
 
-    if (jl_is_string(a)) {
+    if ((uintptr_t)type == jl_buff_tag) {
+        // Stale root of a cell that was freed early and reused as an internal buffer (see `gc_mark_outrefs`).
+        node_type = "synthetic";
+        name = "<jl_buff_tag>";
+        self_size = 0;
+    }
+    else if (jl_is_string(a)) {
         node_type = "String";
         name = gc_heap_snapshot_redact_data ? "<redacted>" : jl_string_data(a);
         // the contents have no size bound: write them out without copying them
