@@ -218,8 +218,31 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
         bck_held_types!(held, isvarargtype(p) ? unwrapva(p) : p) || (push!(held, Any); break)
     end
     todo = Any[]
-    for match in r
-        push!(todo, specialize_method(match))
+    if !strict && length(r) == 1 && length(ps) > 3 && all(p -> isa(p, Type) && !isvarargtype(p), ps)
+        m0 = r[1].method
+        if bck_is_base(m0) && m0.module === Base && (m0.name === :print || m0.name === :println) && m0.isva && m0.nargs == 3
+            io = ps[2]
+            subs = Any[Tuple{typeof(Base.lock), io}, Tuple{typeof(Base.unlock), io}]
+            seen_t = Any[]
+            for k = 3:length(ps)
+                contains_is(seen_t, ps[k]) || (push!(seen_t, ps[k]); push!(subs, Tuple{typeof(Base.print), io, ps[k]}))
+            end
+            m0.name === :println && !contains_is(seen_t, String) && push!(subs, Tuple{typeof(Base.print), io, String})
+            ok = true
+            sub_mis = Any[]
+            for stt in subs
+                sr = bck_findall(prog, stt, 16)
+                (sr === nothing || length(sr) == 0) && (ok = false; break)
+                bck_lookup!(prog, stt)
+                for match in sr; push!(sub_mis, specialize_method(match)); end
+            end
+            ok && append!(todo, sub_mis)
+        end
+    end
+    if isempty(todo)
+        for match in r
+            push!(todo, specialize_method(match))
+        end
     end
     roots = length(todo)
     first_ = copy(todo)
@@ -256,6 +279,47 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
                 isempty(c.kept) && !c.result || return true
             end
             continue
+        end
+        if !strict && m.module === Base && m.name === :setproperty! && (m.nargs == 4 || m.nargs == 5) && !m.isva &&
+                (ps_sp = (unwrap_unionall(mi.specTypes)::DataType).parameters; length(ps_sp) == m.nargs) &&
+                isa(ps_sp[2], DataType) && isconcretetype(ps_sp[2]) && ps_sp[3] === Symbol &&
+                isa(ps_sp[4], Type) && !isvarargtype(ps_sp[4]) &&
+                (m.nargs == 4 || ps_sp[5] === Symbol) &&
+                !bck_has_handler(prog, m, mi) &&
+                m.sig === (m.nargs == 4 ? Tuple{typeof(Base.setproperty!),Any,Symbol,Any} : Tuple{typeof(Base.setproperty!),Any,Symbol,Any,Symbol})
+            T_sp = ps_sp[2]::DataType
+            V_sp = ps_sp[4]
+            seen_ft = Any[]
+            ok_sp = true
+            sub_mis = Any[]
+            for k = 1:fieldcount(T_sp)
+                ft = fieldtype(T_sp, k)
+                (V_sp <: ft || contains_is(seen_ft, ft)) && continue
+                push!(seen_ft, ft)
+                csig = Tuple{typeof(Base.convert),Type{ft},V_sp}
+                sr = findall(csig, method_table(interp); limit=16)
+                sr === nothing && (ok_sp = false; break)
+                bck_lookup!(prog, csig)
+                if isa(ft, Union) && Nothing <: ft && length(sr) == 1 && bck_is_base(sr[1].method) && sr[1].method.module === Base &&
+                        sr[1].method.sig == (Tuple{typeof(Base.convert),Type{T},Any} where {T>:Nothing}) &&
+                        !bck_has_handler(prog, sr[1].method, specialize_method(sr[1]))
+                    ft_nn = typesubtract(ft, Nothing, 16)
+                    if ft_nn !== ft
+                        csig2 = Tuple{typeof(Base.convert),Type{ft_nn},V_sp}
+                        sr2 = findall(csig2, method_table(interp); limit=16)
+                        sr2 === nothing && (ok_sp = false; break)
+                        bck_lookup!(prog, csig2)
+                        for match in sr2; push!(sub_mis, specialize_method(match)); end
+                        continue
+                    end
+                end
+                for match in sr; push!(sub_mis, specialize_method(match)); end
+            end
+            if ok_sp
+                root && (bck_held_types!(held, V_sp) || push!(held, Any))
+                append!(todo, sub_mis)
+                continue
+            end
         end
         why = bck_method_handlers(prog, m, mi, strict)
         why === nothing || return why_all(why, mi)
@@ -520,12 +584,32 @@ function bck_unresolved_may_hold(frame::InferenceState, held::Union{Nothing,Vect
         end
         bck_all_edges(info) && continue
         if held !== nothing
-            Base.any(a -> bck_may_hold(argextype(a, src, frame.sptypes), held), stmt.args) || continue
+            Base.any(a -> !bck_is_fieldtype(src, a, frame.sptypes) && bck_may_hold(argextype(a, src, frame.sptypes), held), stmt.args) || continue
         end
         errors && !bck_may_return(frame, i) || return true
         r = nothing
     end
     return r
+end
+# `Core.fieldtype` only ever returns a `Type` or `Core.TypeofVararg` (never a tracked heap object),
+# even though inference widens its return type to `Any` when the field name is not constant (e.g. `setproperty!`).
+function bck_is_fieldtype(src::CodeInfo, @nospecialize(a), sptypes::Vector{VarState})
+    if isa(a, SSAValue)
+        s = src.code[a.id]
+        isexpr(s, :(=)) && (s = s.args[2])
+        return isexpr(s, :call) && singleton_type(argextype(s.args[1], src, sptypes)) === Core.fieldtype
+    elseif isa(a, SlotNumber)
+        a.id > Int(src.nargs) || return false
+        found = false
+        for s in src.code
+            isexpr(s, :(=)) && s.args[1] === a || continue
+            rhs = s.args[2]
+            isexpr(rhs, :call) && singleton_type(argextype(rhs.args[1], src, sptypes)) === Core.fieldtype || return false
+            found = true
+        end
+        return found
+    end
+    return false
 end
 # Can the method return after the statement `i`? As far as inference knows which calls always throw an error. (A handler in the method does not count here.)
 function bck_may_return(frame::InferenceState, i::Int)
@@ -658,8 +742,11 @@ function bck_has_buffer(@nospecialize t)
     isa(t, DataType) && isconcretetype(t) || return false
     bck_is_array(t) || (bck_is_memory(t) && t.parameters[1] === :not_atomic) || return false
     T = bck_is_array(t) ? t.parameters[1] : t.parameters[2]
-    return isa(T, DataType) && isbitstype(T) && Core.sizeof(T) > 0
+    bck_kind(T, 1) !== BCK_TRACKED || return false
+    mt = bck_is_array(t) ? bck_memory_type(t) : t
+    return Base.datatype_layoutsize(mt) > 0 || Base.isbitsunion(T)
 end
+bck_buffer_memtype(@nospecialize t) = (t = widenconst(t); bck_is_array(t) ? bck_memory_type(t) : t)
 
 # Can an object of this type get a reference to a tracked object that it did not have? Not if it is an array of plain data.
 function bck_can_refer(@nospecialize t)
@@ -713,7 +800,9 @@ function bck_buffer_fields(@nospecialize(t), paths::Vector{Vector{Int}}=Vector{I
     (bck_is_array(t) || bck_is_memory(t) || bck_is_memoryref(t) || t === Task || bck_kind(t) !== BCK_TRACKED) && return paths
     # Types of Base may share their memory in ways that are not known here. These do not.
     n = t.name
-    !bck_is_base(n.module) || n === Tuple.name || n === Base.Dict.body.body.name || n === Base.Set.body.name || n === Base.BitArray.body.name || return paths
+    !bck_is_base(n.module) || n === Tuple.name || n === Core.NamedTuple.body.body.name ||
+        n === Base.Pair.body.body.name || n === Base.RefValue.body.name || n === Base.Some.body.name ||
+        n === Base.Dict.body.body.name || n === Base.Set.body.name || n === Base.BitArray.body.name || return paths
     bck_has_pointer(t) && return paths # its memory is used by trusted code
     for i = 1:min(fieldcount(t), datatype_min_ninitialized(t))
         length(paths) < 8 || break
@@ -743,10 +832,11 @@ end
 # Placement                 #
 #############################
 
-const HINT_FINALIZE = 0x01 # run the finalizers of `var`
-const HINT_BUFFER   = 0x02 # free the buffer of `var`
-const HINT_FIELD    = 0x03 # free the buffer in the field `path` of `var`
-const HINT_GROWN    = 0x04 # free the buffer that `var` had before the call `after`, if it has another one now
+const HINT_FINALIZE   = 0x01 # run the finalizers of `var`
+const HINT_BUFFER     = 0x02 # free the buffer of `var`
+const HINT_FIELD      = 0x03 # free the buffer in the field `path` of `var`
+const HINT_GROWN      = 0x04 # free the buffer that `var` had before the call `after`, if it has another one now
+const HINT_DICT_GROWN = 0x05 # free the old `slots`, `keys`, `vals` of a `Dict` or `Set` after a call that rehashed it
 
 # The transfer function for one operation
 function bck_reach_op!(prog::BckProgram, R::BckReach, fn::BckFn, op::BckOp)
@@ -853,9 +943,11 @@ end
 
 # Could it be that something in the region `r` of `fn` shares the buffer of a `Vector` in the region? Follows what is passed
 # to other methods. Arrays that refer to the same `Array` do not matter, they all see its new buffer.
-const BCK_SAME_ARRAY = Symbol[:push!, :pushfirst!, :append!, :resize!, :sizehint!, :insert!, :deleteat!, :empty!, :setindex!, :fill!,
-    :copyto!, :getindex, :iterate, :first, :last, :view, :pop!, :popfirst!, :reverse!, :sort!]
-const BCK_GROWS = Symbol[:push!, :pushfirst!, :append!, :resize!, :sizehint!, :insert!]
+const BCK_SAME_ARRAY = Symbol[:push!, :pushfirst!, :append!, :prepend!, :resize!, :sizehint!, :insert!, :deleteat!, :splice!, :empty!, :setindex!, :fill!,
+    :copyto!, :getindex, :iterate, :first, :last, :view, :pop!, :popfirst!, :reverse!, :sort!, :partialsort!, :unique!, :filter!, :replace!,
+    :delete!, :get!, :in!, :print, :println, :write]
+const BCK_GROWS = Symbol[:push!, :pushfirst!, :append!, :prepend!, :resize!, :sizehint!, :insert!, :splice!]
+const BCK_DICT_GROWS = Symbol[:setindex!, :get!, :sizehint!, :push!, :in!]
 bck_table_name(fn::BckFn) = (f = singleton_type(fn.argtypes[1]); isa(f, Function) ? Base.nameof(f)::Symbol : Symbol(""))
 
 function bck_may_share(fn::BckFn, r::Int, seen::Vector{Tuple{BckFn,Int}}=Tuple{BckFn,Int}[])
@@ -905,11 +997,11 @@ function bck_may_share(fn::BckFn, r::Int, seen::Vector{Tuple{BckFn,Int}}=Tuple{B
     return false
 end
 
-# May the callee give the array in its parameter `g` another buffer?
-function bck_may_grow(fn::BckFn, g::Int, seen::Vector{Tuple{BckFn,Int}}=Tuple{BckFn,Int}[])
+# May the callee give the array or container in its parameter `g` another buffer?
+function bck_may_grow(fn::BckFn, g::Int, grows::Vector{Symbol}=BCK_GROWS, seen::Vector{Tuple{BckFn,Int}}=Tuple{BckFn,Int}[])
     fn.mode[g] === M_MUT || return false
     # Functions of others may have given the old buffer to their result: `ret=:fresh` only says that the caller has no other name for it
-    fn.status === :trusted && return fn.mi === nothing && contains_is(BCK_GROWS, bck_table_name(fn))
+    fn.status === :trusted && return fn.mi === nothing && contains_is(grows, bck_table_name(fn))
     for (f, q) in seen
         f === fn && q == g && return false
     end
@@ -921,7 +1013,7 @@ function bck_may_grow(fn::BckFn, g::Int, seen::Vector{Tuple{BckFn,Int}}=Tuple{Bc
         for i = 1:length(op.args)
             h = callee.group[i]
             (h == 0 || op.args[i] == 0 || bck_region(fn, op.args[i]) != r) && continue
-            bck_may_grow(callee, h, seen) && return true
+            bck_may_grow(callee, h, grows, seen) && return true
         end
     end
     return false
@@ -992,7 +1084,7 @@ function bck_candidates(fn::BckFn, undefined::BitSet)
                 (a == 0 || fn.shared[a]) && continue
                 k === OP_CALL && (op.fn::BckFn).group[i] != (op.fn::BckFn).ret && continue
                 t, u = bck_vartype(fn, d), bck_vartype(fn, a)
-                (k === OP_COPY && length(op.args) == 1 || t === u || bck_has_buffer(t) && bck_has_buffer(u)) || continue
+                (k === OP_COPY && length(op.args) == 1 || t === u || bck_has_buffer(t) && bck_has_buffer(u) && bck_buffer_memtype(t) === bck_buffer_memtype(u)) || continue
                 class[find(d)] = find(a)
                 linked = true
             end
@@ -1295,14 +1387,21 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
             push!(done, c)
             r = bck_region(fn, v)
             ok = asop && fn.pgroup[r] == 0 && !(r in bad) && !islive(L, r)
-            isempty(c.paths) && put!((i, j, r), v, ok, after, before, bb, HINT_BUFFER, Int[])
-            for p in c.paths
-                put!((i, j, r), v, ok, after, before, bb, HINT_FIELD, p)
+            if isempty(c.paths)
+                put!((i, j, r), v, ok, after, before, bb, HINT_BUFFER, Int[])
+            elseif length(c.paths) == 1
+                put!((i, j, r), v, ok, after, before, bb, HINT_BUFFER, c.paths[1])
+            else
+                for p in c.paths
+                    put!((i, j, r), v, ok, after, before, bb, HINT_FIELD, p)
+                end
             end
         end
     end
     # At the end of each block, before the assignments of phi nodes: the candidates that are dead, and what is live
     enddead = Vector{BitSet}(undef, nb)
+    endreach = Vector{BckReach}(undef, nb)
+    endusable = Vector{BitSet}(undef, nb)
     for (i, b) in enumerate(fn.blocks)
         isassigned(reach, i) || continue
         c = length(b.ops)
@@ -1320,6 +1419,8 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
         for j = length(b.ops):-1:c+1
             bck_op_uses!(L, b.ops[j])
         end
+        endreach[i] = R
+        endusable[i] = U
         D = enddead[i] = BitSet()
         for q = 1:length(cands)
             dead(R, U, L, cands[q].var) && push!(D, q)
@@ -1388,6 +1489,54 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
                     union!(near, bck_live_out(fn, fn.blocks[bck_is_way(fn, e) && length(preds[e]) == 1 ? preds[e][1] : e]))
                 end
                 isempty(deaths) || putbuffers!(i, 0, deaths, reach[i], b.live, near, 0, 0, b.bb, true)
+                # Variables that die on a conditional edge `frombb -> b.bb` (such as a loop exit where
+                # the loop-carried value stays live on the backedge and does not dominate `b.bb`)
+                placed_at_bb = BitSet(c.var for c in deaths)
+                for e in preds[i]
+                    p = bck_is_way(fn, e) && length(preds[e]) == 1 ? preds[e][1] : e
+                    (isassigned(enddead, p) && fn.blocks[p].bb != 0 && fn.blocks[p].handler == 0 && !(p in ishandler)) || continue
+                    frombb = fn.blocks[p].bb
+                    frombb == b.bb && continue
+                    term_idx = last(ir.cfg.blocks[frombb].stmts)
+                    term = ir.stmts[term_idx][:stmt]
+                    isa(term, GotoIfNot) && term.dest == b.bb && b.bb != frombb + 1 || continue
+                    L_edge = copy(e == p ? b.live : fn.blocks[e].live)
+                    for idx in ir.cfg.blocks[b.bb].stmts
+                        s = ir.stmts[idx][:stmt]
+                        isa(s, PhiNode) || (s === nothing && continue; break)
+                        for k = 1:length(s.edges)
+                            s.edges[k] == frombb && isassigned(s.values, k) || continue
+                            val = s.values[k]
+                            if isa(val, SSAValue)
+                                for v_i = 1:length(fn.ssa)
+                                    fn.ssa[v_i] == val.id && push!(L_edge, v_i)
+                                end
+                            end
+                        end
+                    end
+                    edge_deaths = BckCandidate[]
+                    for (q, c) in enumerate(cands)
+                        (c.var in placed_at_bb || q in enddead[p]) && continue
+                        defined(fn.ssa[c.var], term_idx, frombb) || continue
+                        dead(endreach[p], endusable[p], L_edge, c.var) || continue
+                        push!(edge_deaths, c)
+                    end
+                    isempty(edge_deaths) && continue
+                    done_e = BckCandidate[]
+                    for c in Base.sort(edge_deaths; by = c -> fn.ssa[c.var], rev = true)
+                        any(d -> d.class == c.class && bck_related(endreach[p], d.var, c.var), done_e) && continue
+                        push!(done_e, c)
+                        if isempty(c.paths)
+                            push!(placed, ((0, 0, 0), BckHint(0, c.var, 0, 0, b.bb, false, HINT_BUFFER, Int[], frombb)))
+                        elseif length(c.paths) == 1
+                            push!(placed, ((0, 0, 0), BckHint(0, c.var, 0, 0, b.bb, false, HINT_BUFFER, c.paths[1], frombb)))
+                        else
+                            for path in c.paths
+                                push!(placed, ((0, 0, 0), BckHint(0, c.var, 0, 0, b.bb, false, HINT_FIELD, path, frombb)))
+                            end
+                        end
+                    end
+                end
             end
         end
         # In a handler, what was there before may be in the exception. It is released when the exception is gone, if the handler
@@ -1457,7 +1606,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
             end
         end
     end
-    # old buffers of arrays that grow
+    # old buffers of arrays, dicts, sets, and IOBuffers that grow
     shares = IdDict{Int,Bool}()
     for (i, b) in enumerate(fn.blocks)
         i in canret || continue
@@ -1471,14 +1620,17 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
                 v = op.args[g]
                 callee.group[g] == g && v > 0 && bck_isssa(fn, v) || continue
                 t = bck_vartype(fn, v)
-                bck_has_buffer(t) && t <: Vector || continue
-                Base.count(x -> x == g, callee.group) == 1 || continue
+                isvec = bck_has_buffer(t) && t <: Vector && !bck_holds_buffer(t)
+                isdict = !isvec && isa(t, DataType) && isconcretetype(t) && (t <: Base.Dict || t <: Base.Set) && bck_is_safe_grown_container(t)
+                (isvec || isdict) || continue
+                isvec && Base.count(x -> x == g, callee.group) != 1 && continue
                 r = bck_region(fn, v)
                 (fn.pgroup[r] != 0 || r in bad) && continue
-                bck_may_grow(callee, g) || continue
-                callee.ret == g && op.dst > 0 && !(callee.mi === nothing) && continue
+                bck_may_grow(callee, g, isvec ? BCK_GROWS : BCK_DICT_GROWS) || continue
+                isvec && callee.ret == g && op.dst > 0 && !(callee.mi === nothing) && continue
                 get!(() -> bck_may_share(fn, r), shares, r) && continue
-                push!(placed, ((0, 0, 0), BckHint(0, v, op.idx, 0, 0, false, HINT_GROWN, Int[])))
+                hkind = isdict ? HINT_DICT_GROWN : HINT_GROWN
+                push!(placed, ((0, 0, 0), BckHint(0, v, op.idx, 0, 0, false, hkind, Int[])))
             end
         end
     end
@@ -1493,7 +1645,7 @@ function bck_place_hints!(prog::BckProgram, fn::BckFn)
     end
     id = length(ids)
     for (key, h) in placed
-        push!(fn.hints, BckHint(haskey(ids, key) ? ids[key] : (id += 1), h.var, h.after, h.before, h.bb, h.fin, h.kind, h.path))
+        push!(fn.hints, BckHint(haskey(ids, key) ? ids[key] : (id += 1), h.var, h.after, h.before, h.bb, h.fin, h.kind, h.path, h.frombb))
     end
     # The ordinary rules decide whether the program with these operations is right. If not, then it gets none for buffers: another value of
     # a loop may have been released already. Those hints are only checked in the optimized code, like all others that are not in
@@ -1571,6 +1723,66 @@ function bck_insert!(ir::IRCode, h::BckHint, @nospecialize(stmt), @nospecialize(
     return insert_node!(ir, SSAValue(at), NewInstruction(stmt, t, NoCallInfo(), ir.stmts[at][:line], IR_FLAG_NOTHROW | IR_FLAG_EFFECT_FREE), attach_after)
 end
 
+# Split CFG edge `frombb -> tobb` by appending a trampoline block with `GotoNode(tobb)` and return its statement index.
+function bck_split_edge!(ir::IRCode, frombb::Int, tobb::Int)
+    term_idx = last(ir.cfg.blocks[frombb].stmts)
+    term = ir.stmts[term_idx][:stmt]
+    if isa(term, GotoIfNot)
+        term.dest == tobb && tobb != frombb + 1 || return 0
+    elseif isa(term, GotoNode)
+        term.label == tobb || return 0
+    else
+        return 0
+    end
+    isa(ir.stmts[last(ir.cfg.blocks[end].stmts)][:stmt], Union{ReturnNode, GotoNode}) || return 0
+    newbb = length(ir.cfg.blocks) + 1
+    inst = Instruction(ir.stmts)
+    pos = inst.idx
+    inst[:stmt] = GotoNode(tobb)
+    inst[:type] = Any
+    inst[:line] = ir.stmts[term_idx][:line]
+    inst[:flag] = IR_FLAG_NULL
+    length(ir.cfg.index) < length(ir.cfg.blocks) && push!(ir.cfg.index, pos)
+    push!(ir.cfg.blocks, BasicBlock(StmtRange(pos, pos), Int[frombb], Int[tobb]))
+    if isa(term, GotoIfNot)
+        ir.stmts[term_idx][:stmt] = GotoIfNot(term.cond, newbb)
+    else
+        ir.stmts[term_idx][:stmt] = GotoNode(newbb)
+    end
+    succs = ir.cfg.blocks[frombb].succs
+    for k = 1:length(succs)
+        succs[k] == tobb && (succs[k] = newbb)
+    end
+    preds = ir.cfg.blocks[tobb].preds
+    for k = 1:length(preds)
+        preds[k] == frombb && (preds[k] = newbb)
+    end
+    for idx in ir.cfg.blocks[tobb].stmts
+        s = ir.stmts[idx][:stmt]
+        isa(s, PhiNode) || (s === nothing && continue; break)
+        for k = 1:length(s.edges)
+            s.edges[k] == frombb && (s.edges[k] = Int32(newbb))
+        end
+    end
+    return pos
+end
+
+# Was the region of `v` passed to a shrinking operation (`empty!`, `pop!`, `resize!`, etc.)?
+# If so, `length(a) * elsz` may understate the backing `Memory` capacity, so check `sizeof(m)` instead.
+function bck_region_shrunk(fn::BckFn, v::Int)
+    r = bck_region(fn, v)
+    r == 0 && return false
+    for b in fn.blocks, op in b.ops
+        op.kind === OP_CALL || continue
+        f = singleton_type((op.fn::BckFn).argtypes[1])
+        contains_is(BCK_SHRINK, f) || continue
+        for a in op.args
+            a > 0 && bck_region(fn, a) == r && return true
+        end
+    end
+    return false
+end
+
 # The buffer of the array `x`
 function bck_insert_memory!(ir::IRCode, h::BckHint, @nospecialize(x), @nospecialize(t), before::Bool)
     bck_is_memory(t) && return x, t
@@ -1583,8 +1795,20 @@ end
 # Put the hints into the code. They are calls that no pass sees through; those for buffers are inlined here.
 function bck_insert_hints!(prog::BckProgram, fn::BckFn, ir::IRCode, sv::OptimizationState)
     interp = prog.interp
+    # Split any conditional edges that carry edge-placed hints (e.g. loop-exit deaths)
+    edge_pos = Base.Dict{Tuple{Int,Int},Int}()
+    for h in fn.hints
+        h.frombb == 0 && continue
+        ekey = (h.frombb, h.bb)
+        haskey(edge_pos, ekey) || (edge_pos[ekey] = bck_split_edge!(ir, h.frombb, h.bb))
+    end
     todo_ = Tuple{BckHint,Any,Any}[] # hint, object, its type
     for h in fn.hints
+        if h.frombb != 0
+            pos = get(edge_pos, (h.frombb, h.bb), 0)
+            pos == 0 && continue
+            h = BckHint(h.id, h.var, 0, pos, 0, h.fin, h.kind, h.path, 0)
+        end
         s = fn.ssa[h.var]
         x = SSAValue(s)
         t = widenconst(ir.stmts[s][:type])
@@ -1596,7 +1820,7 @@ function bck_insert_hints!(prog::BckProgram, fn::BckFn, ir::IRCode, sv::Optimiza
     end
     # after all fields are read
     for (h, x, t) in todo_
-        name = h.fin ? :_finalize_hint : h.kind === HINT_GROWN ? :_growth_hint : h.kind === HINT_FIELD ? :_release_large_hint : :_release_hint
+        name = h.fin ? :_finalize_hint : h.kind === HINT_GROWN ? :_growth_hint : h.kind === HINT_DICT_GROWN ? :_dict_growth_hint : h.kind === HINT_FIELD ? :_release_large_hint : :_release_hint
         f = getglobal(Base, name)
         args = Any[h.id, x]
         types = Any[Int, t]
@@ -1604,8 +1828,18 @@ function bck_insert_hints!(prog::BckProgram, fn::BckFn, ir::IRCode, sv::Optimiza
             m, mt = bck_insert_memory!(ir, h, x, t, true)
             args = Any[h.id, m, x]
             types = Any[Int, mt, t]
-        elseif !h.fin && bck_is_array(t) && isconcretetype(t) && t.parameters[2] in (1, 2)
-            push!(args, Int(Base.datatype_layoutsize(fieldtype(fieldtype(t, :ref), :mem))))
+        elseif h.kind === HINT_DICT_GROWN
+            dt = t <: Base.Set ? fieldtype(t, :dict) : t
+            dx = t <: Base.Set ? bck_insert!(ir, h, Expr(:call, GlobalRef(Core, :getfield), x, QuoteNode(:dict)), dt, true) : x
+            ST, KT, VT = fieldtype(dt, :slots), fieldtype(dt, :keys), fieldtype(dt, :vals)
+            sl = bck_insert!(ir, h, Expr(:call, GlobalRef(Core, :getfield), dx, QuoteNode(:slots)), ST, true)
+            ks = bck_insert!(ir, h, Expr(:call, GlobalRef(Core, :getfield), dx, QuoteNode(:keys)), KT, true)
+            vs = bck_insert!(ir, h, Expr(:call, GlobalRef(Core, :getfield), dx, QuoteNode(:vals)), VT, true)
+            args = Any[h.id, sl, ks, vs, dx]
+            types = Any[Int, ST, KT, VT, dt]
+        elseif !h.fin && bck_is_array(t) && isconcretetype(t) && t.parameters[2] in (1, 2) && !bck_region_shrunk(fn, h.var)
+            mt = bck_memory_type(t)
+            push!(args, Int(Base.datatype_layoutsize(mt)) + (Base.isbitsunion(t.parameters[1]) ? 1 : 0))
             push!(types, Int)
         end
         r = findall(Tuple{typeof(f),types...}, method_table(interp); limit=1)
@@ -1619,7 +1853,7 @@ function bck_insert_hints!(prog::BckProgram, fn::BckFn, ir::IRCode, sv::Optimiza
     helpers = IdDict{Any,Any}()
     for idx = 1:length(ir.stmts)
         stmt = ir.stmts[idx][:stmt]
-        if bck_invokes(stmt, :_release_hint) || bck_invokes(stmt, :_release_large_hint) || bck_invokes(stmt, :_growth_hint)
+        if bck_invokes(stmt, :_release_hint) || bck_invokes(stmt, :_release_large_hint) || bck_invokes(stmt, :_growth_hint) || bck_invokes(stmt, :_dict_growth_hint)
             mi = stmt.args[1]::MethodInstance
             hir = get(helpers, mi, nothing)
             if hir === nothing
@@ -1676,10 +1910,12 @@ const BCK_FOREIGN_NEW = Symbol[:jl_genericmemory_copy_slice, :jl_alloc_genericme
 # Methods of Base that always allocate the array that they return. The table has signatures for calls as they are written,
 # which are not found anymore when a wrapper was inlined, or when the method has a variable number of arguments.
 const BCK_FRESH = Symbol[:collect, :_collect, :copy, :similar, :vcat, :hcat, :_typed_vcat, :_typed_hcat, :filter, :findall,
-    :sort, :cumsum, :zeros, :ones, :permutedims]
+    :sort, :sortperm, :cumsum, :cumprod, :zeros, :ones, :fill, :trues, :falses, :permutedims, :reverse, :unique, :diff, :kron,
+    :union, :intersect, :setdiff, :symdiff]
 # Methods of Base that return their first array
-const BCK_FIRST = Symbol[:_cumsum!, :cumsum!, :accumulate!, :_accumulate!, :_accumulate1!, :accumulate_pairwise!, :fill!, :copyto!, :append!, :resize!, :sort!, :reverse!, :push!, :pushfirst!, :empty!,
-    :map!, :permutedims!]
+const BCK_FIRST = Symbol[:_cumsum!, :cumsum!, :cumprod!, :accumulate!, :_accumulate!, :_accumulate1!, :accumulate_pairwise!,
+    :fill!, :copyto!, :append!, :prepend!, :resize!, :sizehint!, :deleteat!, :splice!, :sort!, :sortperm!, :partialsort!, :partialsortperm!,
+    :reverse!, :push!, :pushfirst!, :empty!, :filter!, :unique!, :replace!, :map!, :permutedims!, :union!, :intersect!, :setdiff!, :symdiff!]
 
 # The values that the result of a method of Base can share something with, or `nothing` if that is not known. The result is
 # an array of plain data, and all arrays that go in are ones of Base, so nothing that a user wrote makes the result.
@@ -1868,9 +2104,19 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
     index(@nospecialize x) = isa(x, SSAValue) ? x.id : isa(x, Argument) ? n + x.n : 0
     for i = 1:n
         stmt = ir.stmts[i][:stmt]
-        isa(stmt, Union{PhiNode,PiNode,PhiCNode,UpsilonNode}) || continue
-        for u in userefs(stmt)
-            k = index(u[])
+        if isa(stmt, Union{PhiNode,PiNode,PhiCNode,UpsilonNode})
+            for u in userefs(stmt)
+                k = index(u[])
+                k == 0 || (names[samearray(k)] = samearray(i))
+            end
+        elseif isexpr(stmt, :call) && callee(stmt) === Core.getfield && length(stmt.args) >= 3 &&
+                widenconst(argextype(stmt.args[2], ir)) <: Base.Set &&
+                singleton_type(argextype(stmt.args[3], ir)) === :dict
+            k = index(stmt.args[2])
+            k == 0 || (names[samearray(k)] = samearray(i))
+        elseif isexpr(stmt, :new) && length(stmt.args) >= 2 &&
+                widenconst(ir.stmts[i][:type]) <: Base.Set
+            k = index(stmt.args[2])
             k == 0 || (names[samearray(k)] = samearray(i))
         end
     end
@@ -1967,8 +2213,14 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
         if isexpr(stmt, :call)
             f = callee(stmt)
             a(k::Int) = k > length(stmt.args) ? Int[] : outside(stmt.args[k]) ? Int[ext] : (v = id(stmt.args[k])) != 0 ? Int[v] : Int[]
-            if f === Core.setfield! || f === Core.swapfield! || f === memoryrefset! || f === Core.memoryrefswap!
-                bck_join!(R, a(2), a(f === Core.setfield! || f === Core.swapfield! ? 4 : 3))
+            if f === Core.setfield! || f === Core.swapfield! || f === Core.setfieldonce! || f === memoryrefset! || f === Core.memoryrefswap! || f === Core.memoryrefsetonce!
+                bck_join!(R, a(2), a(f === Core.setfield! || f === Core.swapfield! || f === Core.setfieldonce! ? 4 : 3))
+            elseif f === Core.replacefield!
+                bck_join!(R, a(2), a(4))
+                bck_join!(R, a(2), a(5))
+            elseif f === Core.memoryrefreplace!
+                bck_join!(R, a(2), a(3))
+                bck_join!(R, a(2), a(4))
             elseif f === Intrinsics.pointerset || f === Intrinsics.atomic_pointerset || f === Intrinsics.atomic_pointerswap
                 bck_join!(R, a(2), a(3))
             elseif f === getglobal || f === Core.getglobal_partition
@@ -1980,7 +2232,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 length(stmt.args) >= 3 && !bck_finalizer_reaches(argextype(stmt.args[2], ir)) &&
                     !bck_finalizer_reaches(argextype(stmt.args[3], ir)) || bck_join!(R, Int[kept], args)
             elseif isa(f, IntrinsicFunction) ? contains_is(BCK_ARITHMETIC, f) || f === Intrinsics.pointerref :
-                    f === Core.getfield || f === memoryrefget || f === memoryrefnew || f === typeassert || f === Core.ifelse ||
+                    f === Core.getfield || f === memoryrefget || f === memoryrefnew || f === Core.memoryrefunset! || f === typeassert || f === Core.ifelse ||
                     f === Core.tuple || f === compilerbarrier || f === Core.sizeof || f === memoryrefoffset || f === isdefined ||
                     f === memoryref_isassigned || f === (===) || f === isa || f === typeof || f === donotdelete || f === throw ||
                     f === nfields || f === Core.memorynew || f === unsafe_memoryrefload || f === Core.svec || f === Core._svec_len ||
@@ -2193,7 +2445,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 j = gid(u[])
                 j != 0 && j in K && (killed = j)
             end
-            (bck_invokes(stmt, :_release_hint) || bck_invokes(stmt, :_release_large_hint) || bck_invokes(stmt, :_growth_hint)) && return i, bck_str(BCK_WHY_FORM, ": it was not inlined")
+            (bck_invokes(stmt, :_release_hint) || bck_invokes(stmt, :_release_large_hint) || bck_invokes(stmt, :_growth_hint) || bck_invokes(stmt, :_dict_growth_hint)) && return i, bck_str(BCK_WHY_FORM, ": it was not inlined")
             hint = bck_is_release(stmt) ? stmt.args[6] : bck_is_finhint(stmt) ? stmt.args[4] : nothing
             cells && killed != 0 && hint !== nothing && return killer[killed], bck_str(BCK_WHY_TWICE, ": statement ", i, ", ", stmt)
             cells && !bck_is_cell_free(stmt) && (hint = nothing)
@@ -2218,10 +2470,11 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 growth = bck_is_growth(stmt)
                 for v = 1:length(glob)
                     bck_related(R, j, v) || continue
-                    # The array has another buffer now. Only what was taken out of it before can still be the old one.
+                    # The array or container has another buffer now. Only what was taken out of it before can still be the old one.
                     # That is also an array which shared the buffer. The one that grew may have several names.
-                    growth && !bck_holds_buffer(typeof_(v)) &&
-                        !(bck_is_array(typeof_(v)) && samearray(where_(glob[v])) != samearray(grown(stmt)) && bck_memory_type(typeof_(v)) === mt(stmt)) && continue
+                    growth && (samearray(where_(glob[v])) == samearray(grown(stmt)) && bck_is_safe_grown_container(typeof_(v)) ||
+                        !bck_holds_buffer(typeof_(v)) &&
+                        !(bck_is_array(typeof_(v)) && samearray(where_(glob[v])) != samearray(grown(stmt)) && bck_memory_type(typeof_(v)) === mt(stmt))) && continue
                     glob[v] in K && bck_is_finhint(ir.stmts[killer[glob[v]]][:stmt]) || (killer[glob[v]] = i)
                     push!(K, glob[v])
                 end
@@ -2345,6 +2598,21 @@ function bck_live_variables(ir::IRCode, gid, catchof, slots::IdDict{Int,Vector{I
 end
 
 bck_memory_type(@nospecialize t) = fieldtype(fieldtype(t, :ref), :mem)
+
+# Can `t` be the container itself in a growth hint for `Dict` or `Set` without its entries being able to hold a reference to its own old `Memory`?
+function bck_is_safe_grown_container(@nospecialize t)
+    t = widenconst(t)
+    isa(t, DataType) && isconcretetype(t) || return false
+    if t <: Base.Set
+        K = t.parameters[1]
+        return bck_kind(K, 1) !== BCK_TRACKED && !bck_holds_ptr(K)
+    elseif t <: Base.Dict
+        K, V = t.parameters[1], t.parameters[2]
+        return bck_kind(K, 1) !== BCK_TRACKED && !bck_holds_ptr(K) &&
+               bck_kind(V, 1) !== BCK_TRACKED && !bck_holds_ptr(V)
+    end
+    return false
+end
 
 # Could a value of this type be (or contain) a reference to the memory of an array itself, another array aliasing it,
 # or an address in it? Plain-element top-level arrays (e.g. `Vector{Int}`) return `false` because `bck_validate_hints`

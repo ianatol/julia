@@ -300,11 +300,14 @@ struct BckHint
     var::Int
     after::Int          # the statement after which it goes, or 0
     before::Int         # else the one before which it goes, or 0
-    bb::Int             # else at the start of this basic block
+    bb::Int             # else at the start of this basic block (or edge target if `frombb != 0`)
     fin::Bool
     kind::UInt8         # one of the `HINT_` constants
     path::Vector{Int}   # the field of `var` that holds the array, or the object with finalizers
+    frombb::Int         # if non-zero, place on the CFG edge `frombb -> bb`
 end
+BckHint(id::Int, var::Int, after::Int, before::Int, bb::Int, fin::Bool, kind::UInt8, path::Vector{Int}) =
+    BckHint(id, var, after, before, bb, fin, kind, path, 0)
 
 mutable struct BckFn
     const sig                   # with `role` and `number`, this makes the name, see `bck_fn_name`
