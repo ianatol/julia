@@ -5137,10 +5137,11 @@ struct BorrowInterpreter <: AbstractInterpreter
     codes::IdDict{MethodInstance,CodeInstance}
     inf_params::InferenceParams
     opt_params::OptimizationParams
+    compiled::Bool      # is this for the compiler? Then constants are propagated into the same calls as for the code that runs
 end
-BorrowInterpreter(world::UInt, codes::IdDict{MethodInstance,CodeInstance}=IdDict{MethodInstance,CodeInstance}()) =
-    BorrowInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), codes, InferenceParams(), OptimizationParams())
-BorrowInterpreter(shared::BckShared) = BorrowInterpreter(shared.world, shared.codes)
+BorrowInterpreter(world::UInt, codes::IdDict{MethodInstance,CodeInstance}=IdDict{MethodInstance,CodeInstance}(); compiled::Bool=false) =
+    BorrowInterpreter(world, CachedMethodTable(InternalMethodTable(world)), InferenceCache(), codes, InferenceParams(), OptimizationParams(), compiled)
+BorrowInterpreter(shared::BckShared; compiled::Bool=false) = BorrowInterpreter(shared.world, shared.codes; compiled)
 InferenceParams(interp::BorrowInterpreter) = interp.inf_params
 OptimizationParams(interp::BorrowInterpreter) = interp.opt_params
 get_inference_world(interp::BorrowInterpreter) = interp.world
@@ -5159,8 +5160,16 @@ function _concrete_eval_eligible(interp::BorrowInterpreter, @nospecialize(f), ef
     return invoke(_concrete_eval_eligible, Tuple{AbstractInterpreter,Any,Effects,Union{Nothing,InferenceProof},ArgInfo,AbsIntState},
                   interp, f, effects, proof, arginfo, sv)
 end
-# The ordinary heuristic asks whether the optimizer could inline the method, which is not known here
-const_prop_methodinstance_heuristic(::BorrowInterpreter, ::Union{InferenceResult,Nothing}, ::MethodInstance, ::ArgInfo, ::AbsIntState) = true
+# The ordinary heuristic asks whether the optimizer could inline the method. Nothing is optimized here, but most methods were by the native interpreter.
+# This takes much less time than to look at all calls with constants once more. `check_program` does that, as it is not in a hurry.
+function const_prop_methodinstance_heuristic(interp::BorrowInterpreter, ::Union{InferenceResult,Nothing}, mi::MethodInstance, ::ArgInfo, ::AbsIntState)
+    interp.compiled || return true
+    m = mi.def::Method
+    (m.is_for_opaque_closure || is_declared_inline(m)) && return true
+    ci = get(InternalCodeCache(nothing, WorldRange(interp.world)), mi, nothing)
+    isa(ci, CodeInstance) || return true
+    return src_inlining_policy(NativeInterpreter(interp.world), mi, (@atomic :monotonic ci.inferred), NoCallInfo(), IR_FLAG_NULL)
+end
 may_compress(::BorrowInterpreter) = false
 code_cache(interp::BorrowInterpreter) = BckCodeCache(interp.codes, InternalCodeCache(nothing, WorldRange(interp.world)))
 code_cache(interp::BorrowInterpreter, wr::WorldRange) = BckCodeCache(interp.codes, InternalCodeCache(nothing, wr))
@@ -5296,6 +5305,15 @@ const BCK_STATS = zeros_int(4) # candidates for a direct call; those that do not
 # 6. Entry points          #
 ############################
 
+# (A method has it at its start. If it is somewhere else, then this only takes longer.)
+function bck_has_meta(ci::CodeInfo)
+    for stmt in ci.code
+        isa(stmt, NewvarNode) && continue
+        isexpr(stmt, :meta) || return false
+        length(stmt.args) >= 1 && stmt.args[1] === :own && return true
+    end
+    return false
+end
 bck_has_meta(ir::IRCode) = begin
     for m in ir.meta
         length(m.args) >= 1 && m.args[1] === :own && return true
@@ -5318,31 +5336,37 @@ end
 
 function bck_copy_ir(ir::IRCode)
     new = copy(ir)
-    for i = 1:length(new.stmts)
-        s = new.stmts[i][:stmt]
+    bck_copy_stmts!(new.stmts)
+    bck_copy_stmts!(new.new_nodes.stmts)
+    return new
+end
+function bck_copy_stmts!(stmts::InstructionStream)
+    for i = 1:length(stmts)
+        s = stmts[i][:stmt]
         if isa(s, Expr)
-            new.stmts[i][:stmt] = copy(s)
+            stmts[i][:stmt] = copy(s)
         elseif isa(s, PhiNode)
-            new.stmts[i][:stmt] = PhiNode(copy(s.edges), copy(s.values))
+            stmts[i][:stmt] = PhiNode(copy(s.edges), copy(s.values))
         elseif isa(s, PhiCNode)
-            new.stmts[i][:stmt] = PhiCNode(copy(s.values))
+            stmts[i][:stmt] = PhiCNode(copy(s.values))
         end
     end
-    return new
+    return nothing
 end
 
 """
-    borrowck_pass!(ir, sv) -> ::Union{Nothing,BorrowckState}
+    borrowck_pass!(ir, sv, allcalls=nothing) -> ::Union{Nothing,BorrowckState}
 
 Check a method with a signature, just before its calls are inlined. If it violates the rules, then its code is replaced
 by one that throws. Otherwise hints to the collector are inserted.
 
 What is checked is the code from `bck_infer`, the same as in `check_program`. Hints are for the code that runs, `ir`, in which calls may have been
-evaluated or removed already. So this is analyzed as well.
+evaluated or removed already. So this is analyzed as well. If inference has all of the code, then it is given as `allcalls`, and nothing is inferred
+or analyzed twice, see `bck_pass_whole!`.
 """
-function borrowck_pass!(ir::IRCode, sv::OptimizationState)
+function borrowck_pass!(ir::IRCode, sv::OptimizationState, allcalls::Union{Nothing,IRCode}=nothing)
     r = try
-        _borrowck_pass!(ir, sv)
+        _borrowck_pass!(ir, sv, allcalls)
     catch e
         e isa InterruptException && Base.rethrow()
         BCK_REASONS[] === nothing || push!(BCK_REASONS[]::Vector{Any}, Pair{Any,Any}(sv.linfo.specTypes, bck_str("the checker has failed: ", typeof(e))))
@@ -5354,14 +5378,18 @@ function borrowck_pass!(ir::IRCode, sv::OptimizationState)
     # This changes `ir`, so it is not done above
     return BorrowckState(r.prog, r.fn, bck_remove_guard!(bck_insert_hints!(r.prog, r.fn, ir, sv)), false)
 end
-function _borrowck_pass!(ir::IRCode, sv::OptimizationState)
+function _borrowck_pass!(ir::IRCode, sv::OptimizationState, allcalls::Union{Nothing,IRCode})
     mi = sv.linfo
     isa(mi.def, Method) || return nothing
     # Another interpreter can have other methods (`OverlayMethodTable`) or rules than those that are looked at here
     isa(sv.inlining.interp, NativeInterpreter) || return nothing
     world = get_inference_world(sv.inlining.interp)
     shared = bck_take_shared!(world)
-    all_ = prog = BckProgram(BorrowInterpreter(shared), shared; compiled=true)
+    if allcalls !== nothing && bck_same_places(allcalls, ir)
+        r = bck_pass_whole!(allcalls, ir, sv, mi, shared)
+        r === missing || return r
+    end
+    all_ = prog = BckProgram(BorrowInterpreter(shared; compiled=true), shared; compiled=true)
     checked = fn = bck_callee!(prog, mi, :call, nothing, 0)
     fn.annotated && fn.status === :checked || return bck_give_shared!(prog.shared)
     bck_extract!(prog, fn)
@@ -5375,6 +5403,10 @@ function _borrowck_pass!(ir::IRCode, sv::OptimizationState)
     elseif v !== nothing
         sv.src.inlining = SRC_FLAG_NEVER_INLINE # its callers were compiled as if it returned
         return BorrowckState(prog, fn, bck_reject(ir, prog, fn, v[1], v[2]), true)
+    end
+    if checked.ir === nothing # refused as a whole, so there is no code in which to look for hints
+        bck_remove_guard!(ir)
+        return bck_give_shared!(shared)
     end
     prog = BckProgram(all_.interp, all_.shared, all_.record[]; compiled=true)
     fn = bck_callee!(prog, mi, :call, nothing, 0)
@@ -5391,6 +5423,118 @@ function _borrowck_pass!(ir::IRCode, sv::OptimizationState)
         return BorrowckState(prog, fn, ir, false)
     end
     return BorrowckState(prog, fn, bck_remove_guard!(ir), false)
+end
+
+# The same with the code `allcalls` from `bck_keep_calls`, which has what would be inferred once more. It is `ir` and the calls that were removed from it, each
+# at its place. So a single analysis is enough, and the hints can be put at the same places in `ir`. A removed call counts as a use of its operands,
+# so a hint may come later than without it, but not earlier. Returns `missing` if there is an error, or a call was removed and something was refused.
+# Then the method is checked the other way, which decides.
+function bck_pass_whole!(allcalls::IRCode, ir::IRCode, sv::OptimizationState, mi::MethodInstance, shared::BckShared)
+    prog = BckProgram(BorrowInterpreter(shared; compiled=true), shared; compiled=true)
+    fn = bck_callee!(prog, mi, :call, nothing, 0)
+    fn.annotated && fn.status === :checked || return bck_give_shared!(shared)
+    bck_extract!(prog, fn, allcalls, compute_ir_rettype(ir))
+    bck_first_error!(prog, fn) === nothing || return missing
+    bck_accounts_for(prog, fn, allcalls, ir) || return missing
+    BCK_HINTS[] && bck_place_hints!(prog, fn)
+    # An object that nobody needs may not be there when the code runs
+    filter!(h::BckHint -> ir.stmts[fn.ssa[h.var]][:stmt] !== nothing, fn.hints)
+    bck_add_lookups!(prog, sv)
+    bck_keep!(prog, fn)
+    isempty(fn.hints) && return BorrowckState(prog, fn, bck_remove_guard!(ir), false)
+    sv.src.inlining = SRC_FLAG_NEVER_INLINE # so that all hints are in code that was checked
+    BCK_STATS[3] += 1
+    return BorrowckState(prog, fn, ir, false)
+end
+
+# Does the result of inference have all code that the checker has to see? It does not if inference has left out a branch, or what comes after a call, and this
+# may be because a call was evaluated, which `BorrowInterpreter` does not do.
+function bck_is_whole(ci::CodeInfo, sv::OptimizationState)
+    code, types, unreachable = ci.code, ci.ssavaluetypes::Vector{Any}, sv.unreachable
+    left_out = computed = false
+    for i = 1:length(code)
+        i in unreachable && continue
+        stmt = code[i]
+        t = types[i]
+        if isa(stmt, GotoIfNot)
+            left_out |= i + 1 in unreachable || stmt.dest in unreachable
+        elseif isa(stmt, EnterNode)
+            left_out |= stmt.catch_dest in unreachable
+        elseif !isa(sv.stmt_info[i], NoCallInfo)
+            t === Bottom && bck_was_evaluated(sv.stmt_info[i]) && return false
+            computed |= isa(t, PartialStruct) || isa(t, Const) && !issingletontype(widenconst(t))
+        end
+        left_out && computed && return false
+    end
+    return true
+end
+
+# A copy of this code after `compact!` which still has the calls that nobody needs
+function bck_keep_calls(ir::IRCode)
+    new = bck_copy_ir(ir)
+    for stmts in (new.stmts, new.new_nodes.stmts), i = 1:length(stmts)
+        stmts[i][:flag] &= ~IR_FLAG_TERMINATES # so they are not `IR_FLAGS_REMOVABLE`
+    end
+    return compact!(new)
+end
+
+# Is each statement of `ir` the same as in `allcalls`, or was it removed?
+function bck_same_places(allcalls::IRCode, ir::IRCode)
+    length(allcalls.stmts) == length(ir.stmts) || return false
+    for i = 1:length(ir.stmts)
+        stmt = ir.stmts[i][:stmt]
+        stmt === nothing || bck_same_stmt(stmt, allcalls.stmts[i][:stmt]) || return false
+    end
+    return true
+end
+function bck_same_stmt(@nospecialize(a), @nospecialize(b))
+    a === b && return true
+    if isa(a, Expr)
+        isa(b, Expr) && a.head === b.head && length(a.args) == length(b.args) || return false
+        for i = 1:length(a.args)
+            bck_same_stmt(a.args[i], b.args[i]) || return false
+        end
+        return true
+    elseif isa(a, PhiNode)
+        return isa(b, PhiNode) && a.edges == b.edges && bck_same_values(a.values, b.values)
+    elseif isa(a, PhiCNode)
+        return isa(b, PhiCNode) && bck_same_values(a.values, b.values)
+    end
+    return false
+end
+function bck_same_values(a::Vector{Any}, b::Vector{Any})
+    length(a) == length(b) || return false
+    for i = 1:length(a)
+        isassigned(a, i) == isassigned(b, i) || return false
+        isassigned(a, i) && !bck_same_stmt(a[i], b[i]) && return false
+    end
+    return true
+end
+
+function bck_was_evaluated(@nospecialize(info::CallInfo))
+    if isa(info, ApplyCallInfo)
+        for a in info.arginfo
+            a === nothing && continue
+            for c in a.each
+                bck_was_evaluated(c.info) && return true
+            end
+        end
+        return bck_was_evaluated(info.call)
+    elseif isa(info, UnionSplitApplyCallInfo)
+        for x in info.infos
+            bck_was_evaluated(x) && return true
+        end
+        return false
+    elseif isa(info, ModifyOpInfo) || isa(info, TaskCallInfo) || isa(info, MethodResultPure) || isa(info, VirtualMethodMatchInfo)
+        return bck_was_evaluated(info.info)
+    end
+    isa(info, Union{MethodMatchInfo,UnionSplitInfo,InvokeCallInfo}) || return !isa(info, NoCallInfo)
+    k = 0
+    for i = 1:nsplit(info)::Int, _ in getsplit(info, i)
+        k += 1
+        isa(getresult(info, k), Union{ConcreteResult,SemiConcreteResult}) && return true
+    end
+    return false
 end
 
 # Is everything that was refused in the code with all calls, `all_`, also refused in the code that runs? If not, then a call was evaluated or removed
@@ -5413,6 +5557,24 @@ function bck_accounts_for(prog::BckProgram, all_::BckProgram)
     end
     return true
 end
+
+# The same for one analysis of all calls in `fn`: it is so if nothing was refused, or no call was removed.
+function bck_accounts_for(prog::BckProgram, fn::BckFn, allcalls::IRCode, ir::IRCode)
+    Base.any(f::BckFn -> f.tainted || !isempty(f.violations), prog.fns) || return true
+    for v in fn.violations
+        (v.idx <= 0 || v.idx > length(ir.stmts) || ir.stmts[v.idx][:stmt] === nothing) && return false
+    end
+    for i = 1:length(ir.stmts)
+        ir.stmts[i][:stmt] === nothing || continue
+        stmt = allcalls.stmts[i][:stmt]
+        isa(stmt, Expr) && !bck_is_plain_builtin(stmt, allcalls) && return false
+    end
+    return true
+end
+# A builtin function that only looks at values, and calls nothing
+bck_is_plain_builtin(stmt::Expr, ir::IRCode) = isexpr(stmt, :call) &&
+    contains_is(BCK_PLAIN_BUILTINS, singleton_type(argextype(stmt.args[1], ir)))
+const BCK_PLAIN_BUILTINS = Any[Core.:(===), Core.isa, Core.typeof, Core.apply_type, Core.tuple, Core.getfield, Core.Intrinsics.not_int]
 
 ### keeping what was found out, for the next method
 #
@@ -5588,7 +5750,7 @@ end
 
 # The violation for which the compiler would replace the code of `mi` by an error. This does the same as `borrowck_pass!`.
 function bck_compiled_error(mi::MethodInstance, shared::BckShared)
-    prog = BckProgram(BorrowInterpreter(shared), shared; compiled=true)
+    prog = BckProgram(BorrowInterpreter(shared; compiled=true), shared; compiled=true)
     fn = bck_callee!(prog, mi, :call, nothing, 0)
     bck_extract!(prog, fn)
     r = bck_first_error!(prog, fn)

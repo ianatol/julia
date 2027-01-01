@@ -1176,15 +1176,19 @@ function run_passes_ipo_safe(
         error("invalid `optimize_until` argument, no such optimization pass")
     end
 
+    # Can the borrow checker use what inference has found here? This is not known later
+    whole = bck_has_meta(ci) && Core.invoke_in_world(bck_world(), bck_is_whole, ci, sv)::Bool
+
     __stage__ = 0  # used by @pass
     # NOTE: The pass name MUST be unique for `optimize_until::String` to work
     @pass "CC: CONVERT"   ir = convert_to_ircode!(ci, sv)
     @pass "CC: SLOT2REG"  ir = slot2reg(ir, ci, sv)
+    allcalls = whole ? Core.invoke_in_world(bck_world(), bck_keep_calls, ir)::IRCode : nothing
     # TODO: Domsorting can produce an updated domtree - no need to recompute here
     @pass "CC: COMPACT_1" ir = compact!(ir)
     # A method with an ownership signature is checked here, while its calls still have the names that signatures belong to
     checked = bck_has_meta(ir)
-    hinted = checked ? Core.invoke_in_world(bck_world(), borrowck_pass!, ir, sv)::Union{Nothing,BorrowckState} : nothing
+    hinted = checked ? Core.invoke_in_world(bck_world(), borrowck_pass!, ir, sv, allcalls)::Union{Nothing,BorrowckState} : nothing
     hinted === nothing || (ir = hinted.ir)
     @pass "CC: INLINING"  ir = ssa_inlining_pass!(ir, sv.inlining, ci.propagate_inbounds)
     # @zone "CC: VERIFY 2" verify_ir(ir)

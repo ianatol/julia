@@ -394,6 +394,12 @@ knows, is dropped if its result is not used. But there may be an error in such a
 an interpreter that evaluates nothing (`BorrowInterpreter`; the exceptions are the functions in `BCK_HARMLESS`), and it looks at the code before calls are
 dropped (`bck_infer`).
 
+When a method is compiled, this is mostly what inference has found just before. So the compiler hands over that code, with the calls that it is about to drop
+(`bck_keep_calls`), and then nothing is inferred again. The hints come from the same analysis, as each statement has the same place in the code that runs.
+A call that is dropped still counts as a use there, so a hint may come later than it could, but not earlier.
+This is not done if inference has left out a branch or what comes after a call, and an evaluated call may be the reason (`bck_is_whole`). If
+there is an error, or a call is dropped and something was refused, then the method is checked once more with what `bck_infer` finds, and that decides.
+
 | Julia | operation |
 |:--|:--|
 | `%new` of a mutable type; `memorynew` | `alloc` |
@@ -825,7 +831,8 @@ read from the source of a method stays, as that never changes.) Each result has 
 table lookups that it rests on, and whoever uses it takes over its edges, so a later method invalidates the same code as if everything had
 been found out again. Both checkers of `check_program` take about 5 ms for each method.
 
-Most of the time goes to functions of Base, which are inferred once more to find the calls that are not resolved. What comes out of this is the
+A good part of the time goes to functions of Base, which are inferred once more to find the calls that are not resolved. For the compiler, constants are only
+propagated into calls that the native interpreter would do this for, because the callee could be inlined. What comes out of this is the
 same for each program, so it is stored in the system image for the signatures in `base/borrowck_answers.jl` and all that they lead to
 (`BCK_ANSWERS`, see `bck_keep_answers!`). Only good answers are stored: that nothing a function gets to can be a method of others, and that no
 handler in there keeps an exception. Each one is a `CodeInstance` of a method that is never called, with edges to all that it relies on. So the

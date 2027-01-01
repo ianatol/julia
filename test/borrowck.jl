@@ -3387,6 +3387,14 @@ end
     @test refused(why, P.f3, (Vector{Int}, Int)) && refused(why, P.f7, (Int,)) && refused(why, P.f9, (Int16,))
     @test refused("method of others in Base", P.f10, (Int,)) && refused(why, P.f11, (Int,)) && refused("an internal function of Base", P.f12)
     @test rules(P.h1, (Int,)) == [:unsupported]
+    # refused as a whole when it is compiled, which is not a failure of the checker
+    BC.BCK_REASONS[] = Any[]
+    try
+        @test compiled_hints(P.f7, (Int,)) == (0, 0)
+        @test !any(r -> occursin("the checker has failed", last(r)), BC.BCK_REASONS[])
+    finally
+        BC.BCK_REASONS[] = nothing
+    end
     @test refused(why, P.f13, (Int,)) && refused(why, P.f14, (Int,)) && refused(why, P.f15, (Int16,))
     @test accepted(P.g3, (Int,))
     @test compiled_hints(P.h1, (Int,)) == (0, 0) && compiled_hints(P.h2, (Int,))[1] == 2
@@ -3864,6 +3872,44 @@ end
         end
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == ""
+end
+
+# The compiler checks the code that inference has already, if nothing that the checker has to see is missing there. The outcome has to be the same as
+# when the checker infers the method itself.
+@testset "code from inference" begin
+    code = raw"""
+        using Base: @own, @borrowck, move
+        const BC = Base.Compiler
+        mutable struct Box; x::Int; v::Vector{Int}; end
+        @own b=:move function eat(b::Box) b.x end
+        @borrowck function unused(n::Int) b = Box(n, [n]); r = eat(move(b)); b.x; return r end # nobody needs `b.x`, so it is removed
+        @borrowck function dead(n::Int) b = Box(n, [n]); r = eat(move(b)); t = gcd(4, 6); t == 7 && (r += b.x); return r end # only evaluation shows that this is dead
+        @borrowck function sums(n::Int) v = fill(n, n); w = v .+ 1; return sum(w) + length(v) end
+        @borrowck function object(n::Int) b = Box(n, Int[]); c = (b, n); w = fill(n, 9); return w[n] end # `c` is removed
+        @borrowck function loop(n::Int) r = 0; for i in 1:n; b = Box(i, Int[]); q = (b, i); v = fill(i, i); r += length(v); end; return r end
+        @borrowck function branch(n::Int) v = n > 3 ? fill(1, n) : Int[]; isempty(v) && return 0; return v[1] + length(v) end
+        @borrowck function given(v::Vector{Int}) w = sort(v); return w[1] end
+        # what becomes of a method: whether the checker has used the code from inference, whether it is an error, and the hints
+        function outcome(f, T, reuse)
+            interp = BC.NativeInterpreter(Base.get_world_counter())
+            opt = BC.OptimizationState(BC.typeinf_frame(interp, Base.method_instance(f, T), false), interp)
+            whole = BC.bck_is_whole(opt.src, opt)
+            ir = BC.run_passes_ipo_safe(opt.src, opt, "CC: SLOT2REG")
+            allcalls = whole ? BC.bck_keep_calls(ir) : nothing
+            ir = BC.compact!(ir)
+            whole && !BC.bck_same_places(allcalls, ir) && error(f)
+            r = BC.borrowck_pass!(ir, opt, reuse ? allcalls : nothing)
+            BC.bck_give_shared!(r.prog.shared)
+            return whole, r.rejected, Any[(r.fn.ssa[h.var], [getfield(h, x) for x in fieldnames(typeof(h)) if x !== :id && x !== :var]...) for h in r.fn.hints]
+        end
+        for (f, T, whole, rejected) in ((unused, Tuple{Int}, true, true), (dead, Tuple{Int}, false, true), (sums, Tuple{Int}, true, false),
+                (object, Tuple{Int}, true, false), (loop, Tuple{Int}, true, false), (branch, Tuple{Int}, true, false), (given, Tuple{Vector{Int}}, true, false))
+            a, b = outcome(f, T, true), outcome(f, T, false)
+            (a == b && a[1:2] == (whole, rejected) && isempty(a[3]) == rejected) || println(f, ": ", a, ", not ", b)
+        end
+        print(object(5), loop(4), branch(5), sums(3))
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == "510615"
 end
 
 # Answers about functions of Base that are stored in the system image: each one that is still valid has to be what the checker finds out without them, and
