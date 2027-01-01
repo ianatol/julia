@@ -187,7 +187,7 @@ end
         """)
     V, U, Pp, Like = get(m, :V), get(m, :U), get(m, :P), get(m, :Like)
     TE = Core.TypeEgal
-    both(mi, T) = (invokelatest(BC.makes_own, mi, T) || invokelatest(BC.is_closure_type, T), invokelatest(BC.account_constructs, mi, T))
+    both(mi, T) = (invokelatest(BC.makes_own, mi, T) || invokelatest(BC.is_closure_type, T), invokelatest(BC.account_constructs, mi, T, Base.get_world_counter()))
     plain, I = instance(m, :plain, Int), Int
     # the body with keywords has the type as a later argument
     body = only(x for x in (C.specialize_method(only(methods(f)), Tuple{typeof(f),I,TE{V},I,I}, Core.svec()) for f in (get(m, n).instance for n in names(m; all=true) if occursin("kw_body", string(n)))))

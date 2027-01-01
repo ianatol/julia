@@ -297,7 +297,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
                 (V_sp <: ft || contains_is(seen_ft, ft)) && continue
                 push!(seen_ft, ft)
                 csig = Tuple{typeof(Base.convert),Type{ft},V_sp}
-                sr = findall(csig, method_table(interp); limit=16)
+                sr = bck_findall(prog, csig, 16, true)
                 sr === nothing && (ok_sp = false; break)
                 bck_lookup!(prog, csig)
                 if isa(ft, Union) && Nothing <: ft && length(sr) == 1 && bck_is_base(sr[1].method) && sr[1].method.module === Base &&
@@ -306,7 +306,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
                     ft_nn = typesubtract(ft, Nothing, 16)
                     if ft_nn !== ft
                         csig2 = Tuple{typeof(Base.convert),Type{ft_nn},V_sp}
-                        sr2 = findall(csig2, method_table(interp); limit=16)
+                        sr2 = bck_findall(prog, csig2, 16, true)
                         sr2 === nothing && (ok_sp = false; break)
                         bck_lookup!(prog, csig2)
                         for match in sr2; push!(sub_mis, specialize_method(match)); end

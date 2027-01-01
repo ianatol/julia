@@ -107,9 +107,9 @@ const ERRORS = [
         "f, (Int,)", "const G = [1]\n@borrowck f(n::Int) = G === nothing ? 1 : n", identity),
     ("A5", "gate.jl", "= operand(K, ref, only_accessed(ir, idx))", "= operand(K, ref, true)",
         "f, (Int,)", "module Data; const n = 1; end\n@borrowck g(x) = 1\n@borrowck f(i::Int) = g(Data) + i", identity),
-    ("A6", "gate.jl", "    if !is_julia_type(t) && !is_opaque(t) && !has_pointer(t)\n        makes_own(fn.key.mi, t) || is_closure_type(t) || return", "    if !is_opaque(t) && !has_pointer(t)\n        true || return",
+    ("A6", "gate.jl", "    if !is_julia_type(t) && !is_opaque(t) && !has_pointer(t)\n        makes_own(fn.key.mi, t) || is_closure_type(t, K.world) || return", "    if !is_opaque(t) && !has_pointer(t)\n        true || return",
         "f, (Vector{Int},)", NEW * "@borrowck f(v::Vector{Int}) = (n = length(v); s = 0; for i in @new(UnitRange{Int}, n, -n); s += v[i]; end; s)", identity),
-    ("A6", "gate.jl", "makes_own(fn.key.mi, t) || is_closure_type(t) || return", "true || return",
+    ("A6", "gate.jl", "makes_own(fn.key.mi, t) || is_closure_type(t, K.world) || return", "true || return",
         "f, (Int,)", NEW * "struct V; a::Int; @borrowck V(a::Int) = a == 1 ? new(a) : throw(1); end\n@borrowck f(n::Int) = @new(V, n).a", identity),
     ("A1", "gate.jl", "    found_by_dispatch(types[1]) || return nothing\n", "",
         "f, (Core.OpaqueClosure{Tuple{Int},Int}, Int)", "@borrowck (o::Core.OpaqueClosure{Tuple{Int},Int})(x::Int) = x\n@borrowck f(o::Core.OpaqueClosure{Tuple{Int},Int}, x::Int) = o(x)", identity),
@@ -145,7 +145,7 @@ const ERRORS = [
         "f, (Ptr{Int},)", "@borrowck f(p::Ptr{Int}) = 1", identity),
     ("A14", "tables.jl", "BuiltinRule(isa, 2, 2, B_TEST)", "BuiltinRule(isa, 2, 2, B_ANY)",
         "f, (Int,)", "@borrowck f(n::Int) = (T = Ref{DataType}(Int)[]; n isa T ? 1 : 2)", identity),
-    ("A6", "gate.jl", "        u === Core.Box || u isa TypeVar && u.name === Base.Symbol(fieldname(t, i), \"_type\") || return false\n", "",
+    ("A6", "gate.jl", "    supertype(t) === Function && !ismutabletype(t) && t.name.singletonname !== t.name.name || return false\n", "    return true\n",
         "f, (Int,)", NEW * "struct var\"#F\" <: Function; a::Int; var\"#F\"(a) = a == 1 ? new(a) : throw(1); end\n@borrowck f(n::Int) = @new(var\"#F\", n).a", identity),
     # each shape of code that the compiler gets wrong
     (("A15", "interface.jl", "    if why !== nothing\n", "    if false\n", "f, (Int,)", source, identity) for source in (

@@ -387,6 +387,17 @@ end
         @test freed(Memory{Float32}(undef, 10^6)) # starts past its allocation
         @test freed(AtomicMemory{Int}(undef, 1000))
         @test freed(fill!(Memory{Union{Int,Nothing}}(undef, 1000), nothing))
+        # Buffers with references, also one that was in the remembered set. Marking finds the `Memory` without its data.
+        let ms = Any[fill!(Memory{Any}(undef, 1000), nothing), fill!(Memory{Tuple{Int,Any}}(undef, 1000), (1, 2)),
+                     fill!(Memory{String}(undef, 1000), "")]
+            GC.gc(); GC.gc()
+            ms[1][7] = Ref(1); ms[2][7] = (1, Ref(2)); ms[3][7] = string(3)
+            for m in ms
+                @test (freed(m), typeof(m)) == (true, typeof(m))
+            end
+            GC.gc(false); GC.gc()
+            @test all(released, ms)
+        end
         let ms = [Memory{Int}(undef, 1000) for _ in 1:20], old = Memory{Int}(undef, 10^5)
             @test freed(ms[10]) && freed(ms[20]) && freed(ms[1])
             GC.gc(); GC.gc()
@@ -425,8 +436,6 @@ end
     end
     @test ignored(Memory{Int}(undef, 0))
     @test ignored(Memory{UInt8}(undef, 100))
-    @test ignored(fill!(Memory{Any}(undef, 1000), nothing))
-    @test ignored(fill!(Memory{Tuple{Int,Any}}(undef, 1000), (1, 2)))
     @test ignored(Base.StringMemory(5000))
     @test ignored(unsafe_wrap(Memory{Int}, Ptr{Int}(Libc.malloc(8000)), 1000; own=true))
 

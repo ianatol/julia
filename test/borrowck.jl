@@ -4284,4 +4284,3 @@ end
         """
     @test readchomp(addenv(`$(Base.julia_cmd()) --startup-file=no -e $code_poison`, "JULIA_GC_POISON_RELEASED" => "1")) == "true"
 end
-
