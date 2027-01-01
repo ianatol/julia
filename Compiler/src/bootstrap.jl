@@ -56,6 +56,12 @@ function precompile_borrowck!(entries::Vector{Any})
     return nothing
 end
 
+# Store what the borrow checker finds out about these signatures of Base, and about all that they lead to
+function keep_borrowck_answers!(sigs::Vector{Any})
+    args = Any[bck_keep_answers!, sigs, tls_world_age()]
+    return ccall(:jl_call_in_typeinf_world, Any, (Ptr{Any}, Cint), args, length(args))::Int
+end
+
 function check_methods!(entries::Vector{Any}, world::UInt)
     for (f, types) in entries
         tt = Tuple{Core.Typeof(f), (types::DataType).parameters...}

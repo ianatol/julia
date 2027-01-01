@@ -391,13 +391,16 @@ struct BckShared
     callees::IdDict{Any,Any}    # method instance => (BckFn, BckCaught, record, `fns` and `bykey` of the program), for methods with a signature that
                                 # were checked for the compiler
     catches::IdDict{Any,Any}    # see `bck_catches`: what was asked => (answer, record), if the answer has nothing to do with the program
+    inferred::IdDict{MethodInstance,Any}    # see `bck_inferred`: only for the two programs of one method
+    answers::IdDict{Any,Any}    # see `bck_answer_record`: (key of an answer, whether the caller needs all of it) => the record
+    keeping::RefValue{Any}      # see `bck_keep_answers!`: the methods that will have an answer, and the one that is looked at now
     # These two are only about the source of a method, which never changes. So they are good for all worlds
     metas::IdDict{Method,Any}   # see `bck_method_meta`
     sources::IdDict{Method,CodeInfo}    # see `bck_source`
 end
 BckShared(world::UInt, metas::IdDict{Method,Any}=IdDict{Method,Any}(), sources::IdDict{Method,CodeInfo}=IdDict{Method,CodeInfo}()) =
     BckShared(world, IdDict{MethodInstance,CodeInstance}(), IdDict{Any,Any}(), IdDict{Any,Any}(), BckRecord(), IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{Any,Any}(),
-              IdDict{Any,Any}(), IdDict{Any,Any}(), metas, sources)
+              IdDict{Any,Any}(), IdDict{Any,Any}(), IdDict{MethodInstance,Any}(), IdDict{Any,Any}(), RefValue{Any}(nothing), metas, sources)
 
 struct BckProgram{I<:AbstractInterpreter}
     interp::I
@@ -994,6 +997,11 @@ function bck_follow_all!(prog::BckProgram, @nospecialize(tt), todo::Vector{BckRe
         isa(ci, CodeInstance) && ci.min_world <= BCK_OWN_WORLD[] || !bck_is_rebound(prog, m) || return bck_str(BCK_WHY_REBOUND, ": in `", m.name, "`")
         # Is there native code? Then an edge to it is enough, since it has edges itself.
         looked &= !isa(ci, CodeInstance) || get(prog.interp.codes, mi, nothing) === ci
+        if !streams && bck_is_answered(prog, mi)
+            push!(seen, mi)
+            bck_use_answer!(prog, mi, looked)
+            continue
+        end
         if isa(ci, CodeInstance) && isdefined(ci, :edges)
             if bck_all_resolved(decode_effects(ci.ipo_purity_bits))
                 push!(seen, mi)
@@ -1037,6 +1045,234 @@ function bck_follow_all!(prog::BckProgram, @nospecialize(tt), todo::Vector{BckRe
     return nothing
 end
 
+### answers that are kept in the system image
+#
+# Most of the time of a check goes to functions of Base: they are inferred once more, to find the calls that are not resolved. The answer is the same
+# for each program, until somebody defines a method or a constant that matters for it. So the answers for what many programs use are found when
+# the system image is built, see `bck_keep_answers!`, and only good ones are kept: nothing that the function can get to is a method of others, no
+# matter what it was given.
+#
+# What an answer relies on are the same edges that a method gets which was checked. They are the edges of a `CodeInstance`, so that the runtime ends its
+# range of worlds when one of them changes. It belongs to a method that is never called, `BckAnswers.answer`, so this has no effect on native code.
+# An answer has only the edges of one method, and one to each answer that it relies on.
+
+struct BckAnswer
+    # What a caller has to rely on: edges, and other answers, each as its key and whether all of it is needed. First for a caller that has an edge to this
+    # method, and then for others, which need all the edges of the `CodeInstance`.
+    edges::Vector{Any}
+    uses::Vector{Any}
+    alluses::Vector{Any}
+    handlers::UInt8     # see `bck_catches`: what is known about the handlers in there
+    closed::Bool        # is this an answer for `bck_not_closed`? If not, then it is only about handlers
+    rt::Any             # the type of the result
+end
+const ANSWER_QUIET   = 0x01 # no handler in there can keep an exception, if the search looks at what may get an object, whatever object that is
+const ANSWER_ALL     = 0x02 # the same if it looks at everything
+const ANSWER_HANDLER = 0x04 # there is a handler
+const ANSWER_SKIPPED = 0x08 # there is a call that is not resolved, before an error
+# Method instance, or signature with a stream that is not known, see `bck_streams_not_closed` => code instance with the answer. There is one for all of
+# these signatures, also as `IO`, and `BckAnswers` => one for all names. This is only written for the system image
+const BCK_ANSWERS = IdDict{Any,CodeInstance}()
+const BCK_USE_ANSWERS = RefValue{Bool}(true)    # for tests
+# In a module of its own, since the runtime does not use edges for names of the module that a method belongs to
+baremodule BckAnswers
+    answer(key) = nothing
+end
+
+function bck_known_answer(prog::BckProgram, @nospecialize key)
+    BCK_USE_ANSWERS[] || return nothing
+    ci = get(BCK_ANSWERS, key, nothing)
+    ci === nothing && return nothing
+    world = get_inference_world(prog.interp)
+    return bck_holds_in(ci, world) && bck_holds_in(BCK_ANSWERS[BckAnswers], world) ? ci : nothing
+end
+function bck_is_answered(prog::BckProgram, mi::MethodInstance)
+    keeping = prog.shared.keeping[]
+    keeping === nothing || return mi in (keeping[1]::IdSet{Any}) && mi !== keeping[2]
+    ci = bck_known_answer(prog, mi)
+    return ci !== nothing && bck_answer(ci).closed
+end
+bck_answer(ci::CodeInstance) = ci.analysis_results::BckAnswer
+bck_holds_in(ci::Core.CodeInstance, world::UInt) = ci.min_world <= world <= ci.max_world
+
+# All global names in the lowered code of a method. There is no edge for most of them: the runtime looks for a name in the code of all methods
+# when it is bound again. See `bck_is_rebound`, which does not have to be asked for an answer.
+function bck_bindings!(names::IdSet{Any}, @nospecialize(x), code::Vector{Any}, world::UInt)
+    isa(x, ReturnNode) && return isdefined(x, :val) ? bck_bindings!(names, x.val, code, world) : nothing
+    isa(x, GotoIfNot) && return bck_bindings!(names, x.cond, code, world)
+    if isa(x, Expr)
+        if isexpr(x, :call, 3) && isa(x.args[1], GlobalRef) && x.args[1].name === :getproperty && isa(x.args[3], QuoteNode) # `Module.name`
+            t = bck_lowered_type(x.args[2], code, world)
+            isa(t, Const) && isa(t.val, Module) && isa(x.args[3].value, Symbol) && bck_bindings!(names, GlobalRef(t.val, x.args[3].value), code, world)
+        end
+        for a in x.args
+            bck_bindings!(names, a, code, world)
+        end
+    elseif isa(x, GlobalRef)
+        push!(names, convert(Core.Binding, x))
+    end
+    return nothing
+end
+
+# Rely on the answer for `key`. `looked`: the caller has no edge to this method
+bck_use_answer!(prog::BckProgram, @nospecialize(key), looked::Bool) = bck_use!(prog, bck_answer_record(prog, key, looked))
+function bck_answer_record(prog::BckProgram, @nospecialize(key), looked::Bool)
+    known = prog.shared.answers
+    id = Core.svec(key, looked)
+    record = get(known, id, nothing)
+    record === nothing || return record::BckRecord
+    record = known[id] = BckRecord()
+    ci = BCK_ANSWERS[key]
+    answer = bck_answer(ci)
+    bck_copy_edges!(record.edges, record.followed, looked ? ci.edges : answer.edges)
+    empty!(record.followed)
+    uses = looked ? answer.alluses : answer.uses
+    for i = 1:2:length(uses)
+        push!(record.uses, bck_answer_record(prog, uses[i], uses[i+1]::Bool))
+    end
+    return record
+end
+
+# Find answers for these signatures, and for all methods that they lead to which need one. Called once, when the system image is built
+const BCK_LONG_SEARCH = 20  # for a method that is resolved, there is only an answer about handlers, if as many methods have to be looked at
+function bck_keep_answers!(sigs::Vector{Any}, world::UInt)
+    shared = BckShared(world)
+    prog = BckProgram(BorrowInterpreter(shared), shared)
+    roots = IdSet{MethodInstance}()
+    for sig in sigs
+        ms = findall(sig, method_table(prog.interp); limit=16)
+        ms === nothing && continue
+        for match in ms
+            bck_is_base(match.method) && push!(roots, specialize_method(match))
+        end
+    end
+    closed(mi::MethodInstance, looked::Bool, seen::IdSet{Any}) = begin
+        prog.record[] = BckRecord()
+        later = Pair{Any,String}[]
+        why = bck_follow_all!(prog, mi.specTypes, BckReached[BckReached(mi, looked, false)], seen, later, Any[], Any[], false, false)
+        (why === nothing && isempty(later), prog.record[])
+    end
+    BCK_USE_ANSWERS[] = false
+    found = IdSet{Any}()
+    for mi in roots
+        seen = IdSet{Any}()
+        mi in found || closed(mi, true, seen)[1] || continue
+        for x in seen
+            haskey(shared.frames, x) && push!(found, x) # else it was resolved, and nothing has to be found out again
+        end
+    end
+    # Each of them as it is, with the others as known. Their records are empty, and stand for an edge to the answer. Output to `stdout` has one record
+    # for all.
+    known = shared.answers
+    stands = IdDict{BckRecord,Any}(shared.ofstreams => Core.svec(IO, true))
+    for mi in found, looked in (false, true)
+        id = Core.svec(mi, looked)
+        empty_ = known[id] = BckRecord()
+        stands[empty_] = id
+    end
+    alone = IdDict{Any,Any}()
+    for mi in found
+        shared.keeping[] = (found, mi)
+        ok1, record = closed(mi, false, IdSet{Any}())
+        ok2, full = closed(mi, true, IdSet{Any}())
+        ok1 && ok2 || error("borrowck: an answer is not as it was")
+        alone[mi] = (record, full)
+    end
+    shared.keeping[] = nothing
+    for mi in found
+        record, full = alone[mi]::Tuple{BckRecord,BckRecord}
+        # what `full` has an edge to already, also through other answers
+        todo = Any[mi]
+        while !isempty(todo)
+            r = (alone[pop!(todo)]::Tuple{BckRecord,BckRecord})[2]
+            for u in r.uses
+                x = get(stands, u, nothing)
+                (x === nothing || x[1] === IO || x[1] in full.followed) && continue
+                push!(full.followed, x[1])
+                push!(todo, x[1])
+            end
+        end
+        prog.record[] = BckRecord()
+        flags, _ = bck_handlers_of(prog, mi, full)
+        push!(full.edges, mi) # If there is native code, then only this leads to what it relies on
+        push!(full.uses, prog.record[])
+        push!(record.uses, prog.record[])
+        bck_keep_answer!(prog, mi, stands, record, full, flags, true, bck_return_type(prog, mi))
+    end
+    native = InternalCodeCache(nothing, WorldRange(world))
+    for mi in roots
+        ci = get(native, mi, nothing)
+        (ci === nothing || mi in found || !isdefined(ci, :rettype)) && continue
+        prog.record[], full = BckRecord(), BckRecord()
+        flags, n = bck_handlers_of(prog, mi, full)
+        (flags & (ANSWER_QUIET | ANSWER_ALL) == 0x00 || n < BCK_LONG_SEARCH) && continue
+        push!(full.edges, mi)
+        push!(full.uses, prog.record[])
+        bck_keep_answer!(prog, mi, stands, prog.record[], full, flags, false, ci.rettype)
+    end
+    delete!(stands, shared.ofstreams)
+    bck_keep_answer!(prog, IO, stands, BckRecord(), shared.ofstreams, 0x00, true, Any)
+    for (tt, why) in shared.streams
+        why === nothing && (BCK_ANSWERS[tt] = BCK_ANSWERS[IO])
+    end
+    names = IdSet{Any}()
+    for (mi, _) in shared.frames
+        m = mi.def::Method
+        isdefined(m, :source) || continue
+        code = bck_source(prog, m).code
+        for x in code
+            bck_bindings!(names, x, code, world)
+        end
+    end
+    bck_keep_answer!(prog, BckAnswers, stands, BckRecord(), BckRecord(Any[names...], IdSet{Any}(), IdSet{BckRecord}()), 0x00, false, Any)
+    BCK_USE_ANSWERS[] = true
+    return length(BCK_ANSWERS)
+end
+function bck_keep_answer!(prog::BckProgram, @nospecialize(key), stands::IdDict{BckRecord,Any}, record::BckRecord, full::BckRecord, flags::UInt8, closed::Bool,
+                          @nospecialize(rt))
+    # The edges of a record and those that it uses, each one once. Those that stand for an answer are collected in `uses`
+    function collect_(r::BckRecord)
+        own, others, done = Any[], Any[], IdSet{Any}()
+        seen, todo = IdSet{BckRecord}(), BckRecord[r]
+        while !isempty(todo)
+            r = pop!(todo)
+            r in seen && continue
+            push!(seen, r)
+            x = get(stands, r, nothing)
+            x === nothing || (push!(others, x[1], x[2]); continue)
+            bck_copy_edges!(own, done, r.edges)
+            for u in r.uses
+                push!(todo, u)
+            end
+        end
+        return own, others
+    end
+    world = get_inference_world(prog.interp)
+    edges, uses = collect_(record)
+    all_, alluses = collect_(full)
+    # The native code itself, and not only its method, so that it stays in the system image, with its own edges
+    native = InternalCodeCache(nothing, WorldRange(world))
+    for i = 1:length(all_)
+        e = all_[i]
+        isa(e, MethodInstance) && (all_[i] = get(native, e, e))
+    end
+    for i = 1:2:length(alluses)
+        push!(all_, bck_answer_instance(prog, alluses[i]))
+    end
+    forward = Core.svec(all_...)
+    ci = CodeInstance(bck_answer_instance(prog, key), :borrowck, Nothing, Any, nothing, nothing, Int32(0), world, typemax(UInt), zero(UInt32),
+                      BckAnswer(edges, uses, alluses, flags, closed, rt), nothing, forward)
+    store_backedges(ci, forward)
+    BCK_ANSWERS[key] = ci
+    return
+end
+function bck_answer_instance(prog::BckProgram, @nospecialize key)
+    T = isa(key, MethodInstance) ? key.specTypes : key
+    f = BckAnswers.answer
+    m = (findall(Tuple{typeof(f),Any}, method_table(prog.interp))::MethodLookupResult)[1].method
+    return specialize_method(m, Tuple{typeof(f),Core.Typeof(T)}, Core.svec())
+end
+
 # `stdout` and `stderr` are global variables of the type `IO`. The guarantee assumes that they are streams of Julia itself that have a
 # lock, and they cannot be changed in checked code. So a call with one of them is followed for each kind of such streams.
 const BCK_STREAMS = Any[]
@@ -1062,6 +1298,10 @@ end
 function _bck_streams_not_closed(prog::BckProgram, @nospecialize(tt))
     known = prog.shared.streams
     haskey(known, tt) && return known[tt]::Union{Nothing,String}
+    if bck_known_answer(prog, tt) !== nothing
+        bck_use_answer!(prog, IO, true)
+        return nothing
+    end
     seen = get!(IdSet{Any}, known, IO)::IdSet{Any}
     known[tt] = nothing # it may get here again
     ps = (unwrap_unionall(tt)::DataType).parameters
@@ -1114,15 +1354,20 @@ function bck_push_edges!(todo::Vector{BckReached}, prog::BckProgram, edges::Simp
 end
 
 # Take over the edges of a method that was looked up, and has no native code
-function bck_follow!(prog::BckProgram, mi::MethodInstance, edges::SimpleVector)
-    done = prog.record[].followed
-    push!(done, mi)
-    to = prog.record[].edges
+function bck_follow!(prog::BckProgram, mi::MethodInstance, edges::SimpleVector, record::BckRecord=prog.record[])
+    push!(record.followed, mi)
+    return bck_copy_edges!(record.edges, record.followed, edges)
+end
+function bck_copy_edges!(to::Vector{Any}, done::IdSet{Any}, edges::Union{SimpleVector,Vector{Any}})
     i = 1
     while i <= length(edges)
         e = edges[i]
         # the edge is one element, or a type and what it leads to, or a number, a type, and that many methods
         n = isa(e, Type) ? 2 : isa(e, Int) ? 2 + Base.abs(e) : 1
+        if isa(e, MethodInstance) && (m = e.def; isa(m, Method) && m.module === BckAnswers)
+            i += 1 # it stands for another answer
+            continue
+        end
         key = n == 1 ? Core.svec(isa(e, CodeInstance) ? get_ci_mi(e) : e) : Core.svec(edges[i], edges[i+1])
         if !(key in done) # many methods have the same ones
             push!(done, key)
@@ -1884,6 +2129,21 @@ function bck_infer(interp::AbstractInterpreter, mi::MethodInstance)
     return compact!(ir), widenconst(ignorelimited(frame.result.result))
 end
 
+# The compiler checks a method twice, as it was written and as it runs, and what it calls is the same in both. The code is copied, since the
+# analysis changes it.
+function bck_inferred(prog::BckProgram, mi::MethodInstance)
+    prog.compiled || return bck_infer(prog.interp, mi)
+    known = prog.shared.inferred
+    r = get(known, mi, nothing)
+    if r === nothing
+        ir, rt = bck_infer(prog.interp, mi)
+        known[mi] = Core.svec(ir === nothing ? nothing : bck_copy_ir(ir), rt)
+        return ir, rt
+    end
+    ir, rt = r::SimpleVector
+    return ir === nothing ? nothing : bck_copy_ir(ir::IRCode), rt
+end
+
 function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=nothing, @nospecialize(givenrt=Any))
     fn.done = true
     mi = fn.mi::MethodInstance
@@ -1915,7 +2175,7 @@ function bck_extract!(prog::BckProgram, fn::BckFn, given::Union{Nothing,IRCode}=
     end
     ir, rt = given, givenrt
     if ir === nothing
-        ir, rt = bck_infer(prog.interp, mi)
+        ir, rt = bck_inferred(prog, mi)
         if ir === nothing
             bck_violation!(fn, :unsupported, 0, bck_str("`", m.name, "` cannot be inferred"))
             return bck_giveup!(fn)
@@ -5118,7 +5378,7 @@ function _borrowck_pass!(ir::IRCode, sv::OptimizationState)
     end
     prog = BckProgram(all_.interp, all_.shared, all_.record[]; compiled=true)
     fn = bck_callee!(prog, mi, :call, nothing, 0)
-    if BCK_HINTS[]
+    if BCK_HINTS[] && bck_may_have_hints(checked)
         bck_extract!(prog, fn, bck_copy_ir(ir), compute_ir_rettype(ir))
         bck_first_error!(prog, fn) === nothing && bck_accounts_for(prog, all_) && bck_place_hints!(prog, fn)
     end
@@ -5177,6 +5437,7 @@ end
 function bck_give_shared!(shared::BckShared)
     # The system image must not have it
     ccall(:jl_generating_output, Cint, ()) != 0 && JLOptions().incremental == 0 && return nothing
+    empty!(shared.inferred)
     length(shared.frames) > BCK_KEPT_FRAMES && empty!(shared.frames)
     length(shared.sources) > BCK_KEPT_SOURCES && empty!(shared.sources)
     length(shared.callees) + length(shared.codes) + length(shared.catches) + length(shared.metas) > BCK_KEPT_CODES && return nothing

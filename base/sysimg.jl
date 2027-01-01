@@ -176,4 +176,8 @@ let m = Module(:BorrowckWorkload), file = joinpath(@__DIR__, "borrowck_precompil
     isempty(workload) && error("the methods of the borrow checker's workload were not found")
     foreach(Base.delete_method, workload)
 end
+let m = Module(:BorrowckAnswers), file = joinpath(@__DIR__, "borrowck_answers.jl")
+    Base.include_string(m, read(file, String), file)
+    Base.Compiler.keep_borrowck_answers!(Base.invokelatest(getglobal, m, :SIGNATURES))
+end
 end

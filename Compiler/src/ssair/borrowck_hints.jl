@@ -217,7 +217,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
     for p in ps
         bck_held_types!(held, isvarargtype(p) ? unwrapva(p) : p) || (push!(held, Any); break)
     end
-    todo = Any[]
+    todo = MethodInstance[]
     if !strict && length(r) == 1 && length(ps) > 3 && all(p -> isa(p, Type) && !isvarargtype(p), ps)
         m0 = r[1].method
         if bck_is_base(m0) && m0.module === Base && (m0.name === :print || m0.name === :println) && m0.isva && m0.nargs == 3
@@ -229,7 +229,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
             end
             m0.name === :println && !contains_is(seen_t, String) && push!(subs, Tuple{typeof(Base.print), io, String})
             ok = true
-            sub_mis = Any[]
+            sub_mis = MethodInstance[]
             for stt in subs
                 sr = bck_findall(prog, stt, 16)
                 (sr === nothing || length(sr) == 0) && (ok = false; break)
@@ -244,9 +244,35 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
             push!(todo, specialize_method(match))
         end
     end
-    roots = length(todo)
-    first_ = copy(todo)
+    return bck_find_handlers(prog, tt, todo, held, given, all_, asked)
+end
+
+# What an answer for a method of Base says about handlers, see `BckAnswer`, and how many methods were looked at. `full` gets all
+# edges that this relies on.
+function bck_handlers_of(prog::BckProgram, mi::MethodInstance, full::BckRecord)
+    flags = RefValue{UInt8}(0x00)
     seen = IdSet{Any}()
+    for (bit, all_) in ((ANSWER_QUIET, false), (ANSWER_ALL, true))
+        new = RefValue{UInt8}(0x00)
+        bck_find_handlers(prog, mi.specTypes, MethodInstance[mi], Any[BckAnswer], GIVEN_REFUSED, all_, RefValue{Bool}(false), new, full, empty!(seen)) && continue
+        flags[] |= new[] | bit
+    end
+    return flags[], length(seen)
+end
+
+# The search of `bck_catches`, from these methods on. With `flags`, it is for an answer: these flags are set, and `full` gets all edges.
+function bck_find_handlers(prog::BckProgram, @nospecialize(tt), first_::Vector{MethodInstance}, held::Vector{Any}, given::UInt8, all_::Bool,
+                           asked::RefValue{Bool}, flags::Union{Nothing,RefValue{UInt8}}=nothing, full::Union{Nothing,BckRecord}=nothing, seen::IdSet{Any}=IdSet{Any}())
+    interp = prog.interp
+    strict = given === GIVEN_FOLLOWED # code of a user
+    # This is a reason for refusals in all callers, which name only the function that they call
+    function why_all(why::String, @nospecialize where_)
+        BCK_REASONS[] === nothing || push!(BCK_REASONS[]::Vector{Any}, Pair{Any,Any}(tt, where_ === nothing ? bck_str(BCK_WHY_HANDLER, ": ", why) :
+            bck_str(BCK_WHY_HANDLER, ": ", why, ", in ", (where_::MethodInstance).specTypes)))
+        return true
+    end
+    todo = Any[first_...]
+    roots = length(todo)
     skipped = nothing # a method in which a call was not looked at, since the method throws an error after it
     handler = false   # was there any handler?
     while !isempty(todo)
@@ -279,6 +305,17 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
                 isempty(c.kept) && !c.result || return true
             end
             continue
+        end
+        answer = strict ? nothing : bck_known_answer(prog, mi)
+        if answer !== nothing
+            known = bck_answer(answer)
+            if known.handlers & (all_ ? ANSWER_ALL : ANSWER_QUIET) != 0x00
+                root && (bck_held_types!(held, known.rt) || push!(held, Any))
+                handler |= known.handlers & ANSWER_HANDLER != 0x00
+                known.handlers & ANSWER_SKIPPED == 0x00 || (skipped = mi)
+                bck_use_answer!(prog, mi, false)
+                continue
+            end
         end
         if !strict && m.module === Base && m.name === :setproperty! && (m.nargs == 4 || m.nargs == 5) && !m.isva &&
                 (ps_sp = (unwrap_unionall(mi.specTypes)::DataType).parameters; length(ps_sp) == m.nargs) &&
@@ -340,7 +377,18 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
             rt = ci.rettype
         end
         root && (bck_held_types!(held, rt) || push!(held, Any))
+        if full !== nothing && !(mi in full.followed) && (frame !== nothing || get(interp.codes, mi, nothing) === ci)
+            # There is no native code, which would have edges itself
+            kept = get(prog.shared.answers, Core.svec(mi, true), nothing)
+            if kept === nothing
+                bck_follow!(prog, mi, edges, full)
+            else
+                push!(full.followed, mi)
+                push!(full.uses, kept::BckRecord)
+            end
+        end
         if !all_ && bck_uses_context(prog, m, mi, edges, held)
+            flags === nothing || return true
             # Others may find the object there, so once more, with all functions
             all_ = true
             empty!(seen); empty!(todo); append!(todo, first_)
@@ -376,6 +424,7 @@ function _bck_catches(prog::BckProgram, @nospecialize(tt), given::UInt8, asked::
     end
     # Without a handler, the error leaves the function `tt` as well, and what its caller does with an error is looked at there
     skipped === nothing || !handler || return why_all("a call is not resolved, before an error that may be caught", skipped)
+    flags === nothing || (flags[] = (handler ? ANSWER_HANDLER : 0x00) | (skipped !== nothing ? ANSWER_SKIPPED : 0x00))
     return false
 end
 function bck_has_handler(prog::BckProgram, m::Method, mi::MethodInstance)
@@ -531,6 +580,7 @@ function bck_may_hold(@nospecialize(t), held::Vector{Any}, seen::Vector{Any}=Any
     t = widenconst(t)
     isa(t, TypeVar) && (t = t.ub)
     t === Bottom && return false
+    contains_is(held, BckAnswer) && return bck_may_hold_some(t)
     contains_is(held, Any) && return bck_kind(t) === BCK_TRACKED || bck_leads_to_buffer(t)
     isa(t, Union) && return bck_may_hold(t.a, held, seen, depth) || bck_may_hold(t.b, held, seen, depth)
     (t <: Type || t <: Builtin || t <: Union{Symbol,Module}) && return false
@@ -547,6 +597,21 @@ function bck_may_hold(@nospecialize(t), held::Vector{Any}, seen::Vector{Any}=Any
     bck_is_memoryref(t) && return bck_may_hold(fieldtype(t, :mem), held, seen, depth + 1)
     for i = 1:fieldcount(t)
         bck_may_hold(fieldtype(t, i), held, seen, depth + 1) && return true
+    end
+    return false
+end
+
+# The same for an answer, which has to be good for all objects: `true` if it is for any list of types. A list with `BckAnswer` stands for this.
+function bck_may_hold_some(@nospecialize(t), depth::Int=0)
+    isa(t, TypeVar) && (t = t.ub)
+    t === Bottom && return false
+    isa(t, Union) && return bck_may_hold_some(t.a, depth) || bck_may_hold_some(t.b, depth)
+    (bck_kind(t) === BCK_TRACKED || bck_leads_to_buffer(t)) && return true
+    (t <: Type || t <: Builtin || t <: Union{Symbol,Module}) && return false
+    (isa(t, DataType) && isconcretetype(t) && depth < 12) || return true
+    (t <: Ptr || ismutabletype(t)) && return true
+    for i = 1:fieldcount(t)
+        bck_may_hold_some(fieldtype(t, i), depth + 1) && return true
     end
     return false
 end
@@ -1260,6 +1325,13 @@ function bck_live_out(fn::BckFn, b::BckBlock)
     b.term == 0x01 && b.retv > 0 && push!(L, b.retv)
     b.handler == 0 || union!(L, fn.blocks[b.handler].live)
     return L
+end
+
+# Is there anything in this method that a hint could be for? Then it is analyzed again, as it runs.
+function bck_may_have_hints(fn::BckFn)
+    bad = BitSet(); fins = BitSet()
+    bck_signature!(fn, bad, fins)
+    return !isempty(fins) || !isempty(bck_candidates(fn, bck_maybe_undefined(fn.ir::IRCode)))
 end
 
 """
@@ -2022,11 +2094,13 @@ cell for another object: nothing may read the header of the `Memory` or compare 
 that were computed from the header are followed too, because LLVM may load them later.
 """
 function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
+    # The text of a statement takes long, and mostly nobody reads it
+    because(why::String, @nospecialize(xs...)) = BCK_REASONS[] === nothing && !BCK_DEBUG[] ? why : bck_str(why, xs...)
     n = length(ir.stmts)
     na = length(ir.argtypes)
     isaddr(@nospecialize t) = (t = widenconst(t); t !== Bottom && (bck_kind(t) === BCK_TRACKED || bck_holds_ptr(t)))
     for i = 1:n
-        bck_is_known_statement(ir.stmts[i][:stmt]) || return bck_any_hint(ir, cells), bck_str(BCK_WHY_STATEMENT, ": ", ir.stmts[i][:stmt])
+        bck_is_known_statement(ir.stmts[i][:stmt]) || return bck_any_hint(ir, cells), because(BCK_WHY_STATEMENT, ": ", ir.stmts[i][:stmt])
     end
     var = falses(n + na)
     for i = 1:na
@@ -2445,13 +2519,13 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 j = gid(u[])
                 j != 0 && j in K && (killed = j)
             end
-            (bck_invokes(stmt, :_release_hint) || bck_invokes(stmt, :_release_large_hint) || bck_invokes(stmt, :_growth_hint) || bck_invokes(stmt, :_dict_growth_hint)) && return i, bck_str(BCK_WHY_FORM, ": it was not inlined")
+            (bck_invokes(stmt, :_release_hint) || bck_invokes(stmt, :_release_large_hint) || bck_invokes(stmt, :_growth_hint) || bck_invokes(stmt, :_dict_growth_hint)) && return i, because(BCK_WHY_FORM, ": it was not inlined")
             hint = bck_is_release(stmt) ? stmt.args[6] : bck_is_finhint(stmt) ? stmt.args[4] : nothing
-            cells && killed != 0 && hint !== nothing && return killer[killed], bck_str(BCK_WHY_TWICE, ": statement ", i, ", ", stmt)
+            cells && killed != 0 && hint !== nothing && return killer[killed], because(BCK_WHY_TWICE, ": statement ", i, ", ", stmt)
             cells && !bck_is_cell_free(stmt) && (hint = nothing)
             if hint !== nothing
                 j = id(hint)
-                j == 0 && return i, bck_str(BCK_WHY_FORM, ": it is not known what it clears")
+                j == 0 && return i, because(BCK_WHY_FORM, ": it is not known what it clears")
                 if bck_related(R, j, R.n)
                     q = seen[glob[j]]
                     for v = 1:length(glob) # or something that refers to it
@@ -2464,7 +2538,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                         isvar(hint) && (q = seen[gid(hint)])
                     end
                     q == 0 && return i, BCK_WHY_OUTSIDE
-                    return i, bck_str(q > 0 ? BCK_WHY_CAUGHT : BCK_WHY_CALLEE, ": statement ", Base.abs(q), ", ", ir.stmts[Base.abs(q)][:stmt])
+                    return i, because(q > 0 ? BCK_WHY_CAUGHT : BCK_WHY_CALLEE, ": statement ", Base.abs(q), ", ", ir.stmts[Base.abs(q)][:stmt])
                 end
                 bck_is_finhint(stmt) || bck_related(R, j, R.n - 1) && return i, BCK_WHY_FINALIZER
                 growth = bck_is_growth(stmt)
@@ -2480,7 +2554,7 @@ function bck_validate_hints(ir::IRCode, prog=nothing, cells::Bool=false)
                 end
                 transfer!(R, i, stmt)
             else
-                killed != 0 && !header(stmt) && !(loads(stmt) && !(cells && bck_is_memory(widenconst(argextype(stmt.args[2], ir)))) && bck_is_release(ir.stmts[killer[killed]][:stmt])) && return killer[killed], bck_str(BCK_WHY_USED, ": statement ", i, ", ", stmt)
+                killed != 0 && !header(stmt) && !(loads(stmt) && !(cells && bck_is_memory(widenconst(argextype(stmt.args[2], ir)))) && bck_is_release(ir.stmts[killer[killed]][:stmt])) && return killer[killed], because(BCK_WHY_USED, ": statement ", i, ", ", stmt)
                 transfer!(R, i, stmt)
                 d = num[i]
                 if d != 0

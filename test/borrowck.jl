@@ -3866,6 +3866,69 @@ end
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == ""
 end
 
+# Answers about functions of Base that are stored in the system image: each one that is still valid has to be what the checker finds out without them, and
+# who uses it needs at least the same edges. The definitions replace something that answers rely on, or have nothing to do with them.
+@testset "stored answers about Base" begin
+    code = raw"""
+        const BC = Base.Compiler
+        function edges(record)
+            found, seen, todo = Base.IdSet{Any}(), Base.IdSet{Any}(), Any[record]
+            while !isempty(todo)
+                r = pop!(todo)
+                r in seen && continue
+                push!(seen, r); append!(todo, r.uses)
+                i = 1
+                while i <= length(r.edges) # one element, or a type and what it leads to, or a number, a type, and that many methods
+                    e = r.edges[i]
+                    n = e isa Type ? 2 : e isa Int ? 2 + abs(e) : 1
+                    push!(found, n == 1 ? e : Core.svec(e, r.edges[i+1]))
+                    i += n
+                end
+            end
+            return found
+        end
+        valid(ci) = ci.min_world <= W <= ci.max_world
+        function ask(p, T, use)
+            BC.BCK_USE_ANSWERS[] = use
+            p.record[] = BC.BckRecord()
+            closed = BC.bck_not_closed(p, T, true) === nothing
+            e = edges(p.record[])
+            p.record[] = BC.BckRecord()
+            quiet = !BC.bck_catches(p, T, BC.GIVEN_REFUSED)
+            return closed, quiet, e, edges(p.record[])
+        end
+        before = length(BC.BCK_ANSWERS)
+        DEFINITION
+        const W = Base.get_world_counter()
+        new() = (shared = BC.BckShared(W); BC.BckProgram(BC.BorrowInterpreter(shared), shared))
+        names_valid = valid(BC.BCK_ANSWERS[BC.BckAnswers])
+        left = names_valid ? count(valid, values(BC.BCK_ANSWERS)) : 0
+        without, with = new(), new()
+        all_ = last.(sort!([string(mi.specTypes) => mi for mi in keys(BC.BCK_ANSWERS) if mi isa Core.MethodInstance]; by=first))
+        for mi in all_[PART:16:end]
+            T = mi.specTypes
+            a, b = ask(without, T, false), ask(with, T, true)
+            # (`unique!` was inferred more precisely for its answer than it is when its native code is looked at.)
+            b[1] && !a[1] && println("not closed: ", T)
+            b[2] && !a[2] && mi.def.name !== :unique! && println("not quiet: ", T)
+            b[1] && a[1] && !isempty(setdiff(a[3], b[3])) && println("edges: ", T)
+            b[2] && a[2] && !isempty(setdiff(a[4], b[4])) && println("edges for handlers: ", T)
+        end
+        println(before > 1000, " ", left == before ? "all" : left == 0 ? "none" : "some")
+        """
+    for (k, (definition, left)) in enumerate((
+            ("", "all"),
+            ("struct Mine end; Base.show(io::IO, ::Mine) = print(io, 1); Base.hash(::Mine, h::UInt) = h; Base.isless(::Mine, ::Mine) = false; Base.iterate(::Mine) = nothing", "all"),
+            ("Base.isequal(a::String, b::String) = a === b", "some"),
+            ("Base.hash(x::Int, h::UInt) = hash(reinterpret(UInt64, x), h)", "some"),
+            ("Base.write(io::IOBuffer, x::UInt8) = invoke(write, Tuple{Base.GenericIOBuffer,UInt8}, io, x)", "some"),
+            ("Base.convert(::Type{UInt8}, x::String) = 0x00", "some"),
+            ("Core.eval(Base, :(const maxallowedprobe = 17))", "none")))
+        cmd = replace(code, "DEFINITION" => definition, "PART" => string(k))
+        @test readchomp(`$(Base.julia_cmd()) --check-bounds=auto --startup-file=no -e $cmd`) == "true $left"
+    end
+end
+
 # Who calls a method of Base did not ask for the checker, so it never throws, even if it is rejected
 @testset "a rejected method of Base" begin
     code = """

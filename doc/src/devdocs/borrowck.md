@@ -815,13 +815,23 @@ entry points, and the methods in `base/borrowck_precompile.jl` are checked while
 by dynamic dispatch. It runs in the world of the rest of the compiler, so definitions in packages do not invalidate it. The first annotated
 method in a process therefore costs no more than the others: a few milliseconds at most for a small method.
 
-Compiling with annotations takes about 1.6 times as long as without for the workloads in `test/borrowck/perf` together. The time grows with
+The first call of a workload in `test/borrowck/perf` takes 1.28 times as long with annotations as without (geometric mean), or 1.63 times if
+the object cache (`JULIA_OBJCACHE`) has its native code from an earlier session, as the checker runs again then. In a package, the methods are
+checked while it is precompiled, and not again when it is loaded. The time grows with
 the size of the program: 160 annotated methods that call each other took 0.4 s, and 0.08 s without annotations. For that, what was found
 out about one method is kept for the next one (`BckShared`): the signatures of accepted callees, the results of inference, and why calls
 in Base were refused or may catch an exception. It is good for one world only, so any new definition starts from nothing. (What was
 read from the source of a method stays, as that never changes.) Each result has a record of the method
 table lookups that it rests on, and whoever uses it takes over its edges, so a later method invalidates the same code as if everything had
 been found out again. Both checkers of `check_program` take about 5 ms for each method.
+
+Most of the time goes to functions of Base, which are inferred once more to find the calls that are not resolved. What comes out of this is the
+same for each program, so it is stored in the system image for the signatures in `base/borrowck_answers.jl` and all that they lead to
+(`BCK_ANSWERS`, see `bck_keep_answers!`). Only good answers are stored: that nothing a function gets to can be a method of others, and that no
+handler in there keeps an exception. Each one is a `CodeInstance` of a method that is never called, with edges to all that it relies on. So the
+runtime ends its range of worlds when a method is defined, or a constant replaced, that could make it wrong, and then the checker looks again.
+Functions that are not in the list only take longer. The answers add 10 MB to the system image, and nothing to the time that Julia needs to
+start. `Compiler.BCK_USE_ANSWERS[] = false` turns this off, to compare.
 
 Functions of LinearAlgebra, such as `*` and `mul!` for matrices, have no signatures, so code that uses them gets no hints for these arrays.
 
