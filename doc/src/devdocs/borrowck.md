@@ -821,7 +821,7 @@ entry points, and the methods in `base/borrowck_precompile.jl` are checked while
 by dynamic dispatch. It runs in the world of the rest of the compiler, so definitions in packages do not invalidate it. The first annotated
 method in a process therefore costs no more than the others: a few milliseconds at most for a small method.
 
-The first call of a workload in `test/borrowck/perf` takes 1.28 times as long with annotations as without (geometric mean), or 1.63 times if
+The first call of a workload in `test/borrowck/perf` takes 1.21 times as long with annotations as without (geometric mean), or 1.46 times if
 the object cache (`JULIA_OBJCACHE`) has its native code from an earlier session, as the checker runs again then. In a package, the methods are
 checked while it is precompiled, and not again when it is loaded. The time grows with
 the size of the program: 160 annotated methods that call each other took 0.4 s, and 0.08 s without annotations. For that, what was found
