@@ -34,7 +34,12 @@ Q(x) = QuoteNode(x)
 call(f, args...) = Expr(:call, f, args...)
 cfun(name, ret, types, args...) = Expr(:foreigncall, Expr(:tuple, Q(name)), ret, Core.svec(types...), 0, Q(:ccall), args...)
 release(m) = cfun(:jl_gc_release_memory, Cint, (Any,), m, m) => Cint
-invoke(f, types, args...) = Expr(:invoke, Base.method_instance(f, types), f, args...)
+function invoke(f, types, args...)
+    tt = Tuple{Core.Typeof(f), types...}
+    mi = Base.isdispatchtuple(tt) ? Base.method_instance(f, types) :
+        Base.Compiler.specialize_method(only(methods(f, types)), tt, Core.svec())
+    return Expr(:invoke, mi, f, args...)
+end
 
 const Mem = Memory{Int}
 const MRef = MemoryRef{Int}

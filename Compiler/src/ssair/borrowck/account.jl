@@ -861,13 +861,13 @@ function account_new!(w::AccountWalk, fn::KFn, ir::IRCode, i::Int, stmt::Expr, t
     account_single!(w, i, ts, T_FORM)
     (T <: Tuple || fieldcount(T) == 0 || !account_in_base(T.name.module)) ||
         return account_fail!(w, i, "A6", str("a new ", T, " outside of a maker"))
-    (T <: Tuple || fieldcount(T) == 0 || account_constructs(fn.key.mi, T)) || account_fail!(w, i, "A6", str("a new ", T, ", and this is not one of its constructors"))
+    (T <: Tuple || fieldcount(T) == 0 || account_constructs(fn.key.mi, T, w.world)) || account_fail!(w, i, "A6", str("a new ", T, ", and this is not one of its constructors"))
     return nothing
 end
 # A trusted function may rely on what a constructor makes sure of. So only that may use `new`: lowering calls its first argument `#ctor-self#`, which is later the last one but the arguments of the
 # method if there are keywords. Other statements `new` come from macros. The type of a closure has no constructor, and its functions are named after the one around it
-function account_constructs(mi::MethodInstance, T::DataType)
-    account_closure(T) && return true
+function account_constructs(mi::MethodInstance, T::DataType, world::UInt)
+    account_closure(T, world) && return true
     m = mi.def::Method
     m.module === T.name.module || return false
     names = _uncompressed_ir(m).slotnames
@@ -881,13 +881,13 @@ function account_constructs(mi::MethodInstance, T::DataType)
 end
 # Lowering makes a parameter `x_type` for the type of a variable `x` that a closure uses, or puts the variable into a `Core.Box`. A struct of the program can have a name like that of a closure,
 # but then it has a constructor, or other fields
-function account_closure(T::DataType)
+function account_closure(T::DataType, world::UInt=Base.get_world_counter())
     supertype(T) === Function && T.name.singletonname !== T.name.name && !ismutabletype(T) || return false
     D = unwrap_unionall(T.name.wrapper)
     for (name, t) in zip(D.name.names, Base.datatype_fieldtypes(D))
         t === Core.Box || t isa TypeVar && str(t.name) == str(name, "_type") || return false
     end
-    found = findall(Tuple{Type{T},Vararg{Any}}, Compiler.InternalMethodTable(Base.get_world_counter()); limit=ACCOUNT_MAX_MATCHES)
+    found = findall(Tuple{Type{T},Vararg{Any}}, Compiler.InternalMethodTable(world); limit=ACCOUNT_MAX_MATCHES)
     found === nothing && return false
     for match in found.matches
         c = unwrap_unionall(unwrap_unionall(match.method.sig).parameters[1])
@@ -1989,7 +1989,7 @@ end
 # Values that are never freed, for which the compiler sends no message
 function account_silent(@nospecialize(t))
     T = widenconst(t)
-    return T === Union{} || T === Bool || T === Symbol || T isa DataType && isdefined(T, :instance)
+    return T === Union{} || T === Bool || T === Symbol || T isa DataType && Base.issingletontype(T)
 end
 # Is a place of this type one without a reference?
 account_flat(@nospecialize(T)) = all(u -> u isa DataType && isconcretetype(u) && isbitstype(u), uniontypes(T)) && Base.allocatedinline(T)

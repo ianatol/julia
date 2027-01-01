@@ -367,7 +367,7 @@ function authorize_new(K::Kernel, fn::KFn, idx::Int, stmt::Expr)
     t <: Tuple && return Ticket[Ticket(idx, T_FORM)]
     fieldcount(t) == 0 && issingletontype(t) && return Ticket[Ticket(idx, T_FORM)]
     if !is_julia_type(t) && !is_opaque(t) && !has_pointer(t)
-        makes_own(fn.key.mi, t) || is_closure_type(t) || return refusal(idx, :new, str(name_of(t), " outside of its constructors"))
+        makes_own(fn.key.mi, t) || is_closure_type(t, K.world) || return refusal(idx, :new, str(name_of(t), " outside of its constructors"))
         return Ticket[Ticket(idx, T_FORM)]
     end
     for maker in K.table.makers
@@ -391,12 +391,18 @@ function makes_own(mi::MethodInstance, t::DataType)
 end
 # The type that lowering makes for a function inside of a function. It has no constructor. The name alone does not say this, as `struct var"#F"` is a name too: each field of a closure is a `Core.Box`,
 # or its type is a parameter that is called after it. (Not if the variable was declared with `@nospecialize`. This is refused)
-function is_closure_type(t::DataType)
+function is_closure_type(t::DataType, world::UInt=Base.get_world_counter())
     supertype(t) === Function && !ismutabletype(t) && t.name.singletonname !== t.name.name || return false
     types = Base.datatype_fieldtypes(unwrap_unionall(t.name.wrapper)::DataType)
     for i = 1:length(types)
         u = types[i]
         u === Core.Box || u isa TypeVar && u.name === Base.Symbol(fieldname(t, i), "_type") || return false
+    end
+    found = findall(Tuple{Type{t},Vararg{Any}}, InternalMethodTable(world); limit=MAX_REACHED)
+    found === nothing && return false
+    for match in found.matches
+        c = unwrap_unionall(unwrap_unionall(match.method.sig).parameters[1])
+        Base.isType(c) && (c = unwrap_unionall(type_parameter(c)); c isa DataType && c.name === t.name) && return false
     end
     return true
 end
@@ -1140,6 +1146,8 @@ function check_program(world::UInt, mi::MethodInstance, table::RowTable)
     key = FnKey(mi)
     L = K.ledger = Ledger(world, key, table)
     JLOptions().check_bounds == 2 && push!(L.refusals, refusal(0, :setup, "`--check-bounds=no`"))
+    (JLOptions().compile_enabled == 0 || JLOptions().compile_enabled == 3) &&
+        push!(L.refusals, refusal(0, :setup, JLOptions().compile_enabled == 0 ? "`--compile=no`" : "`--compile=min`"))
     r = mi.def isa Method ? readable(mi.def) : refusal(0, :not_readable, NOT_READABLE_NO_SOURCE)
     r === nothing && (r = add_body!(K, key))
     if r === nothing

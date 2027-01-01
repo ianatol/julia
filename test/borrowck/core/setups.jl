@@ -31,7 +31,7 @@ Each setup is checked before and after a change in this process. The history is 
 nothing may be accepted that is refused here. The same with the other front end of Julia. If `image` is not empty, it is the same with the system image of a user
 at this path. It is made if there is none, which needs 4 minutes, 5 GB of memory and 500 MB of disk.
 """
-function test_setups(; flags=[`--check-bounds=no`, `-O0`, `--inline=no`], cases::Vector{Case}=HISTORY, image::String="")
+function test_setups(; flags=[`--check-bounds=no`, `--compile=min`, `-O0`, `--inline=no`], cases::Vector{Case}=HISTORY, image::String="")
     r = Tuple{String,String,String}[]
     for s in SETUPS
         mod, f, types = load_program(s.source, s.call, s.name)

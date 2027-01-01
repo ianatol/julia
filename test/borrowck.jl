@@ -3937,3 +3937,113 @@ end
         """
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) == ""
 end
+
+# Regressions for early-free safety (heap snapshot jl_buff_tag, Union pointer fields, container _growth_hint,
+# capturing finalizers, recursive pointer structs) and --compile=min setup refusal
+@testset "audit regressions: early frees and setup" begin
+    # F1: heap snapshot with stale GC root to early-freed inline Memory reused as jl_buff_tag
+    code_snap = """
+        using Base: @borrowck
+        using Profile
+        @noinline @borrowck touch_v(v::Vector{Int}) = v[1]
+        @borrowck function f_snap(ch::Channel{Int}, n::Int)
+            v = Vector{Int}(undef, n)
+            v[1] = 7
+            s = touch_v(v)
+            put!(ch, s)
+            return take!(ch)
+        end
+        function do_exc_and_snap(k::Int)
+            if k == 0
+                Profile.take_heap_snapshot(tempname(), true; streaming=true)
+                return 0
+            end
+            try; error("e"); catch; return do_exc_and_snap(k - 1); end
+        end
+        for n in (70, 96, 128)
+            local ch = Channel{Int}(0)
+            local t2 = @async (x = take!(ch); do_exc_and_snap(35); put!(ch, x))
+            local t1 = @async f_snap(ch, n)
+            wait(t1); wait(t2)
+        end
+        println("OK")
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code_snap`) == "OK"
+
+    # F2: Union{Nothing, Ptr{Int}} in struct field must be tracked by both first checker and hint validator
+    code_pwrap = """
+        using Base: @borrowck, @own
+        struct PWrap; p::Union{Nothing, Ptr{Int}}; end
+        @noinline @own trusted=:hide v=:borrow ret=:v hide_ptr(v::Vector{Int}) = PWrap(pointer(v))
+        @noinline @own trusted=:read w=:borrow read_ptr(w::PWrap) = (p = w.p; p === nothing ? 0 : unsafe_load(p))
+        @borrowck function uaf_pwrap(n::Int)
+            v = fill(42, n)
+            w = hide_ptr(v)
+            a = read_ptr(w)
+            z = fill(99, n)
+            b = z[1]
+            c = read_ptr(w)
+            return (a, b, c)
+        end
+        println(Base.Compiler.bck_holds_ptr(PWrap), " ", Base.Compiler.bck_holds_ptr(Any), " ", uaf_pwrap(1000))
+        """
+    @test readchomp(addenv(`$(Base.julia_cmd()) --startup-file=no -e $code_pwrap`, "JULIA_GC_POISON_RELEASED" => "1")) == "true true (42, 99, 42)"
+
+    # F3: bck_validate_hints refuses _growth_hint when aliased reshape is inside a container, while keeping plain Vector{Int}
+    function f_growth_container(n::Int)
+        v = fill(42, n)
+        w = Matrix{Int}[reshape(v, 1, n)]
+        m = v.ref.mem
+        resize!(v, 4 * n)
+        Base._growth_hint(1, m, v)
+        return w[1][1]
+    end
+    @test BC.bck_validate_hints(only(Base.code_ircode(f_growth_container, (Int,)))[1])[1] != 0
+    @test !BC.bck_holds_buffer(Vector{Int}) && BC.bck_holds_buffer(Vector{Matrix{Int}})
+
+    # F4: bck_validate_hints and bck_finalizer_reaches account for capturing finalizer callables and Ptr-holding objects
+    code_fin = """
+        mutable struct PlainBox; x::Int; end
+        mutable struct PtrBox; p::Ptr{Int}; end
+        struct MyFin; v::Vector{Int}; end
+        (f::MyFin)(_) = f.v[1]
+        function f_fin(n::Int)
+            v = fill(42, n)
+            b = PlainBox(1)
+            Core.finalizer(MyFin(v), b)
+            Base._release_hint(1, v, 8)
+            return b
+        end
+        ir = only(Base.code_ircode(f_fin, (Int,)))[1]
+        BC = Base.Compiler
+        println(!BC.bck_finalizer_reaches(PlainBox), " ", BC.bck_finalizer_reaches(MyFin), " ",
+                BC.bck_finalizer_reaches(PtrBox), " ", BC.bck_validate_hints(ir)[1] != 0)
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code_fin`) == "true true true true"
+
+    # F6: bck_has_pointer recurses into nested immutable fields (and skips Array/Memory internal ptr_or_offset)
+    code_pouter = """
+        using Base: @borrowck, @own
+        struct PInner; p::Ptr{Int}; end
+        mutable struct POuter; x::PInner; len::Int; end
+        mutable struct PtrBuf; buf::Vector{Int}; pin::PInner; end
+        mutable struct PlainVecBox; buf::Vector{Int}; end
+        @noinline @own trusted=:mk v=:borrow ret=:v mk_pouter(v::Vector{Int}) = POuter(PInner(pointer(v)), length(v))
+        @borrowck corrupt_pouter(n::Int) = (v = fill(42, n); o = mk_pouter(v); o.len = 2; o.len)
+        BC = Base.Compiler
+        r = Base._check_ownership(corrupt_pouter, (Int,))
+        has_err = any(v -> v.rule === :unsupported && occursin("POuter", v.msg), r.violations)
+        println(BC.bck_has_pointer(POuter), " ", !BC.bck_has_pointer(PlainVecBox), " ",
+                isempty(BC.bck_buffer_fields(PtrBuf)), " ", has_err)
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code_pouter`) == "true true true true"
+
+    # F9: check_program refuses --compile=min
+    code_min = """
+        using Base: @borrowck, check_program
+        @borrowck f_push(n::Int) = (v = Int[]; push!(v, n); length(v))
+        r = check_program(f_push, (Int,))
+        println(r.status, " ", [d.code for d in r.diagnostics])
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no --compile=min -e $code_min`) == "refused [:setup]"
+end

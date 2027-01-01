@@ -838,6 +838,11 @@ function check_program(@nospecialize(f), @nospecialize(types = Tuple{}); world::
         d = BorrowCheckDiagnostic(:error, :refusal, :setup, "programs cannot be checked in this session", "", BorrowCheckSpan[], String["Julia was started with `--check-bounds=no`"], _borrowck_short_help(:setup))
         return ProgramReport(name, BorrowCheckError[_borrowck_plain(d)], BorrowCheckError[], [], [], 0, BorrowCheckDiagnostic[d])
     end
+    if JLOptions().compile_enabled == JL_OPTIONS_COMPILE_OFF || JLOptions().compile_enabled == JL_OPTIONS_COMPILE_MIN
+        flag = JLOptions().compile_enabled == JL_OPTIONS_COMPILE_OFF ? "`--compile=no`" : "`--compile=min`"
+        d = BorrowCheckDiagnostic(:error, :refusal, :setup, "programs cannot be checked in this session", "", BorrowCheckSpan[], String["Julia was started with $flag"], _borrowck_short_help(:setup))
+        return ProgramReport(name, BorrowCheckError[_borrowck_plain(d)], BorrowCheckError[], [], [], 0, BorrowCheckDiagnostic[d])
+    end
     r = _check_ownership(f, types; world)
     r.status === :no_violations || return r
     return _check_again(r, mi, world)

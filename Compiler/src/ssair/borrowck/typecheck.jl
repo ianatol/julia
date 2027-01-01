@@ -163,7 +163,7 @@ function typecheck_const(@nospecialize(t))
     # (nothing but `Union{}` is a subtype of `Union{}`, so no other object is equal to it)
     (t === Core.TypeofBottom || t === Type{Union{}}) && return Const(Union{})
     only_type(t) && return Const(type_parameter(t))
-    t isa DataType && Base.isdefined(t, :instance) && typecheck_plain(t) && return Const(t.instance)
+    t isa DataType && Base.issingletontype(t) && Base.isdefined(t, :instance) && typecheck_plain(t) && return Const(t.instance)
     return nothing
 end
 

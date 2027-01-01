@@ -1039,8 +1039,8 @@ JL_DLLEXPORT int jl_gc_release_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
 // Header of a cell that was freed early, at the start of a collection: `nothing`, which has no references
 #define GC_FREED_CELL_HEADER ((uintptr_t)jl_nothing_tag << 4)
 
-// Put the pool cell of a young `Memory` of plain data, with its data in it, on the free list of this thread, whichever
-// thread allocated it. Stale roots, and references from dead objects, may still exist: see `gc_retire_freed_cells`.
+// Put the pool cell of a young `Memory` of plain data, with its data in it, on the free list of this thread,
+// if the page belongs to this thread. Stale roots, and references from dead objects, may still exist: see `gc_retire_freed_cells`.
 JL_DLLEXPORT int jl_gc_free_inline_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
 {
 #ifdef MEMDEBUG
@@ -1067,7 +1067,7 @@ JL_DLLEXPORT int jl_gc_free_inline_memory(jl_genericmemory_t *m) JL_NOTSAFEPOINT
     assert(jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE);
     // big objects are not in a page of the pools
     jl_gc_pagemeta_t *pg = page_metadata(o);
-    if (pg == NULL)
+    if (pg == NULL || pg->thread_n != ptls->tid)
         return 0;
     jl_gc_pool_t *p = &ptls->gc_tls.heap.norm_pools[pg->pool_n];
     assert(p->osize == pg->osize);
@@ -3242,6 +3242,8 @@ FORCE_INLINE void gc_mark_outrefs(jl_ptls_t ptls, jl_gc_markqueue_t *mq, void *_
             }
             int how = jl_genericmemory_how(m);
             if (how == JL_GENERICMEMORY_MALLOCD) {
+                if (m->ptr == NULL) // null after `jl_gc_release_memory` (plain data only)
+                    return;
                 gc_heap_snapshot_record_foreign_memory_edge(
                     new_obj, m->ptr, jl_genericmemory_nbytes(m));
             }
